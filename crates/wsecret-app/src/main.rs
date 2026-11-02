@@ -44,8 +44,19 @@ mod vault;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let options = match cli::Options::parse(&args) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = cli::Options::parse(&args);
+    // SECURITY-R4 R4-06: `--smoke --passphrase VALUE` puts the passphrase into these
+    // heap `String`s, and `std::env::args()` is a plain `Vec<String>` that would
+    // otherwise live for the whole process. Wipe our copies as soon as the options
+    // own what they need. The OS-provided argv block itself (and the WinUI
+    // PasswordBox buffer) cannot be reached from here: that is the documented R4-12
+    // residual, and the reason `--passphrase` is refused without `--smoke`.
+    for arg in args.iter_mut() {
+        wsecret_core::Zeroize::zeroize(arg);
+    }
+    drop(args);
+    let options = match parsed {
         Ok(cli::Parsed::Run(options)) => options,
         Ok(cli::Parsed::Help) => {
             print!("{}", cli::USAGE);
@@ -56,7 +67,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match ui::run(&options) {
+    match ui::run(options) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(code) => ExitCode::from(code),
         Err(message) => {

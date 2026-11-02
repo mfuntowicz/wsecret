@@ -252,26 +252,31 @@ operational.
    passphrase tier the helper reports a failed unlock instead of a silent success; with the
    DPAPI tier the header binding catches a swapped store. Neither catches a store that was
    replaced *and* re-enrolled.
-7. **Environment variables steer secrets (LOW, inherited).** `SECRET_STORE` decides which
-   store is unlocked. `SSH_AUTH_SOCK` is deliberately ignored (D16); only
-   `WSECRET_SSH_AUTH_SOCK` can redirect the agent, and only because you set it.
+7. **Environment variables steer secrets (LOW, inherited — narrowed in round 4).**
+   `SECRET_STORE` decides which store is unlocked (a *device* name is refused now, D20).
+   `SSH_AUTH_SOCK` is deliberately ignored, and so is `WSECRET_SSH_AUTH_SOCK` since round 4
+   (R4-01, D16): an environment variable is inherited by the helper and by every child and can be
+   made persistent with `setx`, so it cannot express consent to hand over a private key. The only
+   way to a non-default agent is the per-invocation flag `wsecret ssh load --agent <pipe>`.
 8. **A killed helper leaves keys behind (LOW, this process).** See §4. The window is "until
    the next lock, logoff, idle timeout or manual unload".
 9. **The tray is a plain Win32 window (LOW, this process).** No UI toolkit is linked into the
    process that holds key material (`PROJECT.md` §2.1). The tray shows counts and state only;
    it never displays a secret, so `SetWindowDisplayAffinity` is not needed here (it is on the
    app's secret-revealing surfaces).
-10. **Session notifications are not authenticated (MEDIUM, platform — SECURITY-R3 R3-H-01).**
+10. **Session notifications are not authenticated (MEDIUM, platform — SECURITY-R3 R3-H-01,
+    hardened in round 4 by R4-02).**
     Any process running as you can `PostMessage` a `WM_WTSSESSION_CHANGE` to this helper's
     window; Win32 offers no way to tell a forgery from a real notification. Three checks
     shrink it: a notification must name *your* session, an **unlock** is only acted on when
     `WTSQuerySessionInformation(WTSSessionInfoEx)` says the session really is unlocked, and an
-    unlock additionally needs a lock to have been observed first. So the useful attack — "get
-    the keys pushed while the workstation is really locked" — no longer works, and a forged
-    `Lock` only costs you an eviction (the safe direction). What remains: a same-user process
-    can still force evictions (denial of service) and can pop the tray menu under your cursor.
-    Such a process could already call `CryptUnprotectData` on an enrolled blob, which is why
-    the DPAPI tier is described as a convenience tier (§7.4).
+    unlock additionally needs a lock to have been observed first — where that "lock seen" latch
+    is now armed **only by a WTS-verified lock**, so a forged `Lock`+`Unlock` *pair* no longer
+    re-pushes the keys (`tools/poc-r4/a02.py` is the regression test). A forged `Lock` still costs
+    you an eviction (the safe direction). What remains: a same-user process can force evictions
+    (denial of service) and can pop the tray menu under your cursor. Such a process could already
+    call `CryptUnprotectData` on an enrolled blob, which is why the DPAPI tier is described as a
+    convenience tier (§7.4).
 11. **A blocked prompt used to freeze the watchdog (MEDIUM — SECURITY-R3 M-01).** The
     passphrase prompt runs on the message-loop thread, so while it waits, a real lock/logoff
     notification waits behind it. The resident helper therefore only prompts for its *startup*

@@ -1,0 +1,16 @@
+# Workspace-wide build settings (applies to every crate and every binary).
+
+[target.'cfg(windows)']
+# SECURITY-R4 R4-15: a DLL planted next to the executable used to be loaded before
+# the System32 copy, because none of our statically imported libraries
+# (CRYPT32, WTSAPI32, VCRUNTIME140, …) is a KnownDLL. `/DEPENDENTLOADFLAG:0x800`
+# is `LOAD_LIBRARY_SEARCH_SYSTEM32`: every static import is resolved from System32
+# only, so `<exe dir>\crypt32.dll` is never considered.
+#
+# This is the one place the fix can be applied to *every* binary at once; a
+# `SetDefaultDllDirectories` call in `main` cannot, because static imports are
+# resolved by the loader before `main` runs. Regression test:
+# `crates/wsecret-session/tests/dll_planting.rs` copies the exe to a temp
+# directory, plants a bogus `crypt32.dll` next to it and requires the process to
+# still start.
+rustflags = ["-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

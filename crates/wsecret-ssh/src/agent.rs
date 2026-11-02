@@ -1,15 +1,23 @@
 //! Transport to the Windows OpenSSH agent and a typed client on top of it.
 //!
-//! The default endpoint is `\\.\pipe\openssh-ssh-agent`, the machine-wide pipe
-//! served by the `ssh-agent` service. **`SSH_AUTH_SOCK` is deliberately ignored**
-//! (SECURITY-R1 H-02): it is user-writable and inherited by every process, so
-//! honouring it lets any same-user stealer receive the next `ADD_IDENTITY` — whose
-//! payload *is* the private key. A non-default endpoint must be asked for
-//! explicitly with [`AGENT_PATH_ENV`] (`WSECRET_SSH_AUTH_SOCK`).
+//! The endpoint is **always** `\\.\pipe\openssh-ssh-agent`, the machine-wide pipe
+//! served by the `ssh-agent` service. Both environment variables that could move it
+//! are deliberately ignored:
 //!
-//! Two further guards apply to the default endpoint:
+//! * `SSH_AUTH_SOCK` — user-writable and inherited by every process, so honouring
+//!   it hands the next `ADD_IDENTITY` (whose payload *is* the private key) to any
+//!   same-user stealer (SECURITY-R1 H-02).
+//! * `WSECRET_SSH_AUTH_SOCK` — the same hole with our own name on it. It was
+//!   introduced as an "explicit override", but an environment variable is inherited
+//!   by the next login shell, by the logon helper and by every child process, and it
+//!   can be set persistently with `setx`; it cannot express consent to hand over a
+//!   private key (SECURITY-R4 R4-01, `docs/DEVIATIONS.md` D16). A non-default
+//!   endpoint must be asked for **per invocation**, on the command line:
+//!   `wsecret ssh load --agent <pipe>` ([`PipeTransport::connect_checked`]).
 //!
-//! * the `ssh-agent` service must be **running** before we push a key: while it is
+//! Two further guards apply to the endpoint:
+//!
+//! * the `ssh-agent` service must be **running** before we connect: while it is
 //!   stopped the well-known pipe name is unowned and any process may squat it
 //!   (SECURITY-R1 H-02);
 //! * the endpoint is never authenticated beyond that. A malicious agent is the
@@ -56,10 +64,13 @@ use crate::sys;
 /// Default endpoint: the machine-wide OpenSSH agent pipe on Windows.
 pub const DEFAULT_PIPE_PATH: &str = r"\\.\pipe\openssh-ssh-agent";
 
-/// Environment variable that overrides the endpoint **explicitly**.
+/// The environment variable that used to override the endpoint. **Ignored.**
 ///
-/// Deliberately not `SSH_AUTH_SOCK`: that variable is user-writable and is what a
-/// same-user stealer would set to receive our next private key (SECURITY-R1 H-02).
+/// Kept as a named constant for two reasons: `docs/DEVIATIONS.md` D16 has to be
+/// able to name what is refused, and the tests assert that setting it changes
+/// nothing (SECURITY-R4 R4-01). An override is a per-invocation command-line flag
+/// (`wsecret ssh load --agent <pipe>`), because an environment variable is
+/// inherited by every child process and cannot express consent.
 pub const AGENT_PATH_ENV: &str = "WSECRET_SSH_AUTH_SOCK";
 
 /// The variable this crate refuses to honour, kept here so the decision is
@@ -72,36 +83,36 @@ const IGNORED_AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
 /// cannot freeze a logon helper forever.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The endpoint the agent client will use: [`DEFAULT_PIPE_PATH`] unless
-/// [`AGENT_PATH_ENV`] says otherwise.
+/// The agent endpoint every connection uses: [`DEFAULT_PIPE_PATH`], always.
 ///
-/// `SSH_AUTH_SOCK` is **not** consulted (SECURITY-R1 H-02).
+/// Both [`AGENT_PATH_ENV`] and `SSH_AUTH_SOCK` are read (so the decision is
+/// testable) and then **ignored** (SECURITY-R4 R4-01). There is no environment
+/// variable that moves this: a caller that means it passes an endpoint explicitly
+/// to [`PipeTransport::connect_checked`].
 pub fn agent_path() -> String {
     resolve_agent_path(|name| std::env::var_os(name))
 }
 
-/// [`DEFAULT_PIPE_PATH`], always.
-///
-/// Kept as the documented "where the agent lives" constant-shaped accessor; use
-/// [`agent_path`] for the endpoint a connection would actually use.
+/// [`DEFAULT_PIPE_PATH`], always (the documented "where the agent lives" name).
 pub fn default_agent_path() -> String {
     DEFAULT_PIPE_PATH.to_string()
 }
 
 fn resolve_agent_path(mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>) -> String {
-    // `SSH_AUTH_SOCK` is read only to make the decision testable: it is ignored.
-    let _ignored = lookup(IGNORED_AUTH_SOCK_ENV);
-    match lookup(AGENT_PATH_ENV) {
-        Some(value) if !value.is_empty() => value.to_string_lossy().into_owned(),
-        _ => DEFAULT_PIPE_PATH.to_string(),
-    }
+    // Read both, use neither: that is what makes "the env cannot move the
+    // endpoint" a test rather than a comment.
+    let _ignored_ssh_auth_sock = lookup(IGNORED_AUTH_SOCK_ENV);
+    let _ignored_override = lookup(AGENT_PATH_ENV);
+    DEFAULT_PIPE_PATH.to_string()
 }
 
 /// Refuse the default endpoint unless the `ssh-agent` service is running.
 ///
-/// Only the default pipe needs this: an explicitly configured endpoint is the
-/// user's own choice. Split out from [`PipeTransport::connect_default`] so the
-/// decision can be tested without stopping a service.
+/// An explicitly configured endpoint (the `--agent` flag) is the user's own
+/// per-invocation choice and is not gated on the service — a Pageant bridge or a
+/// forwarded socket is not the Windows service. Split out from
+/// [`PipeTransport::connect_default`] so the decision can be tested without
+/// stopping a service.
 fn check_endpoint(path: &str, service: impl FnOnce() -> Result<()>) -> Result<()> {
     if path == DEFAULT_PIPE_PATH {
         service()?;
@@ -141,12 +152,25 @@ impl PipeTransport {
         })
     }
 
-    /// Connect to [`agent_path`], after checking that the `ssh-agent` service is
-    /// actually running when the endpoint is the default pipe.
+    /// Connect to [`agent_path`] (the default pipe, always), after checking that
+    /// the `ssh-agent` service is actually running.
+    ///
+    /// This is the **only** way the product reaches the agent when it may carry
+    /// private key material: no environment variable can change the endpoint
+    /// (SECURITY-R4 R4-01).
     pub fn connect_default(timeout: Duration) -> Result<Self> {
         let path = agent_path();
-        check_endpoint(&path, sys::require_agent_service)?;
-        Self::connect(&path, timeout)
+        Self::connect_checked(&path, timeout)
+    }
+
+    /// Connect to an endpoint a caller named **explicitly** (`--agent <pipe>`).
+    ///
+    /// The `ssh-agent` service check still applies when the path is the default
+    /// pipe; any other path is the user's own per-invocation choice (Pageant
+    /// bridge, forwarded socket) and is connected to as given.
+    pub fn connect_checked(path: &str, timeout: Duration) -> Result<Self> {
+        check_endpoint(path, sys::require_agent_service)?;
+        Self::connect(path, timeout)
     }
 
     /// The endpoint this transport is connected to (not secret).
@@ -203,6 +227,15 @@ impl Agent<PipeTransport> {
     /// `ssh-agent` service check as [`PipeTransport::connect_default`]).
     pub fn connect_default() -> Result<Self> {
         Ok(Self::new(PipeTransport::connect_default(DEFAULT_TIMEOUT)?))
+    }
+
+    /// Connect to an explicitly named endpoint (`wsecret ssh load --agent <pipe>`)
+    /// with the default timeout.
+    pub fn connect_checked(path: &str) -> Result<Self> {
+        Ok(Self::new(PipeTransport::connect_checked(
+            path,
+            DEFAULT_TIMEOUT,
+        )?))
     }
 }
 
@@ -650,26 +683,34 @@ mod tests {
     }
 
     #[test]
-    fn default_path_is_the_windows_pipe_and_the_explicit_env_wins() {
-        let none = resolve_agent_path(|_| None);
-        assert_eq!(none, DEFAULT_PIPE_PATH);
-        assert_eq!(none, r"\\.\pipe\openssh-ssh-agent");
+    fn default_path_is_the_windows_pipe_and_no_environment_variable_moves_it() {
+        assert_eq!(resolve_agent_path(|_| None), DEFAULT_PIPE_PATH);
+        assert_eq!(DEFAULT_PIPE_PATH, r"\\.\pipe\openssh-ssh-agent");
+        assert_eq!(default_agent_path(), DEFAULT_PIPE_PATH);
 
-        let empty = resolve_agent_path(|_| Some(std::ffi::OsString::new()));
-        assert_eq!(empty, DEFAULT_PIPE_PATH);
-
-        let custom = resolve_agent_path(|name| match name {
+        // SECURITY-R4 R4-01: the old "explicit override" is ignored too. An
+        // environment variable is inherited by every child (and by the logon
+        // helper, and can be made persistent with `setx`), so it cannot express
+        // consent to hand a private key to a pipe of its choosing.
+        let moved = resolve_agent_path(|name| match name {
             AGENT_PATH_ENV => Some(std::ffi::OsString::from(r"\\.\pipe\wsecret-agent")),
             _ => None,
         });
-        assert_eq!(custom, r"\\.\pipe\wsecret-agent");
-        assert_eq!(default_agent_path(), DEFAULT_PIPE_PATH);
+        assert_eq!(moved, DEFAULT_PIPE_PATH);
+
+        // Both variables at once, and the empty value, change nothing.
+        for value in [r"\\.\pipe\evil", ""] {
+            let resolved = resolve_agent_path(|name| match name {
+                "SSH_AUTH_SOCK" | AGENT_PATH_ENV => Some(std::ffi::OsString::from(value)),
+                _ => None,
+            });
+            assert_eq!(resolved, DEFAULT_PIPE_PATH, "value {value:?}");
+        }
     }
 
     /// SECURITY-R1 H-02: `SSH_AUTH_SOCK` is user-writable and inherited by every
     /// child process, so honouring it let a same-user stealer receive the next
-    /// `ADD_IDENTITY` — whose payload is the private key. It must be ignored, and
-    /// only the explicit wsecret-specific variable may move the endpoint.
+    /// `ADD_IDENTITY` — whose payload is the private key. It must be ignored.
     #[test]
     fn sec_r1_h02_ssh_auth_sock_is_ignored() {
         let stealer = std::ffi::OsString::from(r"\\.\pipe\stealer");
@@ -681,14 +722,54 @@ mod tests {
             resolved, DEFAULT_PIPE_PATH,
             "SSH_AUTH_SOCK must never decide where a private key goes"
         );
+    }
 
-        // Both set: the explicit variable wins, and SSH_AUTH_SOCK is still ignored.
-        let resolved = resolve_agent_path(|name| match name {
-            "SSH_AUTH_SOCK" => Some(stealer.clone()),
-            AGENT_PATH_ENV => Some(std::ffi::OsString::from(r"\\.\pipe\explicit")),
-            _ => None,
-        });
-        assert_eq!(resolved, r"\\.\pipe\explicit");
+    /// SECURITY-R4 R4-01 (the round-4 HIGH, was A-01): the wsecret-specific
+    /// variable was the same key sink with our own name on it. The only way to a
+    /// non-default endpoint is an explicit per-invocation `--agent <pipe>`, which
+    /// reaches [`PipeTransport::connect_checked`] — and that still refuses the
+    /// default endpoint when the `ssh-agent` service is not running.
+    #[test]
+    fn r4_01_the_env_override_is_gone_and_only_an_explicit_endpoint_is_honoured() {
+        let _ = AGENT_PATH_ENV; // the constant exists so D16 can name it
+                                // The environment decides nothing, in any combination.
+        for override_value in [r"\\.\pipe\stealer", r"\\.\pipe\openssh-ssh-agent", ""] {
+            let resolved = resolve_agent_path(|name| match name {
+                AGENT_PATH_ENV => Some(std::ffi::OsString::from(override_value)),
+                _ => None,
+            });
+            assert_eq!(resolved, DEFAULT_PIPE_PATH, "{override_value:?}");
+        }
+        // An explicit endpoint is the only thing that is honoured…
+        let started = Instant::now();
+        let error = PipeTransport::connect_checked(
+            r"\\.\pipe\wsecret-definitely-not-installed-4c1",
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        // …and it is a *connection* attempt to that name (no service gate for a
+        // user-named pipe): the pipe does not exist, so the error is typed and fast.
+        assert!(matches!(error, Error::AgentUnavailable(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // The default endpoint still requires the service check, even when asked
+        // for explicitly (the gate is chosen by the path, not by the caller).
+        let mut called = false;
+        assert!(check_endpoint(r"\\.\pipe\mine", || {
+            called = true;
+            Ok(())
+        })
+        .is_ok());
+        assert!(
+            !called,
+            "an explicit non-default endpoint must not be gated on the service"
+        );
+        assert!(check_endpoint(DEFAULT_PIPE_PATH, || {
+            called = true;
+            Ok(())
+        })
+        .is_ok());
+        assert!(called, "the default endpoint must always be gated");
     }
 
     /// SECURITY-R1 H-02 (second half): while the `ssh-agent` service is stopped the

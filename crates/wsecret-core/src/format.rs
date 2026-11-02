@@ -18,6 +18,7 @@
 //! partial block (a torn write) is ignored by every reader, including upstream.
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::zeroize::Zeroizing;
@@ -102,18 +103,106 @@ pub const WARN_OPSLIMIT: u64 = 1 << 24;
 /// helper that nobody is watching.
 pub const DEFAULT_MAX_OPSLIMIT: u64 = WARN_OPSLIMIT;
 
-/// The one-line warning printed when a store's `opslimit` is above
-/// [`WARN_OPSLIMIT`], or `None` when it is not.
+/// Measured cost of **one** libhydrogen `pwhash` (Gimli) iteration on the
+/// reference machine: 152 ns.
 ///
-/// Returned as a string so every front end (CLI stderr, session log) can print the
-/// same words once, without this crate knowing about terminals.
+/// Measured with the shipped `wsecret.exe` on the ARM64 box the v1 acceptance
+/// numbers were taken on (1.52 ms per 10 000 iterations, i.e. the default store,
+/// and 7.6 s for `opslimit = 50 000 000`). The KDF is a plain iteration count with
+/// no memory hardness, so the cost is linear and this constant is enough to turn an
+/// `opslimit` from an attacker-writable header into a wall-clock estimate.
+///
+/// Used only to decide whether to *refuse* a store before deriving a key
+/// (SECURITY-R4 R4-04 / deviation D19); it is never used to weaken anything.
+pub const KDF_NANOS_PER_ITERATION: u64 = 152;
+
+/// Default wall-clock budget for one key derivation, for callers that face a
+/// human (the CLI and the app).
+///
+/// 60 s is ~394 million iterations at [`KDF_NANOS_PER_ITERATION`]: far above every
+/// realistic store (the upstream default is 10 000, the documented big example is
+/// 50 000 000 = 7.6 s) and far below the ~584 years an `opslimit = 2^64-1` header
+/// asks for. The point is that the refusal happens *before* the derivation starts,
+/// so a hostile header costs a file read, not a hang.
+pub const DEFAULT_KDF_BUDGET: Duration = Duration::from_secs(60);
+
+/// The largest `opslimit` whose estimated derivation still fits in `budget`.
+///
+/// Exposed for `--help`-style text and for tests; a budget of zero means "nothing
+/// fits".
+pub fn kdf_budget_opslimit(budget: Duration) -> u64 {
+    let per = u128::from(KDF_NANOS_PER_ITERATION);
+    if per == 0 {
+        return u64::MAX;
+    }
+    u64::try_from(budget.as_nanos() / per).unwrap_or(u64::MAX)
+}
+
+/// The estimated wall-clock time the KDF needs for `opslimit` iterations.
+///
+/// Saturating: `u64::MAX` iterations report ~584 years rather than wrapping to a
+/// small number (which would defeat the check).
+pub fn estimated_kdf_time(opslimit: u64) -> Duration {
+    Duration::from_nanos(opslimit.saturating_mul(KDF_NANOS_PER_ITERATION))
+}
+
+/// Refuse an `opslimit` whose estimated derivation exceeds `budget`.
+///
+/// `None` means "no time budget" (the caller configured an explicit numeric
+/// ceiling instead, or asked for no limit at all). This is a *policy* check like
+/// [`Header::check_ceiling`]: the parser keeps accepting every upstream-legal value
+/// (REVIEW-R2 R2-1), and the refusal happens before any key is derived.
+pub fn check_kdf_budget(opslimit: u64, budget: Option<Duration>) -> Result<()> {
+    let Some(budget) = budget else {
+        return Ok(());
+    };
+    if estimated_kdf_time(opslimit) > budget {
+        return Err(Error::OpslimitTooSlow {
+            opslimit,
+            budget_secs: budget.as_secs(),
+        });
+    }
+    Ok(())
+}
+
+/// The one-line warning printed when a store's `opslimit` is **not** the upstream
+/// default of 10 000, or `None` when it is.
+///
+/// SECURITY-R4 R4-05: a header edit that turns `opslimit 10000` into `100` makes the
+/// correct passphrase decrypt nothing — an empty vault with exit 0 and no warning,
+/// which is exactly the confusion a tampered store (sync client, backup, malware)
+/// relies on. So *any* deviation from the default is now announced on stderr:
+///
+/// * below the default: a loud `warning:`, because that is the direction that makes
+///   offline guessing cheaper and is never what a user meant to do;
+/// * above [`WARN_OPSLIMIT`]: the existing "every unlock will take a long time";
+/// * in between: a quieter `note:`, because a deliberate `init 20000` is legitimate
+///   and upstream accepts it.
+///
+/// Returned as a string so every front end (CLI stderr, session log, app status)
+/// can print the same words once, without this crate knowing about terminals.
 pub fn opslimit_warning(opslimit: u64) -> Option<String> {
-    if opslimit <= WARN_OPSLIMIT {
+    if opslimit == DEFAULT_OPSLIMIT {
         return None;
     }
+    if opslimit < DEFAULT_OPSLIMIT {
+        let cheaper = DEFAULT_OPSLIMIT / opslimit.max(1);
+        return Some(format!(
+            "warning: this store's opslimit is {opslimit}, below the default {DEFAULT_OPSLIMIT}; \
+             every passphrase guess is about {cheaper}x cheaper for anyone who steals the file. If \
+             you did not choose this value, treat the store as tampered with: restore a backup and \
+             do not store new secrets in it until you have"
+        ));
+    }
+    if opslimit > WARN_OPSLIMIT {
+        return Some(format!(
+            "warning: this store's opslimit is {opslimit}, above {WARN_OPSLIMIT}; every unlock will \
+             take a long time (that is the store's own setting, and upstream accepts it too)"
+        ));
+    }
     Some(format!(
-        "warning: this store's opslimit is {opslimit}, above {WARN_OPSLIMIT}; every unlock will \
-         take a long time (that is the store's own setting, and upstream accepts it too)"
+        "note: this store's opslimit is {opslimit}, not the default {DEFAULT_OPSLIMIT} (that is the \
+         store's own setting, and upstream accepts it too)"
     ))
 }
 
@@ -214,9 +303,15 @@ impl Header {
         }
     }
 
-    /// The warning to print for this header, if its `opslimit` is slow.
+    /// The warning to print for this header, if its `opslimit` is not the default.
     pub fn warning(&self) -> Option<String> {
         opslimit_warning(self.opslimit)
+    }
+
+    /// Refuse this header if its estimated derivation exceeds `budget`
+    /// (SECURITY-R4 R4-04, deviation D19).
+    pub fn check_budget(&self, budget: Option<Duration>) -> Result<()> {
+        check_kdf_budget(self.opslimit, budget)
     }
 
     /// Serialise to the 512-byte block 0, with `[HEADER_USED..]` zeroed.
@@ -400,24 +495,97 @@ mod tests {
         }
     }
 
-    /// REVIEW-R2 R2-1: the warning fires above the threshold and nowhere else, so
-    /// the shared upstream DoS is loud instead of silent.
+    /// REVIEW-R2 R2-1 + SECURITY-R4 R4-05: a store whose `opslimit` is not the
+    /// upstream default says so, and the direction matters.
+    ///
+    /// R2-1 pinned "warn above 2^24, silent at or below it". R4-05 showed why that
+    /// is not enough: a header edit `10000 -> 100` makes the correct passphrase
+    /// decrypt nothing (an empty vault, exit 0, no warning), so *every* deviation
+    /// from the default is now announced. The above-threshold wording is unchanged.
     #[test]
-    fn r2_1_a_slow_opslimit_produces_a_warning_above_the_threshold() {
-        assert!(opslimit_warning(MIN_OPSLIMIT).is_none());
+    fn r2_1_r4_05_any_non_default_opslimit_is_announced() {
+        // The default is silent: an untouched store must not chatter.
         assert!(opslimit_warning(DEFAULT_OPSLIMIT).is_none());
-        assert!(opslimit_warning(WARN_OPSLIMIT).is_none());
+
+        // Below the default is the loud direction (cheaper offline guessing).
+        for low in [MIN_OPSLIMIT, 101, 9_999] {
+            let warning = opslimit_warning(low).expect("below the default must warn");
+            assert!(warning.starts_with("warning: "), "{warning}");
+            assert!(warning.contains(&low.to_string()), "{warning}");
+            assert!(warning.contains("tampered"), "{warning}");
+        }
+
+        // Above the warning threshold: R2-1's wording, unchanged.
         let warning = opslimit_warning(WARN_OPSLIMIT + 1).expect("above the threshold");
         assert!(warning.starts_with("warning: "), "{warning}");
         assert!(warning.contains("16777217"), "{warning}");
         let big = opslimit_warning(50_000_000).expect("the upstream case");
         assert!(big.contains("50000000"), "{big}");
+
+        // Between the default and the warning threshold: a quieter note.
+        let note = opslimit_warning(DEFAULT_OPSLIMIT + 1).expect("still not the default");
+        assert!(note.starts_with("note: "), "{note}");
+        assert!(note.contains("10001"), "{note}");
+
         // The header carries the same answer, so callers do not re-derive it.
         let slow = Header::new(master_00_1f(), 50_000_000);
         assert!(slow.warning().is_some());
         assert!(Header::new(master_00_1f(), DEFAULT_OPSLIMIT)
             .warning()
             .is_none());
+    }
+
+    /// SECURITY-R4 R4-04 / deviation D19: the KDF cost is linear and was measured
+    /// at 152 ns per iteration, so an `opslimit` from an attacker-writable header
+    /// can be turned into a wall-clock estimate *before* deriving anything.
+    #[test]
+    fn r4_04_the_kdf_cost_estimate_is_linear_and_saturating() {
+        assert_eq!(KDF_NANOS_PER_ITERATION, 152);
+        assert_eq!(DEFAULT_KDF_BUDGET, Duration::from_secs(60));
+        assert_eq!(
+            estimated_kdf_time(DEFAULT_OPSLIMIT),
+            Duration::from_micros(1_520)
+        );
+        assert_eq!(estimated_kdf_time(50_000_000), Duration::from_millis(7_600));
+        // 2^64-1 iterations: ~584 years, not a wrapped small number.
+        let hostile = estimated_kdf_time(u64::MAX);
+        assert!(hostile.as_secs() > 1_000_000_000, "{hostile:?}");
+        // The budget in iterations is what --help can quote.
+        assert_eq!(kdf_budget_opslimit(DEFAULT_KDF_BUDGET), 394_736_842);
+        assert_eq!(kdf_budget_opslimit(Duration::ZERO), 0);
+    }
+
+    /// SECURITY-R4 R4-04 / V1-ACCEPTANCE S4: `2^64-1` is refused in microseconds,
+    /// the upstream-legal 50 000 000 store passes, and `None` disables the check
+    /// (the caller asked for no limit).
+    #[test]
+    fn r4_04_a_hostile_opslimit_is_refused_and_a_slow_but_legal_one_passes() {
+        let hostile = Header::new(master_00_1f(), u64::MAX);
+        let error = hostile
+            .check_budget(Some(DEFAULT_KDF_BUDGET))
+            .expect_err("2^64-1 must be refused before deriving");
+        assert!(matches!(
+            error,
+            Error::OpslimitTooSlow {
+                opslimit: u64::MAX,
+                budget_secs: 60
+            }
+        ));
+        let text = error.to_string();
+        assert!(text.contains("--max-opslimit"), "actionable: {text}");
+
+        // REVIEW-R2 R2-1: the store upstream creates must still open (7.6 s).
+        assert!(Header::new(master_00_1f(), 50_000_000)
+            .check_budget(Some(DEFAULT_KDF_BUDGET))
+            .is_ok());
+        // The default and the warning threshold fit easily.
+        for ok in [DEFAULT_OPSLIMIT, WARN_OPSLIMIT] {
+            assert!(Header::new(master_00_1f(), ok)
+                .check_budget(Some(DEFAULT_KDF_BUDGET))
+                .is_ok());
+        }
+        // No budget: no refusal (an explicit ceiling or "no limit" was asked for).
+        assert!(hostile.check_budget(None).is_ok());
     }
 
     /// REVIEW-R2 R2-1: the opt-in ceiling is a *policy* knob, so a configured

@@ -1086,8 +1086,10 @@ mod imp {
     struct WindowContext {
         events: Box<dyn WindowEvents>,
         with_tray: bool,
-        /// Whether a real lock/logoff/disconnect was observed
-        /// (SECURITY-R3 R3-H-01: a re-unlock needs a lock before it).
+        /// Whether a WTS-**verified** lock was observed (SECURITY-R3 R3-H-01 for the
+        /// existence of the check, SECURITY-R4 R4-02 for the "verified" part: a
+        /// posted lock message must not arm this latch, or a posted lock+unlock pair
+        /// re-pushes the keys).
         saw_lock: bool,
         /// Whether the forged-notification warning was already logged, so a
         /// message flood cannot turn into a balloon-notification flood.
@@ -1121,24 +1123,29 @@ mod imp {
         let context = unsafe { &mut *context };
         match msg {
             WM_WTSSESSION_CHANGE => {
-                // SECURITY-R3 R3-H-01: Win32 has no message authentication, so any
-                // same-user process can post this message and a forged
-                // `WTS_SESSION_UNLOCK` used to push the keys with no user gesture.
-                // Two cheap checks shrink that a lot:
+                // SECURITY-R3 R3-H-01 / SECURITY-R4 R4-02: Win32 has no message
+                // authentication, so any same-user process can post this message. A
+                // forged `WTS_SESSION_UNLOCK` used to push the keys with no user
+                // gesture, and a forged LOCK+UNLOCK *pair* still did after R3,
+                // because the forged LOCK armed the "a lock was seen" latch. Three
+                // checks now stand in the way:
                 //
-                //   1. the notification must name *our* session (`lParam`), and
+                //   1. the notification must name *our* session (`lParam`);
                 //   2. an unlock is only acted on when the OS says the session is
-                //      really unlocked, and a lock was observed first.
+                //      really unlocked, and a lock was observed first;
+                //   3. that latch is only armed by a lock the OS confirms
+                //      (`machine::arms_lock_latch`), so the forged pair fails.
                 //
                 // Evictions are always accepted: removing keys is the safe
                 // direction, and refusing a real lock would be the worse failure.
                 if let Some(event) = Event::from_wts(wparam as u32) {
                     let message_session = lparam as u32;
                     let own_session = own_session_id().unwrap_or(0);
-                    let locked_now = if event == Event::SessionUnlocked {
-                        session_is_locked()
-                    } else {
-                        None
+                    // Asked for both directions: an unlock needs it to accept, a lock
+                    // needs it to arm the latch.
+                    let locked_now = match event {
+                        Event::SessionUnlocked | Event::Lock => session_is_locked(),
+                        _ => None,
                     };
                     if machine::accept_session_notification(
                         event,
@@ -1148,7 +1155,8 @@ mod imp {
                         context.saw_lock,
                     ) {
                         if event.is_eviction() {
-                            context.saw_lock = true;
+                            // SECURITY-R4 R4-02: a WTS-verified lock, and only that.
+                            context.saw_lock = machine::arms_lock_latch(event, locked_now);
                         }
                         context.events.on_session_event(event);
                     } else if !context.warned_forgery {

@@ -86,6 +86,41 @@ pub fn is_console_busy(code: u32) -> bool {
     code == ERROR_SHARING_VIOLATION
 }
 
+/// Read standard input **without** `std::io::Stdin`'s internal buffer.
+///
+/// `std::io::stdin()` is a `BufReader`: the first one-byte read pulls up to 8 KiB of
+/// the pipe into a buffer that lives until the process exits and cannot be reached,
+/// let alone wiped. SECURITY-R4 R4-06 measured exactly that — a piped passphrase was
+/// still in `wsecret pass` 5 ms before it exited, even after the prompt buffer itself
+/// had been turned into a `Zeroizing` allocation.
+///
+/// This hands the caller a `File` view of the *borrowed* standard-input handle, so a
+/// read returns exactly what was asked for and nothing is prefetched. The handle is
+/// wrapped in `ManuallyDrop` because `File::from_raw_handle` takes ownership; without
+/// it the `File`'s `Drop` would close the process's standard input.
+#[cfg(windows)]
+pub fn with_raw_stdin<T>(f: impl FnOnce(&mut dyn io::Read) -> T) -> T {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    let stdin = io::stdin();
+    // SAFETY: `stdin` owns the process's standard-input handle for the whole call, so
+    // the raw handle stays valid while the `File` borrows it. `from_raw_handle` would
+    // take ownership, hence `ManuallyDrop`: this `File` must never close stdin.
+    let mut file = std::mem::ManuallyDrop::new(unsafe {
+        std::fs::File::from_raw_handle(stdin.as_raw_handle())
+    });
+    f(&mut *file)
+}
+
+/// Non-Windows fallback: the same API, reading through `Stdin` (there is no
+/// `from_raw_handle` to borrow safely, and the Windows console path is what R4-06 is
+/// about).
+#[cfg(not(windows))]
+pub fn with_raw_stdin<T>(f: impl FnOnce(&mut dyn io::Read) -> T) -> T {
+    let mut stdin = io::stdin();
+    f(&mut stdin)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{
@@ -96,6 +131,7 @@ mod imp {
     use std::io;
     use std::ptr;
     use std::time::Duration;
+    use wsecret_core::Zeroizing;
 
     type Handle = *mut c_void;
 
@@ -230,11 +266,16 @@ mod imp {
         ///
         /// `ENABLE_LINE_INPUT` is left on, so the console hands back whole lines
         /// exactly like upstream's `ICANON`.
-        pub fn read_line(&mut self, max: usize) -> Result<Vec<u8>, LineError> {
+        ///
+        /// SECURITY-R4 R4-06: the raw UTF-16 buffer is a `Zeroizing` allocation and
+        /// the conversion goes straight to UTF-8 bytes — the previous version built a
+        /// `String` (a second heap copy of the passphrase) and left the UTF-16 buffer
+        /// unwiped, which the attacker measured at process exit.
+        pub fn read_line(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>, LineError> {
             if max == 0 {
                 return Err(LineError::TooLong);
             }
-            let mut buffer = vec![0u16; max];
+            let mut buffer = Zeroizing::new(vec![0u16; max]);
             let mut read = 0u32;
             // SAFETY: `buffer` is a live `max`-element allocation, `read` is a
             // valid out-parameter and `self.input` is a live console handle.
@@ -255,8 +296,18 @@ mod imp {
                 return Err(LineError::Eof);
             }
             let units = buffer.get(..read).unwrap_or(&buffer[..]);
-            let text = String::from_utf16(units).map_err(|_| LineError::Invalid)?;
-            Ok(text.into_bytes())
+            let mut bytes: Zeroizing<Vec<u8>> =
+                Zeroizing::new(Vec::with_capacity(read.saturating_add(2)));
+            // One UTF-8 character is at most four bytes; the scratch buffer is
+            // cleared after every character so a one-character passphrase does not
+            // survive on the stack.
+            let mut scratch = [0u8; 4];
+            for decoded in char::decode_utf16(units.iter().copied()) {
+                let character = decoded.map_err(|_| LineError::Invalid)?;
+                bytes.extend_from_slice(character.encode_utf8(&mut scratch).as_bytes());
+                scratch = [0u8; 4];
+            }
+            Ok(bytes)
         }
     }
 
@@ -382,6 +433,7 @@ mod imp {
 
     use super::{ConsoleError, LineError};
     use std::io;
+    use wsecret_core::Zeroizing;
 
     /// Unconstructible on this platform: [`Console::open`] always fails.
     #[derive(Debug)]
@@ -409,7 +461,7 @@ mod imp {
         }
 
         /// Always an error off Windows.
-        pub fn read_line(&mut self, _max: usize) -> Result<Vec<u8>, LineError> {
+        pub fn read_line(&mut self, _max: usize) -> Result<Zeroizing<Vec<u8>>, LineError> {
             Err(LineError::Io(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "no Win32 console on this platform",

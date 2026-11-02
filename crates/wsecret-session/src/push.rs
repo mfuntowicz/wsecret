@@ -51,7 +51,11 @@ pub trait AgentOps: fmt::Debug {
 /// reconnects on the next unlock instead of being wedged until logoff.
 ///
 /// Endpoint policy is `wsecret-ssh`'s (`docs/DEVIATIONS.md` D16): the well-known
-/// pipe, the `ssh-agent` service must be running, and `SSH_AUTH_SOCK` is ignored.
+/// pipe, the `ssh-agent` service must be running, and **no environment variable can
+/// move it** — not `SSH_AUTH_SOCK` (SECURITY-R1 H-02) and not
+/// `WSECRET_SSH_AUTH_SOCK` either (SECURITY-R4 R4-01: this is the process that pushes
+/// private keys unattended, so it must never be redirectable). The
+/// per-invocation `wsecret ssh load --agent <pipe>` flag belongs to the CLI only.
 #[derive(Debug, Default)]
 pub struct PipeAgent {
     agent: Option<Agent<PipeTransport>>,

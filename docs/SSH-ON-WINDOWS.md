@@ -161,9 +161,11 @@ store entry secret = "ssh-ed25519" | pubkey | privkey64 | comment   (agent wire 
 * Not all users use the Windows OpenSSH agent: **PuTTY/Pageant** speaks a different protocol and
   Git-for-Windows setups sometimes ship their own agent. wsecret does **not** read
   `SSH_AUTH_SOCK` (deviation D16: it is user-writable, so honouring it would let a same-user
-  stealer receive the next private key). A different agent must be requested explicitly with
-  `WSECRET_SSH_AUTH_SOCK`, and the default pipe is only used while the `ssh-agent` service is
-  running. Original plan, kept for context: detect `SSH_AUTH_SOCK` (Win32-OpenSSH
+  stealer receive the next private key), and since round 4 it does not honour
+  `WSECRET_SSH_AUTH_SOCK` either (R4-01: an environment variable is inherited by the helper and by
+  every child, so it cannot express consent). A different agent must be requested **per
+  invocation** with `wsecret ssh load --agent <pipe>`, and the default pipe is only used while the
+  `ssh-agent` service is running. Original plan, kept for context: detect `SSH_AUTH_SOCK` (Win32-OpenSSH
   honours it) and target the MS pipe by default; Pageant support is a later, separate client.
 
 ---
@@ -237,7 +239,7 @@ Details that matter:
 | 5 | Hello/TPM availability, enrollment state | Medium | Detect and fall back to passphrase/DPAPI |
 | 6 | WinUI 3 runtime dependency, pre-1.0 churn, logon-time rendering | Medium | Isolate UI; helper stays Win32 |
 | 7 | Legacy key shredding on SSD | Medium | Phrase honestly; recommend rotation over shredding |
-| 8 | WSL / Pageant / Git-Bash users hitting a different agent | Medium | Explicit `WSECRET_SSH_AUTH_SOCK` only (D16); document bridges; Pageant later |
+| 8 | WSL / Pageant / Git-Bash users hitting a different agent | Medium | Explicit `wsecret ssh load --agent <pipe>` only (D16, round 4); document bridges; Pageant later |
 
 ---
 

@@ -33,6 +33,16 @@ impl Zeroize for Vec<u8> {
     }
 }
 
+impl Zeroize for Vec<u16> {
+    /// SECURITY-R4 R4-06: a console passphrase arrives as UTF-16, and the buffer it
+    /// was read into must be wiped with the same volatile loop as everything else
+    /// (a `fill(0)` here is elidable, which is exactly how the passphrase survived to
+    /// process exit in the attacker's measurement).
+    fn zeroize(&mut self) {
+        crate::sys::memzero_u16(self.as_mut_slice());
+    }
+}
+
 impl Zeroize for String {
     fn zeroize(&mut self) {
         // No `unsafe` needed: move the bytes out, wipe them, then drop the (empty)
@@ -123,6 +133,16 @@ mod tests {
         let mut v = vec![0xa5u8; 64];
         v.zeroize();
         assert!(v.iter().all(|&b| b == 0));
+
+        // SECURITY-R4 R4-06: the UTF-16 console buffer is wiped too.
+        let mut wide: Vec<u16> = "hunter2".encode_utf16().collect();
+        wide.zeroize();
+        assert!(wide.iter().all(|&unit| unit == 0), "{wide:?}");
+
+        // SECURITY-R4 R4-06: the UTF-16 console buffer is wiped too.
+        let mut wide: Vec<u16> = "hunter2".encode_utf16().collect();
+        wide.zeroize();
+        assert!(wide.iter().all(|&unit| unit == 0), "{wide:?}");
 
         let mut s = String::from("hunter2");
         s.zeroize();

@@ -153,6 +153,9 @@ orchestrator.
 * Prefer std over crates; if a crate is truly needed, justify it in `docs/DEVIATIONS.md`.
 * Windows-first: `cfg!(windows)` paths may use raw Win32 `extern "system"` declarations; keep a
   non-Windows fallback that returns a clear `Unsupported` error rather than failing to compile.
+* Model routing for waves is fixed by `docs/MODEL-ROLES.md`: **MiMo-V2.6-Pro-RL for coding,
+  DeepSeek-V4.1-Flash-1017 for security review/investigation, Kimi K3 as judge**. The author and the
+  auditor of a change must never be the same model.
 * Report back: what you built, test names + counts, clippy/fmt status, anything you deliberately
   left out, and any new deviation.
 

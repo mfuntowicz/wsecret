@@ -61,6 +61,26 @@ pub enum Error {
     /// returns (`format::DEFAULT_MAX_OPSLIMIT` by default) so a hostile header
     /// cannot wedge a logon helper that nobody is watching.
     OpslimitTooBig(u64),
+    /// Deriving a key for this `opslimit` would take longer than the caller's
+    /// wall-clock budget (SECURITY-R4 R4-04, deviation D19).
+    ///
+    /// Also a policy value, not a format rule: the parser accepts every value
+    /// upstream accepts, and this refusal happens *before* any derivation, so a
+    /// hostile header costs a file read instead of a hang.
+    OpslimitTooSlow {
+        /// The iteration count found in the header.
+        opslimit: u64,
+        /// The budget the caller applied, in whole seconds.
+        budget_secs: u64,
+    },
+    /// The store path is a Windows device, not a file (SECURITY-R4 R4-03).
+    ///
+    /// `CON` blocks forever on an open (nobody can type), `NUL` silently discards
+    /// writes, and `\\.\…` reaches the device namespace — none of them is a store.
+    DevicePath {
+        /// The path that was refused (a path is not a key name, `PROJECT.md` §3.7).
+        path: String,
+    },
     /// The default store path could not be determined from the environment.
     NoStorePath,
     /// A base32 character outside `A-Z`, `2-7` (and not a terminator) was found.
@@ -96,6 +116,27 @@ impl fmt::Display for Error {
                 f,
                 "the store's opslimit is above the configured limit of {max}; refusing to derive a \
                  key (raise it with --max-opslimit or WSECRET_MAX_OPSLIMIT if this store is yours)"
+            ),
+            Error::OpslimitTooSlow {
+                opslimit,
+                budget_secs,
+            } => {
+                // SECURITY-R4 R4-04: name the value, the estimate, the budget and
+                // the escape hatch. Refused instantly, before any derivation.
+                let seconds = crate::format::estimated_kdf_time(*opslimit).as_secs();
+                write!(
+                    f,
+                    "the store's opslimit is {opslimit}: the key derivation would take about \
+                     {seconds} s, above the {budget_secs} s budget; refusing to derive a key \
+                     (pass --max-opslimit {opslimit}, or --max-opslimit 0 for no limit, if this \
+                     store is yours)"
+                )
+            }
+            Error::DevicePath { path } => write!(
+                f,
+                "{path} is a device, not a secret store: CON, NUL, COM1-9, LPT1-9 and the \\\\.\\ \
+                 namespace are refused because opening one blocks forever or discards writes; \
+                 use a real file path (SECRET_STORE, --store)"
             ),
             Error::NoStorePath => {
                 f.write_str("no store path: set SECRET_STORE or a home directory")
@@ -140,6 +181,21 @@ mod tests {
         assert!(big.contains("opslimit"), "{big}");
         assert!(big.contains("16777216"), "{big}");
         assert!(big.contains("--max-opslimit"), "actionable: {big}");
+        // SECURITY-R4 R4-04 / R4-03: both new refusals are actionable too.
+        let slow = Error::OpslimitTooSlow {
+            opslimit: u64::MAX,
+            budget_secs: 60,
+        }
+        .to_string();
+        assert!(slow.contains("18446744073709551615"), "{slow}");
+        assert!(slow.contains("--max-opslimit"), "actionable: {slow}");
+        assert!(slow.contains("budget"), "{slow}");
+        let device = Error::DevicePath {
+            path: "CON".to_string(),
+        }
+        .to_string();
+        assert!(device.contains("device"), "{device}");
+        assert!(device.contains("SECRET_STORE"), "actionable: {device}");
     }
 
     #[test]

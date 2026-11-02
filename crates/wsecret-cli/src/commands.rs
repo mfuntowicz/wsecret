@@ -147,6 +147,23 @@ fn usage_error(argc: usize, op: Op) -> bool {
     argc != 2 && (op.any() || argc != 3)
 }
 
+/// Refuse a name that starts with the tombstone prefix when a *new* entry would be
+/// created under it (SECURITY-R4 R4-09).
+///
+/// `DELETED:` is how upstream marks a deleted entry, and `Store::insert` reuses the
+/// first tombstone slot, so `set DELETED:x` stores a secret in a slot the next
+/// `set` will overwrite: the user sees their secret vanish with no error. Refusing
+/// the name costs nothing (upstream has no such feature) and changes no format byte.
+pub(crate) fn check_creatable_name(name: &str) -> Result<(), Failure> {
+    if name.as_bytes().starts_with(format::DELETED_PREFIX) {
+        return Err(Failure::Fatal(Error::Arguments(
+            "a key name cannot start with DELETED:, which marks a deleted entry (the next write \
+             would reuse and overwrite this one)",
+        )));
+    }
+    Ok(())
+}
+
 /// `init [opslimit]` — create the store, exactly one 512-byte header block.
 fn cmd_init(app: &mut App, argv: &[String]) -> Outcome {
     // Upstream runs a nested `argz` with a single `opslimit` option, so `help`
@@ -194,16 +211,12 @@ fn cmd_init(app: &mut App, argv: &[String]) -> Outcome {
     }
 
     // REVIEW-R2 R2-1: upstream's `argz_ull opslimit` has no `.max`, so any value
-    // `>= 100` is a legitimate store and is created here too. Two things still
-    // happen: an explicit policy ceiling (`--max-opslimit`) refuses, and a value
-    // slow enough to matter warns on stderr.
-    if let Some(max) = app.max_opslimit() {
-        if opslimit.value > max {
-            return Err(Failure::Fatal(Error::Core(
-                wsecret_core::Error::OpslimitTooBig(max),
-            )));
-        }
-    }
+    // `>= 100` is a legitimate store and is created here too. Three things still
+    // happen: an explicit policy ceiling (`--max-opslimit`) refuses, the KDF time
+    // budget refuses a value that could never be unlocked inside it
+    // (SECURITY-R4 R4-04), and any non-default value is announced on stderr
+    // (SECURITY-R4 R4-05).
+    app.check_opslimit(opslimit.value)?;
     app.warn_slow_opslimit(opslimit.value)?;
     Store::create(app.store_path(), opslimit.value)?;
     Ok(0)
@@ -229,8 +242,8 @@ fn cmd_list(app: &mut App, argv: &[String]) -> Outcome {
     let needle = argv.get(1).map(|needle| needle.as_bytes());
     let vault = Vault::open(app, false, true)?;
     let (names, report) = vault.store.list_with_report(&vault.key, needle)?;
-    for name in names {
-        app.out(&name)?;
+    for name in &names {
+        app.out(name)?;
         app.out(b"\n")?;
     }
     if report.corrupt > 0 {
@@ -239,6 +252,21 @@ fn cmd_list(app: &mut App, argv: &[String]) -> Outcome {
         let line = format!(
             "warning: {} of {} entries could not be read and are missing from this list\n",
             report.corrupt, report.entries
+        );
+        app.err(line.as_bytes())?;
+    }
+    // SECURITY-R4 R4-07 (optional hardening): a replayed or duplicated block makes
+    // the same name appear twice, which is never legitimate and is the visible half
+    // of a block-level tamper. stdout is unchanged (upstream parity); the note goes
+    // to stderr.
+    let mut sorted: Vec<&[u8]> = names.iter().map(|name| name.as_slice()).collect();
+    sorted.sort_unstable();
+    let duplicates = sorted.windows(2).filter(|pair| pair[0] == pair[1]).count();
+    if duplicates > 0 {
+        let line = format!(
+            "warning: {duplicates} key name(s) appear more than once; a store written by wsecret \
+             never does that, so the file may have been tampered with (a replayed or duplicated \
+             block). Delete the entry and check the file\n"
         );
         app.err(line.as_bytes())?;
     }
@@ -351,6 +379,13 @@ fn do_impl(app: &mut App, argv: &[String], op: Op) -> Outcome {
     let (Some(key), Some(new_key)) = (argv.get(1), argv.get(argc - 1)) else {
         return Ok(-1);
     };
+    // SECURITY-R4 R4-09: `DELETED:` marks a deleted entry, and the next write
+    // reuses that slot — so a *new* entry stored under such a name is silently
+    // destroyed later. `update KEY DELETED:KEY` stays allowed: that is upstream's
+    // documented delete idiom (and what `store::remove` does internally).
+    if op.create {
+        check_creatable_name(new_key)?;
+    }
 
     let mut vault = Vault::open(app, true, true)?;
     let old = vault.get(app, Some(key.as_bytes()), op.create)?;

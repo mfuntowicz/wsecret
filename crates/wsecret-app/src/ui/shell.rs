@@ -89,14 +89,42 @@ pub enum SshAction {
 }
 
 /// Immutable input the component is created with.
+///
+/// Deliberately carries **no** passphrase (SECURITY-R4 R4-06): the toolkit clones
+/// this value and keeps it for the life of the window, so a passphrase stored here
+/// would outlive the unlock by the whole run. The smoke passphrase is handed over
+/// through [`park_smoke_passphrase`] instead, which the component empties as it is
+/// created.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellInput {
     /// The store to open.
     pub store_path: PathBuf,
     /// Run the headless smoke path.
     pub smoke: bool,
-    /// The throwaway passphrase, in smoke mode only.
-    pub smoke_passphrase: Option<SecretText>,
+}
+
+/// One-shot hand-off of the `--smoke --passphrase` value (SECURITY-R4 R4-06).
+///
+/// `ui::run` parks the bytes here and drops its own `Zeroizing` buffer; `Shell::create`
+/// *takes* them, so the cell is empty for the rest of the run. Only the smoke path
+/// ever fills it: the interactive passphrase is typed into the widget and reaches
+/// `Shell` through `Msg::PassphraseChanged`.
+static SMOKE_PASSPHRASE: std::sync::Mutex<Option<SecretText>> = std::sync::Mutex::new(None);
+
+/// Park the smoke passphrase for the component that is about to be created.
+pub(super) fn park_smoke_passphrase(bytes: Vec<u8>) {
+    let mut cell = SMOKE_PASSPHRASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cell = Some(SecretText::new(bytes));
+}
+
+/// Take the parked smoke passphrase, if any (the cell is empty afterwards).
+fn take_smoke_passphrase() -> Option<SecretText> {
+    let mut cell = SMOKE_PASSPHRASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cell.take()
 }
 
 /// The SSH page's state.
@@ -367,14 +395,23 @@ impl Shell {
         match outcome {
             Ok((session, list)) => {
                 let entries = list.names.len();
-                self.status = if list.corrupt > 0 {
-                    format!(
-                        "{entries} entries listed, {} could not be read",
-                        list.corrupt
-                    )
-                } else {
-                    format!("unlocked: {entries} entries")
+                // SECURITY-R4 R4-05: a store whose `opslimit` is not the default can be
+                // a tampered store (and then the list above is empty). The warning
+                // replaces the ordinary status line and is printed in smoke mode too,
+                // so the one visible signal is not lost.
+                let opslimit_warning = session.opslimit_warning();
+                self.status = match (&opslimit_warning, list.corrupt) {
+                    (Some(warning), _) => warning.clone(),
+                    (None, 0) => format!("unlocked: {entries} entries"),
+                    (None, corrupt) => {
+                        format!("{entries} entries listed, {corrupt} could not be read")
+                    }
                 };
+                if self.input.smoke {
+                    if let Some(warning) = &opslimit_warning {
+                        println!("SMOKE opslimit_warning={warning}");
+                    }
+                }
                 self.names = list.names;
                 self.corrupt = list.corrupt;
                 self.search.clear();
@@ -698,9 +735,7 @@ impl Component for Shell {
             epoch: 0,
             tick_serial: 0,
             passphrase: wsecret_core::Zeroizing::new(
-                input
-                    .smoke_passphrase
-                    .as_ref()
+                take_smoke_passphrase()
                     .map(|secret| String::from_utf8_lossy(secret.as_bytes()).into_owned())
                     .unwrap_or_default(),
             ),
@@ -979,22 +1014,28 @@ fn probe_window(started: Instant, smoke: bool) -> Result<WindowReady, String> {
 }
 
 /// Start the app. Returns the process exit code.
-pub fn run(options: &Options) -> Result<u8, String> {
-    let store_path = match &options.store {
+///
+/// Takes [`Options`] by value so the `--smoke --passphrase` buffer can be parked for
+/// the component and wiped here instead of living in `main`'s stack for the whole
+/// run (SECURITY-R4 R4-06).
+pub fn run(options: Options) -> Result<u8, String> {
+    let Options {
+        store,
+        smoke,
+        passphrase,
+    } = options;
+    let store_path = match &store {
         Some(path) => path.clone(),
         None => wsecret_core::store::default_path()
             .map_err(|error| format!("no store path: {error}"))?,
     };
-    let input = ShellInput {
-        store_path,
-        smoke: options.smoke,
-        smoke_passphrase: if options.smoke {
-            Some(SecretText::new(options.passphrase.to_vec()))
-        } else {
-            None
-        },
-    };
-    let smoke = options.smoke;
+    if smoke {
+        // Parked for `Shell::create`, which empties the cell; the buffer below is
+        // wiped by its `Zeroizing` drop right away.
+        park_smoke_passphrase(passphrase.to_vec());
+    }
+    drop(passphrase);
+    let input = ShellInput { store_path, smoke };
     let outcome = App::run_component::<Shell>(input);
     // REVIEW-R3 R3-11: the 30-second clear is a sleeping task, so closing the
     // window first would leave the secret on the clipboard for good. Run the same

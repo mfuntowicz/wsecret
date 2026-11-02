@@ -60,7 +60,7 @@ pub static SSH_TABLE: &[Command] = &[
     },
     Command {
         name: "load",
-        help: "Push stored keys into the SSH agent",
+        help: "Push stored keys into the SSH agent (--agent <pipe> sends them there)",
         group: 1,
         run: cmd_load,
     },
@@ -206,6 +206,59 @@ fn usage(app: &mut App, argv: &[String], tail: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Parse the `--agent <pipe>` flag out of a sub-command's arguments
+/// (SECURITY-R4 R4-01).
+///
+/// Returns the remaining positional arguments and the endpoint, if one was named;
+/// `None` means "a usage error was already printed".
+///
+/// An endpoint is only ever taken from this **per-invocation** flag: no environment
+/// variable is consulted (`docs/DEVIATIONS.md` D16), because a variable is inherited
+/// by every child process and can be persisted with `setx`, and therefore cannot
+/// express consent to hand a private key to a pipe.
+/// What [`parse_agent_flag`] found: the positional arguments and, when the user
+/// named one, the `--agent` endpoint.
+type ParsedAgentFlag = (Vec<String>, Option<String>);
+
+fn parse_agent_flag(
+    app: &mut App,
+    argv: &[String],
+    tail: &str,
+) -> Result<Option<ParsedAgentFlag>, Failure> {
+    let mut positional = Vec::new();
+    let mut endpoint: Option<String> = None;
+    let mut index = 1usize;
+    while let Some(token) = argv.get(index) {
+        let value = if token == "--agent" {
+            match argv.get(index + 1) {
+                Some(value) => Some(value.clone()),
+                None => {
+                    app.err(b"Option --agent requires a pipe name\n")?;
+                    usage(app, argv, tail)?;
+                    return Ok(None);
+                }
+            }
+        } else {
+            token.strip_prefix("--agent=").map(str::to_string)
+        };
+        match value {
+            Some(value) => {
+                if endpoint.is_some() {
+                    app.err(b"Option --agent is already set\n")?;
+                    return Ok(None);
+                }
+                endpoint = Some(value);
+                index += if token == "--agent" { 2 } else { 1 };
+            }
+            None => {
+                positional.push(token.clone());
+                index += 1;
+            }
+        }
+    }
+    Ok(Some((positional, endpoint)))
+}
+
 /// Every stored entry that decodes as an SSH key, in file order.
 fn collect_keys(
     vault: &mut Vault,
@@ -259,6 +312,8 @@ fn cmd_gen(app: &mut App, argv: &[String]) -> Outcome {
     let Some(name) = argv.get(1) else {
         return Ok(-1);
     };
+    // SECURITY-R4 R4-09: a `DELETED:` name would be reused by the next write.
+    crate::commands::check_creatable_name(name)?;
     let mut vault = Vault::open(app, true, true)?;
     // `create` semantics: an existing name is fatal, a fresh store asks for the
     // passphrase twice — exactly like `set`.
@@ -287,6 +342,9 @@ fn cmd_import(app: &mut App, argv: &[String]) -> Outcome {
     let (Some(name), Some(path)) = (argv.get(1), argv.get(2)) else {
         return Ok(-1);
     };
+    // SECURITY-R4 R4-09: refuse a tombstone name before reading the key file, so a
+    // refused import never asks for a shred confirmation it cannot honour.
+    crate::commands::check_creatable_name(name)?;
 
     let data = Zeroizing::new(
         std::fs::read(path).map_err(|source| Error::io("reading the key file", source))?,
@@ -346,20 +404,38 @@ fn shred_file(path: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `ssh load [NAME...]` — push stored keys into the agent.
+/// `ssh load [NAME...] [--agent <pipe>]` — push stored keys into the agent.
+///
+/// SECURITY-R4 R4-01: the endpoint is the machine-wide OpenSSH pipe unless the user
+/// names another one **on this command line**. `--agent` is the only way to move it
+/// (Pageant bridge, forwarded socket), and the help text says what that means,
+/// because this is the one command that hands private keys to whoever owns the pipe.
 fn cmd_load(app: &mut App, argv: &[String]) -> Outcome {
-    if argz::help_requested(argv) {
-        usage(app, argv, " [NAME...]")?;
+    let tail = " [NAME...] [--agent <pipe>]";
+    // `ssh … help` is intercepted by `cmd_ssh` (upstream's `argz_help` scans every
+    // token), so the usage line is printed where it can actually be reached: on a
+    // malformed `--agent`.
+    let Some((positional, endpoint)) = parse_agent_flag(app, argv, tail)? else {
         return Ok(-1);
+    };
+    // SECURITY-R4 R4-01: naming a pipe is the one way to move the endpoint, and this
+    // is the one command that hands private keys to whoever owns it. Say so every
+    // time, on stderr, so it also lands in a script's log.
+    if let Some(path) = &endpoint {
+        let line = format!(
+            "warning: --agent sends the private keys to {path}; only point it at an agent you own \
+             (no environment variable can move the endpoint)\n"
+        );
+        app.err(line.as_bytes())?;
     }
     let mut vault = Vault::open(app, false, true)?;
-    let wanted: Vec<String> = argv[1..].to_vec();
+    let wanted: Vec<String> = positional;
     let keys = collect_keys(&mut vault, &wanted)?;
     if keys.is_empty() {
         app.err(b"the store holds no SSH keys\n")?;
         return Ok(0);
     }
-    let mut agent = app.connect_agent()?;
+    let mut agent = app.connect_agent_at(endpoint.as_deref())?;
     let mut failed = 0usize;
     for (name, key) in &keys {
         let ssh_key = key.to_ssh_key();

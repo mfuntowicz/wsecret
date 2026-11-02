@@ -387,6 +387,22 @@ mod imp {
         )
     }
 
+    /// Wipe a UTF-16 buffer with the same volatile write loop as
+    /// [`hydrogen_sys::memzero`] (SECURITY-R4 R4-06: a console passphrase arrives as
+    /// UTF-16, and a `String` round trip leaves a second, unwiped heap copy).
+    pub(crate) fn memzero_u16(buffer: &mut [u16]) {
+        // SAFETY: `&mut [u16]` is a contiguous, exclusive, 2-byte-aligned region of
+        // `2 * len` bytes, so viewing it as `&mut [u8]` of that exact length is
+        // valid; `memzero` only writes zero bytes, which encode the valid `u16` 0.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                buffer.as_mut_ptr().cast::<u8>(),
+                core::mem::size_of_val(buffer),
+            )
+        };
+        hydrogen_sys::memzero(bytes);
+    }
+
     /// Held for as long as the byte range must stay locked.
     pub(crate) struct RangeLock<'a> {
         file: &'a File,
@@ -487,11 +503,19 @@ mod imp {
     pub(crate) fn open_read(path: &Path) -> io::Result<File> {
         File::open(path)
     }
+
+    /// Wipe a UTF-16 buffer. There is no `unsafe` on this target (the crate root
+    /// forbids it) and no console passphrase path either.
+    pub(crate) fn memzero_u16(buffer: &mut [u16]) {
+        for value in buffer.iter_mut() {
+            *value = 0;
+        }
+    }
 }
 
 #[cfg(all(windows, test))]
 pub(crate) use imp::dacl_sddl;
-pub(crate) use imp::{create_new, lock_range, open_read, open_rw};
+pub(crate) use imp::{create_new, lock_range, memzero_u16, open_read, open_rw};
 
 #[cfg(test)]
 mod tests {

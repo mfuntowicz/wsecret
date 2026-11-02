@@ -100,6 +100,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use wsecret_core::Zeroizing;
 use wsecret_ssh::Agent;
@@ -126,7 +127,13 @@ pub struct App {
     pub(crate) term: Box<dyn Term>,
     connect: Connector,
     /// Policy ceiling on the store's `opslimit` (`--max-opslimit`, D17).
+    ///
+    /// `None` means "no explicit ceiling": the KDF **time budget** below applies
+    /// instead (deviation D19).
     max_opslimit: Option<u64>,
+    /// Wall-clock budget for one key derivation, used when no explicit ceiling was
+    /// configured (SECURITY-R4 R4-04, deviation D19). `None` = no budget.
+    kdf_budget: Option<Duration>,
     /// `--non-interactive`: a prompt that would need a human fails instead (D18).
     non_interactive: bool,
     /// Whether the slow-`opslimit` warning was already printed (once per process).
@@ -139,6 +146,7 @@ impl fmt::Debug for App {
             .field("store_path", &self.store_path)
             .field("term", &self.term)
             .field("max_opslimit", &self.max_opslimit)
+            .field("kdf_budget", &self.kdf_budget)
             .field("non_interactive", &self.non_interactive)
             .finish_non_exhaustive()
     }
@@ -147,24 +155,69 @@ impl fmt::Debug for App {
 impl App {
     /// Build an `App` around an explicit store path, terminal and agent connector.
     ///
-    /// Defaults are the parity ones: no `opslimit` ceiling (warn instead) and
-    /// prompts allowed.
+    /// Defaults are the parity ones plus the round-4 DoS guard: no explicit
+    /// `opslimit` ceiling, a [`wsecret_core::format::DEFAULT_KDF_BUDGET`] time
+    /// budget (deviation D19), and prompts allowed. The budget means a hostile
+    /// header cannot hang the process, while every store upstream can create still
+    /// opens (50 000 000 is ~7.6 s).
     pub fn new(store_path: impl Into<PathBuf>, term: Box<dyn Term>, connect: Connector) -> App {
         App {
             store_path: store_path.into(),
             term,
             connect,
             max_opslimit: None,
+            kdf_budget: Some(wsecret_core::format::DEFAULT_KDF_BUDGET),
             non_interactive: false,
             warned_opslimit: false,
         }
     }
 
     /// Set the policy ceiling on the store's `opslimit` (`--max-opslimit`, D17).
+    ///
+    /// `Some(_)` replaces the time budget with an explicit numeric ceiling: naming
+    /// a number is the user saying how much derivation time they accept. `Some(0)`
+    /// is "no explicit ceiling" (R4-16 — the helper documents `0` the same way), so
+    /// the KDF time budget stays in force; there is no way to turn both guards off
+    /// from the environment.
     #[must_use]
     pub fn with_max_opslimit(mut self, max: Option<u64>) -> App {
-        self.max_opslimit = max;
+        match max {
+            Some(0) | None => {
+                self.max_opslimit = None;
+                self.kdf_budget = Some(wsecret_core::format::DEFAULT_KDF_BUDGET);
+            }
+            Some(max) => {
+                self.max_opslimit = Some(max);
+                self.kdf_budget = None;
+            }
+        }
         self
+    }
+
+    /// Set the wall-clock budget directly (tests and the no-ceiling case).
+    #[must_use]
+    pub fn with_kdf_budget(mut self, budget: Option<Duration>) -> App {
+        self.kdf_budget = budget;
+        self
+    }
+
+    /// In-place form of [`App::with_max_opslimit`], used by the option parser.
+    pub(crate) fn apply_max_opslimit(&mut self, max: Option<u64>) {
+        match max {
+            Some(0) | None => {
+                self.max_opslimit = None;
+                self.kdf_budget = Some(wsecret_core::format::DEFAULT_KDF_BUDGET);
+            }
+            Some(max) => {
+                self.max_opslimit = Some(max);
+                self.kdf_budget = None;
+            }
+        }
+    }
+
+    /// Whether prompts are forbidden.
+    pub fn is_non_interactive(&self) -> bool {
+        self.non_interactive
     }
 
     /// Forbid prompts: anything that would need one fails with exit 1 (D18).
@@ -174,14 +227,33 @@ impl App {
         self
     }
 
-    /// The policy ceiling currently in force (`None` = no ceiling).
+    /// The policy ceiling currently in force (`None` = no explicit ceiling).
     pub fn max_opslimit(&self) -> Option<u64> {
         self.max_opslimit
     }
 
-    /// Whether prompts are forbidden.
-    pub fn is_non_interactive(&self) -> bool {
-        self.non_interactive
+    /// The wall-clock budget in force (`None` = no budget).
+    pub fn kdf_budget(&self) -> Option<Duration> {
+        self.kdf_budget
+    }
+
+    /// Refuse an `opslimit` before any key is derived (SECURITY-R4 R4-04).
+    ///
+    /// Two policy knobs, never a format rule: an explicit `--max-opslimit` is a
+    /// numeric ceiling (and disables the budget), otherwise the budget turns the
+    /// header value into an estimated wall-clock time with the measured
+    /// 152 ns/iteration cost and refuses an overrun instantly (deviation D19).
+    pub(crate) fn check_opslimit(&self, opslimit: u64) -> Result<(), Failure> {
+        if let Some(max) = self.max_opslimit {
+            if opslimit > max {
+                return Err(Failure::Fatal(Error::Core(
+                    wsecret_core::Error::OpslimitTooBig(max),
+                )));
+            }
+            return Ok(());
+        }
+        wsecret_core::format::check_kdf_budget(opslimit, self.kdf_budget)
+            .map_err(|error| Failure::Fatal(Error::Core(error)))
     }
 
     /// Print the "this opslimit is slow" warning once, on stderr.
@@ -236,9 +308,21 @@ impl App {
         Ok(input)
     }
 
-    /// Open the SSH agent through the injected connector.
+    /// Open the SSH agent through the injected connector, at the default endpoint.
     pub(crate) fn connect_agent(&mut self) -> Result<Agent<Transport>, Failure> {
-        (self.connect)().map_err(|error| Failure::Fatal(Error::Ssh(error)))
+        self.connect_agent_at(None)
+    }
+
+    /// Open the SSH agent at `endpoint` (the `--agent <pipe>` flag), or at the
+    /// default pipe when it is `None`.
+    ///
+    /// SECURITY-R4 R4-01: only an explicit per-invocation argument gets here. No
+    /// environment variable is consulted anywhere on this path.
+    pub(crate) fn connect_agent_at(
+        &mut self,
+        endpoint: Option<&str>,
+    ) -> Result<Agent<Transport>, Failure> {
+        (self.connect)(endpoint).map_err(|error| Failure::Fatal(Error::Ssh(error)))
     }
 
     /// Parse and run one command line (`argv[0]` is the program name).
@@ -280,7 +364,11 @@ impl App {
                 }
                 (_, Some(value)) => match argz::parse_ull(&value) {
                     Ok(parsed) => {
-                        self.max_opslimit = Some(parsed);
+                        // R4-16 consistency: `0` means "no explicit ceiling" in
+                        // both binaries (the helper documents `0` the same way).
+                        // The KDF time budget then still applies, so `0` is not a
+                        // way to hand the process a 2^64-1 header.
+                        self.apply_max_opslimit(Some(parsed));
                         index += if token == "--max-opslimit" { 2 } else { 1 };
                     }
                     Err(_) => {
@@ -351,7 +439,7 @@ pub fn run_env(args: impl IntoIterator<Item = OsString>) -> i32 {
     let mut app = App::new(
         store_path,
         Box::new(RealTerm::from_env()),
-        Box::new(transport::connect_default),
+        Box::new(transport::connect),
     );
     // The two wsecret-only knobs are also settable from the environment, so a
     // wrapper script or a CI job can set them once (deviations D17/D18).
@@ -431,7 +519,7 @@ mod tests {
             let app = App::new(
                 store.clone(),
                 Box::new(term.clone()),
-                Box::new(move || Ok(Agent::new(Transport::Fake(probe.clone())))),
+                Box::new(move |_endpoint| Ok(Agent::new(Transport::Fake(probe.clone())))),
             );
             Harness {
                 dir,
@@ -450,7 +538,7 @@ mod tests {
             let app = App::new(
                 store.clone(),
                 Box::new(term.clone()),
-                Box::new(|| {
+                Box::new(|_endpoint| {
                     Err(wsecret_ssh::Error::AgentUnavailable(
                         "the ssh-agent service is not running".to_string(),
                     ))
@@ -633,9 +721,19 @@ mod tests {
         assert!(warning.starts_with("warning: "), "{warning}");
         assert!(warning.contains("50000000"), "{warning}");
 
-        // A value at the threshold is silent.
+        // SECURITY-R4 R4-05: every value except the default is announced now, so
+        // the threshold value gets a quiet `note:` instead of silence. (R2-1 pinned
+        // "warn above 2^24"; the round-4 fix made the below-default direction loud
+        // as well, because a silent empty vault is the tamper signal.)
         let mut harness = Harness::new("opslimit-warn-ok");
         assert_eq!(harness.run(&["init", "16777216"]), 0);
+        let note = harness.stderr();
+        assert!(note.starts_with("note: "), "{note}");
+        assert!(note.contains("16777216"), "{note}");
+
+        // …while the upstream default stays silent.
+        let mut harness = Harness::new("opslimit-default-silent");
+        assert_eq!(harness.run(&["init"]), 0);
         assert!(harness.stderr().is_empty(), "{}", harness.stderr());
     }
 
@@ -795,13 +893,13 @@ mod tests {
     fn r2_6_a_full_length_line_is_input_too_long() {
         use crate::sys::LineError;
         use crate::term::validate_line;
-        let mut full = vec![b'a'; 128];
+        let mut full = Zeroizing::new(vec![b'a'; 128]);
         full.push(b'\n');
-        assert!(matches!(validate_line(&full, 128), Err(LineError::TooLong)));
+        assert!(matches!(validate_line(full, 128), Err(LineError::TooLong)));
         // 127 + CRLF (what a Windows console returns) is accepted.
-        let mut console = vec![b'a'; 127];
+        let mut console = Zeroizing::new(vec![b'a'; 127]);
         console.extend_from_slice(b"\r\n");
-        assert_eq!(validate_line(&console, 128).unwrap().len(), 127);
+        assert_eq!(validate_line(console, 128).unwrap().len(), 127);
     }
 
     /// REVIEW-R2 R2-9: `argz_help` scans every token, so `ssh gen help` is a help
@@ -1404,7 +1502,7 @@ DELETED:b
             self.app = App::new(
                 self.store.clone(),
                 Box::new(self.term.clone()),
-                Box::new(move || Ok(Agent::new(Transport::Fake(probe.clone())))),
+                Box::new(move |_endpoint| Ok(Agent::new(Transport::Fake(probe.clone())))),
             )
             .with_max_opslimit(max);
         }
@@ -1415,7 +1513,7 @@ DELETED:b
             self.app = App::new(
                 self.store.clone(),
                 Box::new(self.term.clone()),
-                Box::new(move || Ok(Agent::new(Transport::Fake(probe.clone())))),
+                Box::new(move |_endpoint| Ok(Agent::new(Transport::Fake(probe.clone())))),
             )
             .with_non_interactive(value);
         }
@@ -1429,8 +1527,246 @@ DELETED:b
             self.app = App::new(
                 self.store.clone(),
                 Box::new(self.term.clone()),
-                Box::new(move || Ok(Agent::new(Transport::Fake(probe.clone())))),
+                Box::new(move |_endpoint| Ok(Agent::new(Transport::Fake(probe.clone())))),
             );
         }
+    }
+
+    /// Overwrite the header `opslimit` the way a file writer (sync client, backup,
+    /// malware) would — SECURITY-R4 R4-04/R4-05 both start from this.
+    fn patch_opslimit(store: &std::path::Path, value: u64) {
+        let mut raw = std::fs::read(store).unwrap();
+        raw[wsecret_core::format::HEADER_OPSLIMIT_OFFSET..wsecret_core::format::HEADER_USED]
+            .copy_from_slice(&value.to_le_bytes());
+        std::fs::write(store, &raw).unwrap();
+    }
+
+    /// SECURITY-R4 R4-01 (the round-4 HIGH): the endpoint a key goes to is never
+    /// taken from the environment. The connector is asked for `None` (the default
+    /// pipe + service check) unless the user named a pipe **on this command line**.
+    #[test]
+    fn r4_01_ssh_load_takes_the_endpoint_only_from_an_explicit_agent_flag() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = TestDir::new("r4-01-agent");
+        let store = dir.file("store");
+        let term = SharedTerm::new(FakeTerm::new());
+        let agent = SharedFake::new();
+        let probe = agent.clone();
+        let seen: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorder = seen.clone();
+        let mut app = App::new(
+            store.clone(),
+            Box::new(term.clone()),
+            Box::new(move |endpoint| {
+                recorder.borrow_mut().push(endpoint.map(str::to_string));
+                Ok(Agent::new(Transport::Fake(probe.clone())))
+            }),
+        );
+        let mut run = |args: &[&str]| {
+            term.clear_output();
+            let mut argv = vec!["wsecret".to_string()];
+            argv.extend(args.iter().map(|arg| arg.to_string()));
+            app.run(&argv)
+        };
+        assert_eq!(run(&["init"]), 0);
+        term.push_answer("pw");
+        term.push_answer("pw");
+        assert_eq!(run(&["ssh", "gen", "work"]), 0);
+
+        // Default: the connector is asked for the default endpoint (None), no
+        // matter what the environment says — the resolution lives in
+        // `wsecret-ssh::agent::tests::r4_01_*`, and this asserts the CLI never has
+        // another source for it.
+        term.push_answer("pw");
+        assert_eq!(run(&["ssh", "load"]), 0, "{}", term.stderr());
+        assert_eq!(seen.borrow().as_slice(), &[None]);
+        assert_eq!(agent.public_blobs().len(), 1);
+
+        // An explicit per-invocation endpoint is honoured.
+        term.push_answer("pw");
+        assert_eq!(
+            run(&["ssh", "load", "--agent", r"\\.\pipe\pageant"]),
+            0,
+            "{}",
+            term.stderr()
+        );
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[None, Some(r"\\.\pipe\pageant".to_string())]
+        );
+
+        // Names and the flag can be mixed; `--agent=<pipe>` works too.
+        term.push_answer("pw");
+        assert_eq!(
+            run(&["ssh", "load", "work", r"--agent=\\.\pipe\other"]),
+            0,
+            "{}",
+            term.stderr()
+        );
+        assert_eq!(
+            seen.borrow().last(),
+            Some(&Some(r"\\.\pipe\other".to_string()))
+        );
+
+        // A missing value is a usage error, not a silent default.
+        assert_eq!(run(&["ssh", "load", "--agent"]), 255);
+        assert!(
+            term.stderr().contains("--agent requires a pipe name"),
+            "{}",
+            term.stderr()
+        );
+    }
+
+    /// SECURITY-R4 R4-03 (V1-ACCEPTANCE S3): `SECRET_STORE=CON` used to hang the
+    /// CLI forever. It is a typed, instant refusal now — no prompt, no open.
+    #[test]
+    fn r4_03_a_device_store_path_is_refused_instantly() {
+        let term = SharedTerm::new(FakeTerm::new());
+        let mut app = App::new(
+            "CON",
+            Box::new(term.clone()),
+            Box::new(|_endpoint| Err(wsecret_ssh::Error::AgentUnavailable("unused".to_string()))),
+        );
+        let started = std::time::Instant::now();
+        let rc = app.run(&["wsecret".to_string(), "list".to_string()]);
+        assert_eq!(rc, 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let fatal = term.stderr();
+        assert!(fatal.contains("is a device"), "{fatal}");
+        assert!(fatal.contains("SECRET_STORE"), "{fatal}");
+        assert!(term.prompts().is_empty(), "no passphrase may be asked");
+
+        // `init` on a device is refused too (nothing may be written).
+        let term = SharedTerm::new(FakeTerm::new());
+        let mut app = App::new("NUL", Box::new(term.clone()), Box::new(|_| unreachable!()));
+        assert_eq!(app.run(&["wsecret".to_string(), "init".to_string()]), 1);
+        assert!(term.stderr().contains("is a device"), "{}", term.stderr());
+    }
+
+    /// SECURITY-R4 R4-04 (V1-ACCEPTANCE S4): a `2^64-1` header is refused in well
+    /// under a second, before the KDF and before the prompt; the upstream-legal
+    /// 50 000 000 store still opens; `--max-opslimit 0` is "no explicit ceiling"
+    /// (R4-16), not "deny everything".
+    #[test]
+    fn r4_04_a_hostile_opslimit_is_refused_and_max_opslimit_zero_is_not_deny_all() {
+        let mut harness = Harness::new("r4-04-hostile");
+        harness.init_and_set("k", "v");
+        patch_opslimit(&harness.store, u64::MAX);
+        let started = std::time::Instant::now();
+        assert_eq!(harness.run(&["list"]), 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the refusal must not derive anything: {:?}",
+            started.elapsed()
+        );
+        let fatal = harness.stderr();
+        assert!(fatal.contains("opslimit"), "{fatal}");
+        assert!(fatal.contains("budget"), "{fatal}");
+        assert!(fatal.contains("--max-opslimit"), "{fatal}");
+        assert!(
+            harness.term.prompts().len() == 2,
+            "only the two init prompts happened"
+        );
+
+        // An explicit numeric ceiling replaces the budget: naming the value the
+        // store holds is consent (and `None` was already tested in R2-1).
+        let mut harness = Harness::new("r4-04-explicit");
+        assert_eq!(harness.run(&["init", "50000000"]), 0);
+        harness.max_opslimit(Some(50_000_000));
+        harness.answer("pw");
+        harness.answer("pw");
+        assert_eq!(harness.run(&["list"]), 0, "{}", harness.stderr());
+
+        // R4-16: `0` means "no explicit ceiling" in both binaries — the time
+        // budget (not a deny-all) is what remains in force.
+        let mut harness = Harness::new("r4-16-zero");
+        harness.max_opslimit(Some(0));
+        assert!(harness.app.max_opslimit().is_none());
+        assert_eq!(
+            harness.app.kdf_budget(),
+            Some(wsecret_core::format::DEFAULT_KDF_BUDGET)
+        );
+        assert_eq!(harness.run(&["init"]), 0, "{}", harness.stderr());
+        harness.answer("pw");
+        harness.answer("pw");
+        assert_eq!(harness.run(&["list"]), 0, "{}", harness.stderr());
+    }
+
+    /// SECURITY-R4 R4-05: a store whose header was patched to `opslimit 100`
+    /// succeeds with exit 0 and an empty list — so the *warning* is the only signal,
+    /// and it must name the value.
+    #[test]
+    fn r4_05_a_patched_opslimit_is_named_on_stderr() {
+        let mut harness = Harness::new("r4-05-patched");
+        harness.init_and_set("b02/entry", "secret");
+        patch_opslimit(&harness.store, 100);
+
+        harness.answer("pw");
+        assert_eq!(harness.run(&["list"]), 0);
+        assert_eq!(harness.stdout(), "");
+        let warning = harness.stderr();
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(warning.contains("100"), "{warning}");
+        assert!(warning.contains("tampered"), "{warning}");
+
+        // `init 100` is announced too (the work order's b03 case).
+        let mut harness = Harness::new("r4-05-init-low");
+        assert_eq!(harness.run(&["init", "100"]), 0);
+        let warning = harness.stderr();
+        assert!(warning.contains("100"), "{warning}");
+        assert!(warning.contains("below the default"), "{warning}");
+    }
+
+    /// SECURITY-R4 R4-09: a new entry may not be stored under the tombstone prefix —
+    /// the next write would silently reuse and overwrite it. Upstream's documented
+    /// delete idiom (`update KEY DELETED:KEY`) still works.
+    #[test]
+    fn r4_09_a_deleted_prefix_name_cannot_be_created() {
+        let mut harness = Harness::new("r4-09");
+        harness.init_and_set("treasure", "gold");
+        harness.answer("pw");
+        harness.stdin("fake");
+        assert_eq!(harness.run(&["set", "DELETED:treasure"]), 1);
+        assert!(
+            harness.stderr().contains("DELETED:"),
+            "{}",
+            harness.stderr()
+        );
+        assert_eq!(harness.blocks(), 2, "nothing may be written");
+
+        // `new` and `renew` refuse it as well.
+        harness.answer("pw");
+        assert_eq!(harness.run(&["new", "DELETED:x"]), 1);
+        harness.answer("pw");
+        assert_eq!(harness.run(&["renew", "DELETED:x"]), 1);
+
+        // The documented delete still works, and the tombstone still shows up.
+        harness.answer("pw");
+        assert_eq!(harness.run(&["update", "treasure", "DELETED:treasure"]), 0);
+        harness.answer("pw");
+        assert_eq!(harness.run(&["list"]), 0);
+        assert_eq!(harness.stdout(), "DELETED:treasure\n");
+    }
+
+    /// SECURITY-R4 R4-07 (the cheap half): a duplicated/replayed block makes a name
+    /// appear twice, which a store written by wsecret never does. stdout keeps
+    /// upstream's bytes; the alarm goes to stderr.
+    #[test]
+    fn r4_07_a_duplicated_block_is_called_out() {
+        let mut harness = Harness::new("r4-07-dup");
+        harness.init_and_set("alpha", "one");
+        let raw = std::fs::read(&harness.store).unwrap();
+        let mut duplicated = raw.clone();
+        duplicated.extend_from_slice(&raw[512..1024]);
+        std::fs::write(&harness.store, &duplicated).unwrap();
+
+        harness.answer("pw");
+        assert_eq!(harness.run(&["list"]), 0);
+        assert_eq!(harness.stdout(), "alpha\nalpha\n");
+        let warning = harness.stderr();
+        assert!(warning.contains("more than once"), "{warning}");
+        assert!(warning.contains("tampered"), "{warning}");
     }
 }

@@ -54,13 +54,13 @@ impl Vault {
         allow_prompt: bool,
     ) -> Result<Vault, Failure> {
         let path = app.store_path().to_path_buf();
-        // The ceiling is the caller's policy (`--max-opslimit`, deviation D17), not
-        // a format rule: the parser accepts whatever upstream accepts (REVIEW-R2
-        // R2-1), and the default here is "no ceiling, warn instead".
+        // The parser itself has no ceiling (upstream has none either, REVIEW-R2
+        // R2-1); the *policy* checks are made below, on the header value, before
+        // any key is derived.
         let opened = if writable {
-            Store::open_rw_with_limit(&path, app.max_opslimit())
+            Store::open_rw(&path)
         } else {
-            Store::open_with_limit(&path, app.max_opslimit())
+            Store::open(&path)
         };
         let store = match opened {
             Ok(store) => store,
@@ -73,8 +73,12 @@ impl Vault {
             }
             Err(error) => return Err(Failure::Fatal(Error::Core(error))),
         };
-        // Before the prompt, so the user sees why the unlock is about to take
-        // seconds — once per process, on stderr.
+        // SECURITY-R4 R4-04 / V1-ACCEPTANCE S4: a `2^64-1` header is refused here,
+        // in microseconds, before the prompt and before the KDF runs.
+        app.check_opslimit(store.opslimit())?;
+        // SECURITY-R4 R4-05: any deviation from the default `opslimit` is announced
+        // on stderr, before the prompt — a silent empty vault is the tamper signal a
+        // user must not miss.
         app.warn_slow_opslimit(store.opslimit())?;
         if !allow_prompt {
             // Upstream `s_exit(0)`: a caller that may not prompt and has no

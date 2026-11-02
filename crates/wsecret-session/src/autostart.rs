@@ -96,6 +96,18 @@ pub fn uninstall_if_ours(value_name: &str, ours: &str) -> Result<bool> {
     }
 }
 
+/// Whether `command` is a command line **this executable** wrote.
+///
+/// The `Run` value records the store path too, so an exact comparison with
+/// [`command_line`] misses a legitimate entry after the user moves the store. What
+/// must never happen is deleting a value that starts some *other* program under our
+/// name, so the test is the quoted executable prefix — the same rule
+/// [`uninstall_if_ours`] applies, one notch more tolerant
+/// (SECURITY-R4 R4-14).
+pub fn is_ours(command: &str, exe: &Path) -> bool {
+    command.starts_with(&quote(exe))
+}
+
 /// The command line currently registered, or `None`.
 pub fn status() -> Result<Option<String>> {
     status_of(VALUE_NAME)
@@ -185,6 +197,42 @@ mod tests {
         assert_eq!(status_of(&name).unwrap().as_deref(), Some(ours.as_str()));
         assert!(uninstall_if_ours(&name, &ours).unwrap());
         assert_eq!(status_of(&name).unwrap(), None);
+    }
+
+    /// SECURITY-R4 R4-14: `--uninstall-autostart` used to delete whatever sat under
+    /// our value name. "Ours" is now decided by the executable prefix, so a foreign
+    /// entry survives and a genuine entry with a *moved* store path is still
+    /// removable.
+    #[test]
+    fn r4_14_ours_is_decided_by_the_executable_not_the_value_name() {
+        let exe = Path::new(r"C:\Program Files\wsecret\wsecret-session.exe");
+        // The exact line this build writes, with any store path.
+        assert!(is_ours(
+            &command_line(exe, Some(Path::new(r"C:\Users\me\.secret"))),
+            exe
+        ));
+        assert!(is_ours(
+            &command_line(exe, Some(Path::new(r"D:\moved\store"))),
+            exe
+        ));
+        // A foreign program (including one that merely *mentions* our path) is not.
+        assert!(!is_ours(
+            r#""C:\evil\evil.exe" --store "C:\Program Files\wsecret\wsecret-session.exe""#,
+            exe
+        ));
+        assert!(!is_ours(
+            r#"powershell.exe -c "C:\Program Files\wsecret\wsecret-session.exe""#,
+            exe
+        ));
+        assert!(!is_ours("", exe));
+        // A different build in a different directory is not ours either.
+        assert!(!is_ours(
+            &command_line(
+                Path::new(r"C:\other\wsecret-session.exe"),
+                Some(Path::new(r"C:\Users\me\.secret"))
+            ),
+            exe
+        ));
     }
 
     #[test]

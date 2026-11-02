@@ -26,7 +26,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::rc::Rc;
 
 use wsecret_core::Zeroizing;
@@ -94,8 +94,13 @@ pub trait Term: fmt::Debug {
 /// if (buf[len] != '\n') { if (ret == size) fatal("Input too long!"); exit(0); }
 /// for (i < len) if (buf[i] < ' ') fatal("Invalid input!");
 /// ```
-pub fn validate_line(raw: &[u8], max: usize) -> Result<Vec<u8>, LineError> {
-    let Some((&last, rest)) = raw.split_last() else {
+///
+/// SECURITY-R4 R4-06: the line is edited **in place** inside the `Zeroizing`
+/// buffer it arrived in. The old signature took `&[u8]` and returned `line.to_vec()`,
+/// i.e. it left a second, unwiped heap copy of the passphrase behind on every
+/// prompt; now the only copy is the one that is wiped on drop.
+pub fn validate_line(raw: Zeroizing<Vec<u8>>, max: usize) -> Result<Zeroizing<Vec<u8>>, LineError> {
+    let Some(&last) = raw.last() else {
         return Err(LineError::Eof);
     };
     if last != b'\n' {
@@ -106,10 +111,13 @@ pub fn validate_line(raw: &[u8], max: usize) -> Result<Vec<u8>, LineError> {
     }
     // A Windows console hands back CRLF where upstream's `ICRNL` termios gives a
     // bare LF; strip it so the same passphrase hashes identically on both.
-    let line = match rest.split_last() {
-        Some((b'\r', body)) => body,
-        _ => rest,
-    };
+    let mut line = raw;
+    let end = line.len() - 1;
+    line.truncate(end);
+    if line.last() == Some(&b'\r') {
+        let end = line.len() - 1;
+        line.truncate(end);
+    }
     // Upstream `read(fd, buf, size)` accepts at most `size - 1` characters: the
     // newline has to fit inside the same buffer. A line of exactly `max` bytes is
     // therefore `Input too long!` on both paths (REVIEW-R2 R2-6).
@@ -119,7 +127,7 @@ pub fn validate_line(raw: &[u8], max: usize) -> Result<Vec<u8>, LineError> {
     if line.iter().any(|&byte| byte < b' ') {
         return Err(LineError::Invalid);
     }
-    Ok(line.to_vec())
+    Ok(line)
 }
 
 /// The real terminal: `CONIN$`/`CONOUT$` when there is a console, stdin/stdout
@@ -160,7 +168,7 @@ impl RealTerm {
         let _ = io::stderr().flush();
     }
 
-    fn console_prompt(&mut self, text: &str, max: usize) -> Result<Vec<u8>, Failure> {
+    fn console_prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
         let mut console = Console::open().map_err(|error| match error {
             ConsoleError::Busy => Failure::Fatal(Error::ConsoleBusy),
             ConsoleError::Unavailable(source) => Failure::Fatal(Error::Console {
@@ -187,14 +195,14 @@ impl RealTerm {
         Ok(line)
     }
 
-    fn stdin_prompt(&mut self, text: &str, max: usize) -> Result<Vec<u8>, Failure> {
+    fn stdin_prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
         self.err(text.as_bytes())?;
         let raw = read_line_from_stdin(max)?;
-        match validate_line(&raw, max) {
+        match validate_line(raw, max) {
             Ok(line) => Ok(line),
             Err(LineError::TooLong) => Err(Failure::Fatal(Error::InputTooLong)),
             Err(LineError::Invalid) => Err(Failure::Fatal(Error::InvalidInput)),
-            Err(LineError::Eof) => Ok(Vec::new()),
+            Err(LineError::Eof) => Ok(Zeroizing::new(Vec::new())),
             Err(LineError::Io(source)) => Err(Failure::Fatal(Error::io("reading stdin", source))),
         }
     }
@@ -222,28 +230,36 @@ fn line_error(error: LineError) -> Failure {
 
 /// Read one line from stdin, byte by byte so the rest of stdin stays available
 /// for a following raw read (a passphrase and then the secret on the same pipe).
-fn read_line_from_stdin(max: usize) -> Result<Vec<u8>, Failure> {
-    let mut stdin = io::stdin();
-    let mut raw = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if raw.len() > max {
-            // Over the limit and still no newline: report it the way the console
-            // path does.
-            return Ok(raw);
-        }
-        match stdin.read(&mut byte) {
-            Ok(0) => return Ok(raw),
-            Ok(_) => {
-                raw.push(byte[0]);
-                if byte[0] == b'\n' {
-                    return Ok(raw);
-                }
+///
+/// SECURITY-R4 R4-06: the buffer is a `Zeroizing<Vec<u8>>` with its capacity
+/// reserved up front, so (a) it is wiped when the caller drops it — including on
+/// the error paths — and (b) growing it cannot leave a half-filled copy of the
+/// passphrase in freed heap memory. The reads go through
+/// [`crate::sys::with_raw_stdin`], because `std::io::Stdin` prefetches 8 KiB into a
+/// buffer that can never be wiped.
+fn read_line_from_stdin(max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    crate::sys::with_raw_stdin(|stdin| {
+        let mut raw = Zeroizing::new(Vec::with_capacity(max + 1));
+        let mut byte = [0u8; 1];
+        loop {
+            if raw.len() > max {
+                // Over the limit and still no newline: report it the way the console
+                // path does.
+                return Ok(raw);
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(Failure::Fatal(Error::io("reading stdin", error))),
+            match stdin.read(&mut byte) {
+                Ok(0) => return Ok(raw),
+                Ok(_) => {
+                    raw.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        return Ok(raw);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(Failure::Fatal(Error::io("reading stdin", error))),
+            }
         }
-    }
+    })
 }
 
 impl Term for RealTerm {
@@ -264,13 +280,13 @@ impl Term for RealTerm {
             if io::stdin().is_terminal() {
                 return Err(Failure::Fatal(Error::NoConsoleEcho));
             }
-            return Ok(Zeroizing::new(self.stdin_prompt(text, max)?));
+            return self.stdin_prompt(text, max);
         }
         match self.console_prompt(text, max) {
-            Ok(line) => Ok(Zeroizing::new(line)),
+            Ok(line) => Ok(line),
             Err(Failure::Fatal(Error::Console { source, .. })) => {
                 self.warn_fallback(&format!("no console ({source})"));
-                Ok(Zeroizing::new(self.stdin_prompt(text, max)?))
+                self.stdin_prompt(text, max)
             }
             Err(Failure::Fatal(Error::ConsoleBusy)) => Err(Failure::Fatal(Error::ConsoleBusy)),
             Err(other) => Err(other),
@@ -284,19 +300,22 @@ impl Term for RealTerm {
     }
 
     fn read_stdin(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
-        let mut stdin = io::stdin();
-        let mut out = Zeroizing::new(vec![0u8; max]);
-        let mut done = 0usize;
-        while done < max {
-            match stdin.read(&mut out[done..]) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(Failure::Fatal(Error::io("reading stdin", error))),
+        // SECURITY-R4 R4-06: same reason as `read_line_from_stdin` — `std::io::Stdin`
+        // would keep an 8 KiB prefix of the pipe in a buffer nobody can wipe.
+        crate::sys::with_raw_stdin(|stdin| {
+            let mut out = Zeroizing::new(vec![0u8; max]);
+            let mut done = 0usize;
+            while done < max {
+                match stdin.read(&mut out[done..]) {
+                    Ok(0) => break,
+                    Ok(n) => done += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(Failure::Fatal(Error::io("reading stdin", error))),
+                }
             }
-        }
-        out.truncate(done);
-        Ok(out)
+            out.truncate(done);
+            Ok(out)
+        })
     }
 
     fn out(&mut self, bytes: &[u8]) -> Result<(), Failure> {
@@ -512,46 +531,71 @@ mod tests {
 
     use super::*;
 
+    /// SECURITY-R4 R4-06: `validate_line` edits the caller's `Zeroizing` buffer in
+    /// place, so the passphrase never gains a second heap copy. `zeroized` is the
+    /// one-copy helper these tests use.
+    fn zeroized(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(bytes.to_vec())
+    }
+
     #[test]
     fn a_normal_line_is_returned_without_its_ending() {
-        assert_eq!(validate_line(b"passphrase\n", 128).unwrap(), b"passphrase");
         assert_eq!(
-            validate_line(b"passphrase\r\n", 128).unwrap(),
+            &*validate_line(zeroized(b"passphrase\n"), 128).unwrap(),
             b"passphrase"
         );
-        assert_eq!(validate_line(b"\n", 128).unwrap(), b"");
+        assert_eq!(
+            &*validate_line(zeroized(b"passphrase\r\n"), 128).unwrap(),
+            b"passphrase"
+        );
+        assert_eq!(&*validate_line(zeroized(b"\n"), 128).unwrap(), b"");
     }
 
     #[test]
     fn a_full_buffer_without_a_newline_is_input_too_long() {
         let full = vec![b'a'; 128];
-        assert!(matches!(validate_line(&full, 128), Err(LineError::TooLong)));
+        assert!(matches!(
+            validate_line(Zeroizing::new(full), 128),
+            Err(LineError::TooLong)
+        ));
         // One byte short is "end of input", which upstream turns into exit 0.
         let short = vec![b'a'; 127];
-        assert!(matches!(validate_line(&short, 128), Err(LineError::Eof)));
+        assert!(matches!(
+            validate_line(Zeroizing::new(short), 128),
+            Err(LineError::Eof)
+        ));
         // A newline at the last position still fits.
         let mut exact = vec![b'a'; 127];
         exact.push(b'\n');
-        assert_eq!(validate_line(&exact, 128).unwrap().len(), 127);
+        assert_eq!(
+            validate_line(Zeroizing::new(exact), 128).unwrap().len(),
+            127
+        );
     }
 
     #[test]
     fn control_bytes_below_space_are_invalid() {
         assert!(matches!(
-            validate_line(b"pa\tss\n", 128),
+            validate_line(zeroized(b"pa\tss\n"), 128),
             Err(LineError::Invalid)
         ));
         assert!(matches!(
-            validate_line(b"pa\x01ss\n", 128),
+            validate_line(zeroized(b"pa\x01ss\n"), 128),
             Err(LineError::Invalid)
         ));
         // 0x20 and above are fine; non-ASCII UTF-8 bytes are above 0x20 too.
-        assert_eq!(validate_line(b"a b~\xff\n", 128).unwrap(), b"a b~\xff");
+        assert_eq!(
+            &*validate_line(zeroized(b"a b~\xff\n"), 128).unwrap(),
+            b"a b~\xff"
+        );
     }
 
     #[test]
     fn nothing_at_all_is_end_of_input() {
-        assert!(matches!(validate_line(b"", 128), Err(LineError::Eof)));
+        assert!(matches!(
+            validate_line(zeroized(b""), 128),
+            Err(LineError::Eof)
+        ));
     }
 
     #[test]

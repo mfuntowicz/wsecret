@@ -2,8 +2,11 @@
 //!
 //! Only three things are configurable: which store to open, whether to run the
 //! headless smoke path, and (smoke only) the throwaway passphrase. Everything else
-//! is either the environment (`SECRET_STORE`, `WSECRET_SSH_AUTH_SOCK`) or a
-//! default.
+//! is either the environment (`SECRET_STORE`) or a default. The SSH agent endpoint
+//! is **not** configurable here: it is always the machine-wide OpenSSH pipe
+//! (SECURITY-R4 R4-01 — an environment variable cannot express consent to hand a
+//! private key to a pipe; the CLI's per-invocation `--agent` flag is the only
+//! override in the product, and it lives in the CLI).
 
 use std::path::PathBuf;
 

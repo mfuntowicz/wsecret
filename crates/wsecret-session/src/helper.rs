@@ -406,6 +406,13 @@ impl Helper {
         // unattended helper applies its own policy knob here — default 2^24, and
         // `--max-opslimit` / `WSECRET_MAX_OPSLIMIT` to change it.
         let store = Store::open_with_limit(&self.store_path, self.machine.policy().max_opslimit)?;
+        // SECURITY-R4 R4-05: any `opslimit` that is not the upstream default is
+        // announced, because a header edit makes the correct passphrase decrypt
+        // nothing, and "unlocked, 0 keys" is otherwise indistinguishable from an
+        // empty store.
+        if let Some(warning) = store.opslimit_warning() {
+            self.log.info(&warning);
+        }
         let key = self.provider.unlock(&store)?;
         let keys = keys::collect(&store, &key)?;
         // The store handle (and the store key) are dropped here: the helper does

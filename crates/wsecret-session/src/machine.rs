@@ -170,6 +170,25 @@ pub fn accept_session_notification(
     }
 }
 
+/// Whether a notification the window procedure has **already accepted** (
+/// [`accept_session_notification`]) may arm the "a real lock was seen" latch.
+///
+/// SECURITY-R4 R4-02 (the residue R3-H-01 left behind): the latch used to be armed
+/// by *any* accepted eviction, including a `WM_WTSSESSION_CHANGE`/`WTS_SESSION_LOCK`
+/// that another process simply posted. Posting `LOCK` then `UNLOCK` while the session
+/// is really unlocked therefore re-pushed the keys with no user gesture —
+/// `tools/poc-r4/a02.py`.
+///
+/// The latch may only be armed by a lock the OS confirms: `locked_now` comes from
+/// [`crate::sys::session_is_locked`], which asks `WTSQuerySessionInformationW(
+/// WTSSessionInfoEx)`. Eviction still proceeds unconditionally (removing keys is the
+/// safe direction); it just no longer authorises the opposite move. Every other
+/// eviction (logoff, disconnect, idle) clears the latch, and "cannot verify" fails
+/// closed.
+pub fn arms_lock_latch(event: Event, locked_now: Option<bool>) -> bool {
+    matches!(event, Event::Lock) && locked_now == Some(true)
+}
+
 /// What the driver must do after an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -466,6 +485,59 @@ mod tests {
             Some(false),
             true
         ));
+    }
+
+    /// SECURITY-R4 R4-02 (the R3-H-01 residue): the "a lock was seen" latch may
+    /// only be armed by a lock the OS confirms. A posted `LOCK` still evicts (the
+    /// safe direction), but it must not authorise the posted `UNLOCK` that follows
+    /// it — `tools/poc-r4/a02.py` re-pushed the keys exactly that way.
+    #[test]
+    fn r4_02_the_lock_latch_needs_a_wts_verified_lock() {
+        let own = 7u32;
+
+        // The attack: a forged LOCK while the session is really unlocked.
+        // It evicts (accepted), but it does not arm the latch…
+        assert!(accept_session_notification(
+            Event::Lock,
+            own,
+            own,
+            Some(false),
+            false
+        ));
+        assert!(!arms_lock_latch(Event::Lock, Some(false)));
+        // …so the forged UNLOCK that follows is refused, even though the OS agrees
+        // the session is unlocked right now.
+        assert!(!accept_session_notification(
+            Event::SessionUnlocked,
+            own,
+            own,
+            Some(false),
+            false
+        ));
+
+        // A real lock/unlock cycle still re-pushes: the verified lock arms it.
+        assert!(arms_lock_latch(Event::Lock, Some(true)));
+        assert!(accept_session_notification(
+            Event::SessionUnlocked,
+            own,
+            own,
+            Some(false),
+            true
+        ));
+
+        // The OS cannot tell whether the session is locked: fail closed.
+        assert!(!arms_lock_latch(Event::Lock, None));
+
+        // Logoff, disconnect and the idle timer must clear the latch, never set it
+        // (a later notification for this session must not ride on an old lock).
+        for event in [Event::Logoff, Event::Disconnect, Event::Idle] {
+            for locked in [None, Some(true), Some(false)] {
+                assert!(!arms_lock_latch(event, locked), "{event:?} {locked:?}");
+            }
+        }
+        // Only `Lock` can arm it, whatever the OS says.
+        assert!(!arms_lock_latch(Event::UnlockRequested, Some(true)));
+        assert!(!arms_lock_latch(Event::SessionUnlocked, Some(true)));
     }
 
     /// REVIEW-R2 R2-1: the unattended helper refuses an absurd `opslimit` by

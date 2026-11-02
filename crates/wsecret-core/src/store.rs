@@ -58,15 +58,75 @@ pub fn default_path() -> Result<PathBuf> {
 /// The pure part of [`default_path`], so it can be tested without touching the
 /// process environment.
 pub fn default_path_from(store: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf> {
-    if let Some(store) = store {
+    let path = if let Some(store) = store {
         if !store.is_empty() {
-            return Ok(PathBuf::from(store));
+            PathBuf::from(store)
+        } else {
+            default_file_in(home)?
         }
-    }
+    } else {
+        default_file_in(home)?
+    };
+    // SECURITY-R4 R4-03: `SECRET_STORE=CON` used to hang every binary forever with
+    // no diagnostic. The device check happens here *and* in `Store::open_with`, so
+    // `--store CON` is caught too.
+    validate_path(&path)?;
+    Ok(path)
+}
+
+fn default_file_in(home: Option<&OsStr>) -> Result<PathBuf> {
     match home {
         Some(home) if !home.is_empty() => Ok(PathBuf::from(home).join(DEFAULT_FILE_NAME)),
         _ => Err(Error::NoStorePath),
     }
+}
+
+/// The Win32 device names that are never a store file.
+const DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+    "LPT8", "LPT9",
+];
+
+/// Whether `path` names a Windows device instead of a file (SECURITY-R4 R4-03).
+///
+/// Two shapes are refused, in every directory:
+///
+/// * the reserved device names, **including the extension form** — `CON`, `con`,
+///   `CON.txt` and `NUL.dat` are all the device on Windows, because the loader
+///   ignores everything after the first dot;
+/// * the Win32 device namespace, i.e. any path starting `\\.\` (also spelled
+///   `//./`), which is how `\.\pipe\x` or `\.\CON` would reach the device layer.
+///
+/// Opening `CON` for reading blocks until somebody types at that console (i.e.
+/// forever in a service or a script) and `NUL` accepts writes and discards them, so
+/// neither can be a store: the first wedges the CLI, the app and the logon helper
+/// (and with them the eviction watchdog), the second silently loses every secret.
+/// The check is deliberately platform-independent so it is unit-testable
+/// everywhere; on Unix a file literally named `CON` is refused as well, which is
+/// the price of one rule for all three binaries.
+pub fn validate_path(path: &Path) -> Result<()> {
+    let refused = || Error::DevicePath {
+        path: path.display().to_string(),
+    };
+    // `\.\…` and `//./…`: the device namespace.
+    let text = path.as_os_str().to_string_lossy().replace('/', "\\");
+    if text.starts_with(r"\\.\") {
+        return Err(refused());
+    }
+    // The file-name component, up to the first dot (device names ignore extensions).
+    let Some(name) = path.file_name() else {
+        return Ok(());
+    };
+    let name = name.to_string_lossy();
+    let stem = name.split('.').next().unwrap_or_default();
+    if DEVICE_NAMES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// An open store file.
@@ -92,6 +152,8 @@ impl Store {
         if opslimit < format::MIN_OPSLIMIT {
             return Err(Error::OpslimitTooSmall(format::MIN_OPSLIMIT));
         }
+        // SECURITY-R4 R4-03: `init` on a device would either block or discard.
+        validate_path(path.as_ref())?;
         // No ceiling: upstream's `argz_ull opslimit` has no `.max`, so
         // `secret init opslimit 50000000` must produce the same store here
         // (REVIEW-R2 R2-1). The caller warns above `format::WARN_OPSLIMIT`; an
@@ -139,6 +201,9 @@ impl Store {
 
     fn open_with(path: &Path, writable: bool, max_opslimit: Option<u64>) -> Result<Self> {
         crate::init();
+        // SECURITY-R4 R4-03: refuse a device before CreateFileW, because opening
+        // `CON` blocks forever and there is no deadline to apply afterwards.
+        validate_path(path)?;
         let opened = if writable {
             sys::open_rw(path)
         } else {
@@ -171,6 +236,21 @@ impl Store {
     /// The iteration count from the header.
     pub fn opslimit(&self) -> u64 {
         self.header.opslimit()
+    }
+
+    /// Refuse this store if deriving its key would exceed `budget`
+    /// (SECURITY-R4 R4-04, deviation D19).
+    ///
+    /// Called by the interactive front ends *before* the passphrase prompt, so a
+    /// hostile header is a one-line refusal instead of a process that looks hung.
+    pub fn check_kdf_budget(&self, budget: Option<std::time::Duration>) -> Result<()> {
+        self.header.check_budget(budget)
+    }
+
+    /// The warning to print for this store's `opslimit`, if it is not the default
+    /// (SECURITY-R4 R4-05).
+    pub fn opslimit_warning(&self) -> Option<String> {
+        self.header.warning()
     }
 
     /// Whether this handle may write.
@@ -1336,6 +1416,90 @@ mod tests {
             default_path_from(Some(OsStr::new("")), Some(OsStr::new(""))),
             Err(Error::NoStorePath)
         ));
+    }
+
+    /// SECURITY-R4 R4-03 / V1-ACCEPTANCE S3: a device path used to wedge every
+    /// binary forever with no diagnostic. `SECRET_STORE=CON` (or `--store CON`) is
+    /// now a typed refusal, and every ordinary path still works.
+    #[test]
+    fn r4_03_device_paths_are_refused_before_the_open() {
+        use std::ffi::OsStr;
+        // The environment path: the same place `default_path()` resolves it.
+        for device in [
+            "CON",
+            "con",
+            "NUL",
+            "COM1",
+            "LPT9",
+            r"C:\tmp\CON",
+            r"D:\x\NUL.dat",
+        ] {
+            let error = default_path_from(Some(OsStr::new(device)), None)
+                .expect_err("a device is not a store");
+            assert!(
+                matches!(error, Error::DevicePath { .. }),
+                "{device}: {error:?}"
+            );
+        }
+        // The device namespace, in both spellings.
+        for device in [r"\\.\pipe\wsecret", r"\\.\CON", "//./pipe/wsecret"] {
+            assert!(
+                matches!(
+                    validate_path(Path::new(device)),
+                    Err(Error::DevicePath { .. })
+                ),
+                "{device} must be refused"
+            );
+        }
+        // Ordinary paths, including the upstream default and a UNC share.
+        for ok in [
+            r"C:\Users\me\.secret",
+            r"\\server\share\.secret",
+            "relative/store",
+            "/home/me/.secret",
+            r"C:\tmp\CONSOLE",
+            r"C:\tmp\NUL2",
+        ] {
+            assert!(
+                validate_path(Path::new(ok)).is_ok(),
+                "{ok} must be accepted"
+            );
+        }
+        // …and the real open refuses too, so `--store CON` cannot reach CreateFileW.
+        let error = Store::open("CON").expect_err("open must refuse a device");
+        assert!(matches!(error, Error::DevicePath { .. }), "{error:?}");
+        let error = Store::create("NUL", OPS).expect_err("create must refuse a device");
+        assert!(matches!(error, Error::DevicePath { .. }), "{error:?}");
+    }
+
+    /// SECURITY-R4 R4-04: the store-level accessor the CLI and the app call before
+    /// prompting — a `2^64-1` header is refused without deriving anything.
+    #[test]
+    fn r4_04_the_store_refuses_a_kdf_budget_overrun_before_deriving() {
+        let dir = TestDir::new("kdf-budget");
+        let path = dir.file("store");
+        let store = Store::create(&path, OPS).unwrap();
+        assert!(store
+            .check_kdf_budget(Some(format::DEFAULT_KDF_BUDGET))
+            .is_ok());
+        drop(store);
+
+        // Patch the header the way an attacker with write access would.
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[format::HEADER_OPSLIMIT_OFFSET..format::HEADER_USED]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&path, &raw).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.opslimit(), u64::MAX);
+        assert!(matches!(
+            store.check_kdf_budget(Some(format::DEFAULT_KDF_BUDGET)),
+            Err(Error::OpslimitTooSlow { .. })
+        ));
+        // No budget, no refusal: the caller asked for it explicitly.
+        assert!(store.check_kdf_budget(None).is_ok());
+        // R4-05: the header's deviation from the default is visible here too.
+        assert!(store.opslimit_warning().is_some());
+        drop(store);
     }
 
     #[test]

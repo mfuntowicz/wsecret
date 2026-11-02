@@ -21,7 +21,8 @@ use wsecret_ssh::{Agent, AgentTransport, FakeAgent, PipeTransport, Result};
 /// The agent endpoint a command talks to.
 #[derive(Debug)]
 pub enum Transport {
-    /// The real agent (`\\.\pipe\openssh-ssh-agent`, or `$WSECRET_SSH_AUTH_SOCK`).
+    /// The real agent: `\\.\pipe\openssh-ssh-agent`, or the pipe named by the
+    /// per-invocation `--agent` flag (`docs/DEVIATIONS.md` D16).
     Pipe(PipeTransport),
     /// An in-memory agent, for tests.
     Fake(SharedFake),
@@ -80,19 +81,29 @@ impl AgentTransport for SharedFake {
     }
 }
 
-/// Connect to the agent the way the product does: `$WSECRET_SSH_AUTH_SOCK` if it
-/// is set, else the machine-wide OpenSSH pipe - and only while the `ssh-agent`
-/// service is running (`docs/DEVIATIONS.md` D16, SECURITY-R1 H-02).
-pub fn connect_default() -> Result<Agent<Transport>> {
-    let transport = PipeTransport::connect_default(wsecret_ssh::DEFAULT_TIMEOUT)?;
+/// Connect to the agent the way the product does.
+///
+/// * `None` — the machine-wide OpenSSH pipe, and only while the `ssh-agent`
+///   service is running. **No environment variable can move this** (SECURITY-R4
+///   R4-01, `docs/DEVIATIONS.md` D16).
+/// * `Some(pipe)` — an endpoint the user named on this command line
+///   (`wsecret ssh load --agent <pipe>`), the only way to a Pageant bridge or a
+///   forwarded socket. The service check still applies when the path is the
+///   default pipe.
+pub fn connect(endpoint: Option<&str>) -> Result<Agent<Transport>> {
+    let transport = match endpoint {
+        Some(path) => PipeTransport::connect_checked(path, wsecret_ssh::DEFAULT_TIMEOUT)?,
+        None => PipeTransport::connect_default(wsecret_ssh::DEFAULT_TIMEOUT)?,
+    };
     Ok(Agent::new(Transport::Pipe(transport)))
 }
 
 /// A provider of agent connections, injected into [`crate::App`].
 ///
-/// The real one is [`connect_default`]; tests pass a closure that hands out a
-/// [`Transport::Fake`] or an error.
-pub type Connector = Box<dyn Fn() -> Result<Agent<Transport>>>;
+/// The argument is the explicit endpoint (`--agent`), or `None` for the default
+/// pipe. The real one is [`connect`]; tests pass a closure that records the
+/// endpoint and hands out a [`Transport::Fake`] or an error.
+pub type Connector = Box<dyn Fn(Option<&str>) -> Result<Agent<Transport>>>;
 
 #[cfg(test)]
 mod tests {

@@ -207,7 +207,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<u8> {
         return install_autostart(&options, log);
     }
     if options.uninstall_autostart {
-        return uninstall_autostart(log);
+        return uninstall_autostart(&options, log);
     }
     if options.autostart_status {
         return autostart_status();
@@ -223,6 +223,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<u8> {
 
 fn install_autostart(options: &Options, log: Logger) -> Result<u8> {
     let exe = autostart::current_exe()?;
+    // `install_as` refuses to overwrite a value with different data (R3-8); the
+    // error says exactly how to remove the foreign entry by hand.
     autostart::install(&exe, &options.store)?;
     log.info(&format!(
         "autostart installed: {}",
@@ -231,14 +233,45 @@ fn install_autostart(options: &Options, log: Logger) -> Result<u8> {
     Ok(0)
 }
 
-fn uninstall_autostart(log: Logger) -> Result<u8> {
-    let removed = autostart::uninstall()?;
-    log.info(if removed {
-        "autostart removed"
-    } else {
-        "autostart was not installed"
-    });
-    Ok(0)
+/// SECURITY-R4 R4-14: remove the `Run` value **only if this build wrote it**.
+///
+/// The old code called `autostart::uninstall()`, which deletes whatever sits under
+/// the name `wsecret-session` — including another program's entry. The decision now
+/// goes through `uninstall_if_ours` (exact command line) and, for an entry whose
+/// recorded store path has moved, through [`autostart::is_ours`] (same executable).
+/// A foreign value is left in place and reported loudly; exit code 1 makes a script
+/// notice that nothing was removed.
+fn uninstall_autostart(options: &Options, log: Logger) -> Result<u8> {
+    let exe = autostart::current_exe()?;
+    let ours = autostart::command_line(&exe, Some(&options.store));
+    if autostart::uninstall_if_ours(autostart::VALUE_NAME, &ours)? {
+        log.info("autostart removed");
+        return Ok(0);
+    }
+    match autostart::status()? {
+        None => {
+            log.info("autostart was not installed");
+            Ok(0)
+        }
+        Some(existing) if autostart::is_ours(&existing, &exe) => {
+            // Our executable, different store path (the user moved the store, so the
+            // recorded line no longer matches byte for byte).
+            autostart::uninstall_value(autostart::VALUE_NAME)?;
+            log.info(&format!("autostart removed (it ran {existing})"));
+            Ok(0)
+        }
+        Some(existing) => {
+            log.info(&format!(
+                "warning: the autostart value {:?} runs {existing}, which is not this executable; \
+                 leaving it alone (remove it by hand if it is yours: reg delete \
+                 HKCU\\{} /v {})",
+                autostart::VALUE_NAME,
+                autostart::RUN_KEY,
+                autostart::VALUE_NAME
+            ));
+            Ok(1)
+        }
+    }
 }
 
 fn autostart_status() -> Result<u8> {

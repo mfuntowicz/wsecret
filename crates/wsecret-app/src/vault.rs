@@ -30,6 +30,9 @@ use crate::sshkeys::{PublicKeyRow, StoredSshKey};
 pub struct Session {
     path: PathBuf,
     key: StoreKey,
+    /// The header's iteration count, so the UI can warn about a non-default (and
+    /// therefore possibly tampered) store without reopening the file (R4-05).
+    opslimit: u64,
 }
 
 impl Session {
@@ -37,6 +40,18 @@ impl Session {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The header's `opslimit` (not secret).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn opslimit(&self) -> u64 {
+        self.opslimit
+    }
+
+    /// The plain-language warning for a store whose `opslimit` is not the upstream
+    /// default, or `None` (SECURITY-R4 R4-05).
+    pub fn opslimit_warning(&self) -> Option<String> {
+        wsecret_core::format::opslimit_warning(self.opslimit)
     }
 }
 
@@ -58,6 +73,15 @@ impl core::fmt::Debug for Session {
 /// were the user's (`docs/SECURITY-R1.md` §4.5).
 pub fn unlock(path: &Path, passphrase: &[u8]) -> Result<Session, String> {
     let store = Store::open(path).map_err(|error| describe_open(path, &error))?;
+    // SECURITY-R4 R4-04 / V1-ACCEPTANCE S4: refuse a hostile `opslimit` before the
+    // KDF runs. The app has no `--max-opslimit` flag (it faces a human who just
+    // double-clicked an icon), so it uses the shared time budget: 60 s, i.e. ~394
+    // million iterations at the measured 152 ns — every upstream store opens, and
+    // `2^64-1` is a typed message in well under a second.
+    store
+        .check_kdf_budget(Some(wsecret_core::format::DEFAULT_KDF_BUDGET))
+        .map_err(|error| format!("refusing to unlock {}: {error}", path.display()))?;
+    let opslimit = store.opslimit();
     let key = store.unlock(passphrase);
     let report = store
         .scan_report(&key)
@@ -72,6 +96,7 @@ pub fn unlock(path: &Path, passphrase: &[u8]) -> Result<Session, String> {
     Ok(Session {
         path: path.to_path_buf(),
         key,
+        opslimit,
     })
 }
 
@@ -92,6 +117,10 @@ fn describe_open(path: &Path, error: &wsecret_core::Error) -> String {
         wsecret_core::Error::OpslimitTooBig(max) => format!(
             "refusing to derive a key: {shown} asks for more KDF rounds than this build allows \
              (limit {max})"
+        ),
+        wsecret_core::Error::DevicePath { .. } => format!(
+            "{shown} is a device, not a store file — pick a real path (a store cannot live on CON \
+             or NUL)"
         ),
         other => format!("could not open {shown}: {other}"),
     }
@@ -208,7 +237,9 @@ pub fn clear_clipboard(expected: &[u8; 20]) -> ClearOutcome {
 /// Everything the SSH page shows.
 #[derive(Debug)]
 pub struct SshInventory {
-    /// The endpoint the client would use (default pipe or `WSECRET_SSH_AUTH_SOCK`).
+    /// The endpoint the client uses: always the machine-wide OpenSSH pipe
+    /// (SECURITY-R4 R4-01 — no environment variable can move it; the CLI's
+    /// per-invocation `--agent` flag is the only override, and only there).
     pub agent_path: String,
     /// Whether the agent answered `SSH_AGENTC_REQUEST_IDENTITIES`.
     pub agent_ok: bool,
@@ -514,10 +545,12 @@ mod tests {
 
     fn session_for(path: &Path) -> Session {
         let (store, key) = store_with(path);
+        let opslimit = store.opslimit();
         drop(store);
         Session {
             path: path.to_path_buf(),
             key,
+            opslimit,
         }
     }
 
@@ -538,6 +571,69 @@ mod tests {
         let path = scratch("missing").with_file_name("absent");
         let error = unlock(&path, b"x").unwrap_err();
         assert!(error.contains("no store at"), "{error}");
+    }
+
+    /// SECURITY-R4 R4-03: a device path used to hang the app (and its smoke run)
+    /// forever; it is a typed refusal now.
+    #[test]
+    fn r4_03_a_device_store_path_is_refused() {
+        let started = std::time::Instant::now();
+        let error = unlock(Path::new("CON"), b"x").unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(error.contains("is a device"), "{error}");
+        assert!(error.contains("CON"), "{error}");
+    }
+
+    /// SECURITY-R4 R4-04 (V1-ACCEPTANCE S4, the app half): a `2^64-1` header is
+    /// refused before the KDF runs — well under a second, with a message that names
+    /// the problem.
+    #[test]
+    fn r4_04_a_hostile_opslimit_is_refused_before_deriving() {
+        let path = scratch("hostile-opslimit");
+        let (store, _) = store_with(&path);
+        drop(store);
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[wsecret_core::format::HEADER_OPSLIMIT_OFFSET..wsecret_core::format::HEADER_USED]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&path, &raw).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = unlock(&path, b"passphrase").unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the refusal must not derive anything: {:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("opslimit"), "{error}");
+        assert!(error.contains("budget"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// SECURITY-R4 R4-05: the app carries the header's `opslimit` so the shell can
+    /// warn about a non-default store. (`store_with` writes `MIN_OPSLIMIT`, so the
+    /// test session is already the "not the default" case.)
+    #[test]
+    fn r4_05_a_non_default_opslimit_is_visible_to_the_ui() {
+        let path = scratch("opslimit-warning");
+        let session = session_for(&path);
+        assert_eq!(session.opslimit(), wsecret_core::format::MIN_OPSLIMIT);
+        let warning = session.opslimit_warning().expect("100 is not the default");
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(warning.contains("100"), "{warning}");
+        // A real unlock of a store written with the default value reports nothing.
+        let default_path = scratch("opslimit-default");
+        let mut store =
+            Store::create(&default_path, wsecret_core::format::DEFAULT_OPSLIMIT).unwrap();
+        let key = store.unlock(b"passphrase");
+        store
+            .insert(&key, &Entry::new(b"gmail", b"hunter2").unwrap())
+            .unwrap();
+        drop(store);
+        let session = unlock(&default_path, b"passphrase").unwrap();
+        assert_eq!(session.opslimit(), wsecret_core::format::DEFAULT_OPSLIMIT);
+        assert!(session.opslimit_warning().is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(default_path.parent().unwrap());
     }
 
     #[test]
