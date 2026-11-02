@@ -1,0 +1,13 @@
+[package]
+name = "wsecret-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hydrogen-sys = { workspace = true }

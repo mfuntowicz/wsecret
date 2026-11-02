@@ -1,0 +1,1 @@
+//! wsecret-ssh (scaffold).

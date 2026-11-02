@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hydrogen-sys",
+    "crates/wsecret-core",
+    "crates/wsecret-ssh",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "ISC"
+publish = false
+
+[workspace.dependencies]
+hydrogen-sys = { path = "crates/hydrogen-sys" }
+wsecret-core = { path = "crates/wsecret-core" }
+wsecret-ssh = { path = "crates/wsecret-ssh" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+panic = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+# Tests must run against the same optimisation level they ship with, so the
+# release profile stays panic-unwinding; `dist` is the shipped artefact profile.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+incremental = false
+
+[profile.dist]
+inherits = "release"
+panic = "abort"
+strip = true

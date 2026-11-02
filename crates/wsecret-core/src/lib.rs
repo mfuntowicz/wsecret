@@ -1,0 +1,1 @@
+//! wsecret-core (scaffold).

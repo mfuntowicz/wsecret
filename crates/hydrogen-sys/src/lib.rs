@@ -1,0 +1,268 @@
+//! Thin, reviewed bindings to the vendored [libhydrogen](https://libhydrogen.org/).
+//!
+//! This crate is deliberately tiny: it exposes exactly the primitives `wsecret`
+//! needs and nothing else. Everything above it is safe Rust.
+//!
+//! # Why hand-written decls
+//! `libhydrogen-sys` requires bindgen (and therefore libclang) at build time.
+//! We instead vendor the upstream C and declare the few symbols we use.
+//! **Prototypes are a known trap** and are checked in `tests/signatures.rs`
+//! against the real header, and by the round-trip/determinism tests below:
+//!
+//! | symbol | returns |
+//! |---|---|
+//! | `hydro_equal` | C `bool` (1 byte) — *not* `int` |
+//! | `hydro_random_buf` | `void` — *not* `int` |
+//! | `hydro_memzero` | `void` |
+//! | `hydro_init`, `hydro_secretbox_*`, `hydro_pwhash_deterministic` | `int` |
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(missing_docs)]
+
+use core::ffi::{c_char, c_void};
+
+/// Secretbox key size in bytes.
+pub const SECRETBOX_KEYBYTES: usize = 32;
+/// Secretbox per-message overhead: 20-byte SIV + 16-byte MAC.
+pub const SECRETBOX_HEADERBYTES: usize = 36;
+/// Secretbox context size in bytes.
+pub const SECRETBOX_CONTEXTBYTES: usize = 8;
+/// Password-hash master key size in bytes.
+pub const PWHASH_MASTERKEYBYTES: usize = 32;
+/// Password-hash context size in bytes.
+pub const PWHASH_CONTEXTBYTES: usize = 8;
+
+extern "C" {
+    fn hydro_init() -> i32;
+    fn hydro_memzero(pnt: *mut c_void, len: usize);
+    fn hydro_equal(b1: *const c_void, b2: *const c_void, len: usize) -> bool;
+    fn hydro_random_buf(out: *mut c_void, out_len: usize);
+    fn hydro_secretbox_encrypt(
+        c: *mut u8,
+        m: *const c_void,
+        mlen: usize,
+        msg_id: u64,
+        ctx: *const c_char,
+        key: *const u8,
+    ) -> i32;
+    fn hydro_secretbox_decrypt(
+        m: *mut c_void,
+        c: *const u8,
+        clen: usize,
+        msg_id: u64,
+        ctx: *const c_char,
+        key: *const u8,
+    ) -> i32;
+    fn hydro_pwhash_deterministic(
+        h: *mut u8,
+        h_len: usize,
+        passwd: *const c_char,
+        passwd_len: usize,
+        ctx: *const c_char,
+        master_key: *const u8,
+        opslimit: u64,
+        memlimit: usize,
+        threads: u8,
+    ) -> i32;
+}
+
+/// Initialise the library (CSPRNG state, ratchet). Call once per process.
+pub fn init() {
+    // SAFETY: hydro_init has no preconditions and is idempotent.
+    unsafe { hydro_init() };
+}
+
+/// Fill `out` with cryptographically secure random bytes.
+pub fn random_buf(out: &mut [u8]) {
+    // SAFETY: `out` is a valid, exclusively borrowed buffer of the given length.
+    unsafe { hydro_random_buf(out.as_mut_ptr().cast::<c_void>(), out.len()) };
+}
+
+/// Overwrite `buf` with zeros in a way the compiler may not elide.
+pub fn memzero(buf: &mut [u8]) {
+    // SAFETY: valid exclusive borrow; libhydrogen uses a volatile write loop.
+    unsafe { hydro_memzero(buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+}
+
+/// Constant-time comparison.
+#[must_use]
+pub fn equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        // SAFETY: both pointers are valid for `a.len()` bytes after the check above.
+        && unsafe {
+            hydro_equal(
+                a.as_ptr().cast::<c_void>(),
+                b.as_ptr().cast::<c_void>(),
+                a.len(),
+            )
+        }
+}
+
+/// Encrypt `m` with the given key/context. Output is `SECRETBOX_HEADERBYTES + m.len()`.
+///
+/// # Panics
+/// Panics on a libhydrogen failure, which can only come from misuse of sizes.
+#[must_use]
+pub fn secretbox_encrypt(m: &[u8], msg_id: u64, ctx: &[u8; 8], key: &[u8; 32]) -> Vec<u8> {
+    let mut c = vec![0u8; SECRETBOX_HEADERBYTES + m.len()];
+    // SAFETY: `c` is sized for header + plaintext, `m` and `key` are valid.
+    let rc = unsafe {
+        hydro_secretbox_encrypt(
+            c.as_mut_ptr(),
+            m.as_ptr().cast::<c_void>(),
+            m.len(),
+            msg_id,
+            ctx.as_ptr().cast::<c_char>(),
+            key.as_ptr(),
+        )
+    };
+    assert_eq!(rc, 0, "hydro_secretbox_encrypt failed");
+    c
+}
+
+/// Decrypt `c`; `None` on authentication failure (wrong key, tampering, wrong id).
+#[must_use]
+pub fn secretbox_decrypt(c: &[u8], msg_id: u64, ctx: &[u8; 8], key: &[u8; 32]) -> Option<Vec<u8>> {
+    let mlen = c.len().checked_sub(SECRETBOX_HEADERBYTES)?;
+    let mut m = vec![0u8; mlen];
+    // SAFETY: `m` is sized to plaintext length, `c` and `key` are valid for their lengths.
+    let rc = unsafe {
+        hydro_secretbox_decrypt(
+            m.as_mut_ptr().cast::<c_void>(),
+            c.as_ptr(),
+            c.len(),
+            msg_id,
+            ctx.as_ptr().cast::<c_char>(),
+            key.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Some(m)
+    } else {
+        m.clear();
+        None
+    }
+}
+
+/// Deterministic password hashing, exactly as `angt/secret` uses it
+/// (`memlimit = 0`, `threads = 1`).
+///
+/// # Panics
+/// Panics if libhydrogen rejects the parameters.
+#[must_use]
+pub fn pwhash_deterministic(
+    out_len: usize,
+    passwd: &[u8],
+    ctx: &[u8; 8],
+    master_key: &[u8; 32],
+    opslimit: u64,
+) -> Vec<u8> {
+    let mut out = vec![0u8; out_len];
+    // SAFETY: all pointers valid for their stated lengths (passwd may be empty).
+    let rc = unsafe {
+        hydro_pwhash_deterministic(
+            out.as_mut_ptr(),
+            out_len,
+            passwd.as_ptr().cast::<c_char>(),
+            passwd.len(),
+            ctx.as_ptr().cast::<c_char>(),
+            master_key.as_ptr(),
+            opslimit,
+            0,
+            1,
+        )
+    };
+    assert_eq!(rc, 0, "hydro_pwhash_deterministic failed");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTX: [u8; 8] = *b"SECRET\0\0";
+
+    #[test]
+    fn random_is_not_constant() {
+        init();
+        let mut a = [0u8; 64];
+        let mut b = [0u8; 64];
+        random_buf(&mut a);
+        random_buf(&mut b);
+        assert_ne!(a, b);
+        assert!(a.iter().any(|&x| x != 0));
+    }
+
+    #[test]
+    fn secretbox_roundtrip_and_tamper() {
+        init();
+        let key = [7u8; 32];
+        let msg = b"hello wsecret";
+        let ct = secretbox_encrypt(msg, 0, &CTX, &key);
+        assert_eq!(ct.len(), SECRETBOX_HEADERBYTES + msg.len());
+        assert_eq!(
+            secretbox_decrypt(&ct, 0, &CTX, &key).as_deref(),
+            Some(&msg[..])
+        );
+
+        // wrong msg_id, wrong key, and any single-bit flip must all fail
+        assert!(secretbox_decrypt(&ct, 1, &CTX, &key).is_none());
+        let mut wrong = key;
+        wrong[0] ^= 1;
+        assert!(secretbox_decrypt(&ct, 0, &CTX, &wrong).is_none());
+        for i in 0..ct.len() {
+            let mut bad = ct.clone();
+            bad[i] ^= 0x01;
+            assert!(secretbox_decrypt(&bad, 0, &CTX, &key).is_none(), "byte {i}");
+        }
+    }
+
+    #[test]
+    fn secretbox_rejects_short_input() {
+        let key = [0u8; 32];
+        assert!(secretbox_decrypt(&[], 0, &CTX, &key).is_none());
+        assert!(secretbox_decrypt(&[0u8; SECRETBOX_HEADERBYTES], 0, &CTX, &key).is_none());
+    }
+
+    /// Golden value captured from the verified spike; guards against accidental
+    /// parameter drift in the pwhash call.
+    #[test]
+    fn pwhash_golden_matches_secret() {
+        init();
+        let mut master = [0u8; 32];
+        for (i, b) in master.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let ctx = *b"MASTER\0\0";
+        let key = pwhash_deterministic(32, b"correct horse battery staple", &ctx, &master, 10_000);
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "8bf57b3e8a755a10ac458f932aaacbfd0d5dc2c5c18ac973cbe6bf3f5722af96"
+        );
+        // deterministic
+        assert_eq!(
+            key,
+            pwhash_deterministic(32, b"correct horse battery staple", &ctx, &master, 10_000)
+        );
+        // subkey chaining must change the output
+        let sub = pwhash_deterministic(32, b"2020", &ctx, &master, 10_000);
+        assert_ne!(key, sub);
+        // different passphrase must change the output
+        assert_ne!(
+            key,
+            pwhash_deterministic(32, b"correct horse battery stapl3", &ctx, &master, 10_000)
+        );
+    }
+
+    #[test]
+    fn memzero_and_equal() {
+        let mut a = [9u8; 16];
+        let b = [9u8; 16];
+        assert!(equal(&a, &b));
+        memzero(&mut a);
+        assert!(a.iter().all(|&x| x == 0));
+        assert!(!equal(&a, &b));
+        assert!(!equal(&[1, 2], &[1, 2, 3]), "length must be checked");
+    }
+}
