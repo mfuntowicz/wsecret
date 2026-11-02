@@ -39,6 +39,8 @@
 
 use core::fmt;
 
+use wsecret_core::Zeroizing;
+
 use crate::b64::{decode as b64_decode, encode as b64_encode};
 use crate::error::{Error, Result};
 use crate::proto::{self, Reader};
@@ -103,11 +105,40 @@ impl SshKey {
         };
         let parsed = Self::parse_container(raw);
 
-        // Best-effort wipe of our decoded copy: it holds the private key.
+        // Wipe our decoded copy: it holds the private key (SECURITY-R1 M-02).
         if let Some(buffer) = decoded.as_mut() {
-            buffer.fill(0);
+            hydrogen_wipe(buffer.as_mut_slice());
         }
         parsed
+    }
+
+    /// Check that this key is internally consistent before it is used.
+    ///
+    /// The fields are `pub` so the unlock path can replay a stored blob without
+    /// re-parsing it; the price is that a caller can build an `SshKey` whose
+    /// private half does not belong to its public half. The agent accepts such a
+    /// key and every signature made with it is invalid two layers away, so
+    /// [`Agent::add_identity`](crate::Agent::add_identity) calls this first
+    /// (REVIEW-R1 R1-9).
+    pub fn validate(&self) -> Result<()> {
+        if self.ktype != ED25519 {
+            return Err(Error::UnsupportedKeyType(self.ktype.clone()));
+        }
+        let public_key = self.public_key()?;
+        if public_key.len() != 32 {
+            return Err(Error::KeyIntegrity("ed25519 public key must be 32 bytes"));
+        }
+        if self.private_blob.len() != 64 {
+            return Err(Error::KeyIntegrity(
+                "ed25519 private key must be 64 bytes (seed || public key)",
+            ));
+        }
+        if self.private_blob.get(32..) != Some(public_key) {
+            return Err(Error::KeyIntegrity(
+                "ed25519 private key does not embed its public key",
+            ));
+        }
+        Ok(())
     }
 
     /// The public key bytes without their `keytype` wrapper.
@@ -148,7 +179,7 @@ impl SshKey {
             ));
         }
 
-        let mut private_section = Vec::new();
+        let mut private_section = Zeroizing::new(Vec::new());
         let checkint = random_u32()?;
         proto::push_uint32(&mut private_section, checkint);
         proto::push_uint32(&mut private_section, checkint);
@@ -166,7 +197,7 @@ impl SshKey {
             private_section.push(step as u8 + 1);
         }
 
-        let mut container = Vec::new();
+        let mut container = Zeroizing::new(Vec::new());
         container.extend_from_slice(MAGIC);
         proto::push_str(&mut container, CIPHER_NONE)?;
         proto::push_str(&mut container, KDF_NONE)?;
@@ -175,10 +206,9 @@ impl SshKey {
         proto::push_string(&mut container, &self.public_blob)?;
         proto::push_string(&mut container, &private_section)?;
 
-        let body = b64_encode(&container);
-        // Wipe the intermediates that contain the private key.
-        private_section.fill(0);
-        container.fill(0);
+        // Base64 of the private key: wiped on drop by `Zeroizing` (SECURITY-R1
+        // M-02 / REVIEW-R1 R1-8 — a plain `String` was dropped un-wiped here).
+        let body = Zeroizing::new(b64_encode(&container));
 
         let mut pem = String::with_capacity(body.len() + 128);
         pem.push_str(PEM_BEGIN);
@@ -285,24 +315,24 @@ impl SshKey {
     #[cfg(feature = "keygen")]
     #[must_use = "the generated key holds the only copy of the private key"]
     pub fn generate_ed25519(comment: &str) -> Result<Self> {
-        let mut seed = [0u8; 32];
-        crate::sys::fill_random(&mut seed)?;
+        let mut seed = Zeroizing::new([0u8; 32]);
+        crate::sys::fill_random(&mut seed[..])?;
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let public_key = signing_key.verifying_key().to_bytes();
 
-        let mut private_blob = [0u8; 64];
+        // `Zeroizing`, so the stack copy of the private key is wiped with a
+        // volatile loop and not by an elidable `fill(0)` (SECURITY-R1 M-02).
+        let mut private_blob = Zeroizing::new([0u8; 64]);
         private_blob
             .get_mut(..32)
             .ok_or(Error::KeyIntegrity("internal buffer too small"))?
-            .copy_from_slice(&seed);
+            .copy_from_slice(&seed[..]);
         private_blob
             .get_mut(32..)
             .ok_or(Error::KeyIntegrity("internal buffer too small"))?
             .copy_from_slice(&public_key);
         let public_blob = proto::encode_public_blob(ED25519, &public_key)?;
 
-        // Wipe the seed: `SigningKey` zeroizes itself on drop (feature zeroize).
-        seed.fill(0);
         Ok(Self {
             ktype: ED25519.to_string(),
             public_blob,
@@ -325,10 +355,9 @@ impl Clone for SshKey {
 
 impl Drop for SshKey {
     fn drop(&mut self) {
-        // Best effort: the allocation is wiped before it is released. Rust does
-        // not promise the bytes are not copied by a realloc, so this is a
-        // mitigation, not a guarantee (documented in SSH-ON-WINDOWS.md §3).
-        self.private_blob.fill(0);
+        // Volatile wipe through `hydro_memzero`: `Vec::fill(0)` is a dead store the
+        // optimizer may remove before the allocation is freed (SECURITY-R1 M-02).
+        hydrogen_wipe(self.private_blob.as_mut_slice());
     }
 }
 
@@ -382,7 +411,8 @@ fn decode_armor(data: &[u8]) -> Result<Vec<u8>> {
     })?;
     let mut started = false;
     let mut ended = false;
-    let mut body = String::with_capacity(text.len());
+    // Base64 of the private key: wiped on drop (SECURITY-R1 M-02 / R1-8).
+    let mut body = Zeroizing::new(String::with_capacity(text.len()));
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -423,6 +453,15 @@ fn decode_armor(data: &[u8]) -> Result<Vec<u8>> {
         });
     }
     b64_decode(body.as_bytes())
+}
+
+/// Wipe a byte slice with `hydro_memzero` (a volatile loop, so it cannot be
+/// optimized away).
+///
+/// `wsecret-core` owns the `unsafe` binding; this crate only calls the safe
+/// wrapper, which keeps `PROJECT.md` §3.5 intact.
+fn hydrogen_wipe(bytes: &mut [u8]) {
+    wsecret_core::Zeroize::zeroize(bytes);
 }
 
 fn random_u32() -> Result<u32> {
@@ -778,6 +817,66 @@ mod tests {
         assert!(text.contains("<redacted>"));
         assert!(!text.contains("private_blob_len"));
         assert!(!text.contains("0, 1, 2"));
+    }
+
+    /// REVIEW-R1 R1-9: the validator behind `Agent::add_identity`.
+    #[test]
+    fn r1_9_validate_accepts_a_consistent_key_and_rejects_the_rest() {
+        let key = fixed_key("validate");
+        assert!(key.validate().is_ok());
+
+        let mut bad_public = fixed_key("bad-public");
+        let last = bad_public.public_blob.len() - 1;
+        bad_public.public_blob[last] ^= 0x01;
+        assert!(matches!(bad_public.validate(), Err(Error::KeyIntegrity(_))));
+
+        // The embedded public half is what the wire format can be checked against;
+        // a corrupted *seed* is indistinguishable from a different key without
+        // re-deriving the public key (which `keygen` does at generation time).
+        let mut bad_private = fixed_key("bad-private");
+        let embedded = bad_private.private_blob.len() - 1;
+        bad_private.private_blob[embedded] ^= 0x01;
+        assert!(matches!(
+            bad_private.validate(),
+            Err(Error::KeyIntegrity(_))
+        ));
+
+        let mut wrong_kind = fixed_key("kind");
+        wrong_kind.ktype = "ssh-rsa".to_string();
+        assert!(matches!(
+            wrong_kind.validate(),
+            Err(Error::UnsupportedKeyType(_))
+        ));
+
+        let mut short = fixed_key("short");
+        short.private_blob.truncate(63);
+        assert!(matches!(short.validate(), Err(Error::KeyIntegrity(_))));
+    }
+
+    /// SECURITY-R1 M-02: the wipe used by `SshKey::drop` and by every intermediate
+    /// buffer is `hydro_memzero`, i.e. a volatile loop — not an elidable `fill(0)`.
+    #[test]
+    fn sec_r1_m02_the_wipe_really_zeroes_the_buffer() {
+        let mut buffer = vec![0xa5u8; 64];
+        hydrogen_wipe(&mut buffer);
+        assert!(buffer.iter().all(|&byte| byte == 0));
+        let mut array = [0x5au8; 32];
+        hydrogen_wipe(&mut array);
+        assert_eq!(array, [0u8; 32]);
+    }
+
+    /// The PEM body (base64 of the private key) is built in a `Zeroizing<String>`
+    /// and the round trip still works (SECURITY-R1 M-02 / REVIEW-R1 R1-8).
+    #[test]
+    fn sec_r1_m02_pem_body_still_round_trips() {
+        let key = fixed_key("body-wipe");
+        let pem = key.to_openssh_private_key_pem().unwrap();
+        let parsed = SshKey::from_openssh_private_key(pem.as_bytes()).unwrap();
+        assert_eq!(parsed.private_blob, key.private_blob);
+        // Every line is still OpenSSH's 70-column armor.
+        for line in pem.lines().filter(|line| !line.starts_with("-----")) {
+            assert!(line.len() <= PEM_LINE_WIDTH, "line too long: {line:?}");
+        }
     }
 
     #[test]

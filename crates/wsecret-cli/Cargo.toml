@@ -1,0 +1,28 @@
+[package]
+name = "wsecret-cli"
+description = "The wsecret command surface: parity with angt/secret plus Windows SSH-key custody"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "wsecret_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wsecret"
+path = "src/main.rs"
+
+[dependencies]
+wsecret-core = { workspace = true }
+wsecret-ssh = { workspace = true }
+
+[dev-dependencies]
+# Tests craft hostile-but-authentic store blocks; the crate itself never touches
+# libhydrogen directly.
+hydrogen-sys = { workspace = true }

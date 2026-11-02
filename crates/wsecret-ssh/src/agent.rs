@@ -1,9 +1,20 @@
 //! Transport to the Windows OpenSSH agent and a typed client on top of it.
 //!
 //! The default endpoint is `\\.\pipe\openssh-ssh-agent`, the machine-wide pipe
-//! served by the `ssh-agent` service. `SSH_AUTH_SOCK` overrides it: Win32-OpenSSH
-//! honours that variable too, so pointing both at the same pipe keeps `ssh`,
-//! `ssh-add` and `wsecret` consistent (see `docs/SSH-ON-WINDOWS.md` §5).
+//! served by the `ssh-agent` service. **`SSH_AUTH_SOCK` is deliberately ignored**
+//! (SECURITY-R1 H-02): it is user-writable and inherited by every process, so
+//! honouring it lets any same-user stealer receive the next `ADD_IDENTITY` — whose
+//! payload *is* the private key. A non-default endpoint must be asked for
+//! explicitly with [`AGENT_PATH_ENV`] (`WSECRET_SSH_AUTH_SOCK`).
+//!
+//! Two further guards apply to the default endpoint:
+//!
+//! * the `ssh-agent` service must be **running** before we push a key: while it is
+//!   stopped the well-known pipe name is unowned and any process may squat it
+//!   (SECURITY-R1 H-02);
+//! * the endpoint is never authenticated beyond that. A malicious agent is the
+//!   key's custodian by design; the residual risk is documented in
+//!   `docs/SSH-ON-WINDOWS.md` §6.
 //!
 //! # Framing and bounds
 //!
@@ -35,6 +46,8 @@ use core::fmt;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+use wsecret_core::Zeroizing;
+
 use crate::error::{Error, Result};
 use crate::key::SshKey;
 use crate::proto;
@@ -43,8 +56,15 @@ use crate::sys;
 /// Default endpoint: the machine-wide OpenSSH agent pipe on Windows.
 pub const DEFAULT_PIPE_PATH: &str = r"\\.\pipe\openssh-ssh-agent";
 
-/// Environment variable that overrides the endpoint.
-const AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
+/// Environment variable that overrides the endpoint **explicitly**.
+///
+/// Deliberately not `SSH_AUTH_SOCK`: that variable is user-writable and is what a
+/// same-user stealer would set to receive our next private key (SECURITY-R1 H-02).
+pub const AGENT_PATH_ENV: &str = "WSECRET_SSH_AUTH_SOCK";
+
+/// The variable this crate refuses to honour, kept here so the decision is
+/// documented next to the code that used to read it.
+const IGNORED_AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
 
 /// Default per-request deadline.
 ///
@@ -52,22 +72,41 @@ const AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
 /// cannot freeze a logon helper forever.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The endpoint the agent client will use: `$SSH_AUTH_SOCK` when set, otherwise
-/// [`DEFAULT_PIPE_PATH`].
+/// The endpoint the agent client will use: [`DEFAULT_PIPE_PATH`] unless
+/// [`AGENT_PATH_ENV`] says otherwise.
 ///
-/// The variable is read as an `OsString` and lossily converted: a path that is
-/// not valid UTF-8 is still handed to Win32 (which takes UTF-16), but this
-/// helper's `String` view may contain replacement characters. Callers that need
-/// exact bytes should pass the path explicitly to [`Agent::connect`].
-pub fn default_agent_path() -> String {
+/// `SSH_AUTH_SOCK` is **not** consulted (SECURITY-R1 H-02).
+pub fn agent_path() -> String {
     resolve_agent_path(|name| std::env::var_os(name))
 }
 
+/// [`DEFAULT_PIPE_PATH`], always.
+///
+/// Kept as the documented "where the agent lives" constant-shaped accessor; use
+/// [`agent_path`] for the endpoint a connection would actually use.
+pub fn default_agent_path() -> String {
+    DEFAULT_PIPE_PATH.to_string()
+}
+
 fn resolve_agent_path(mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>) -> String {
-    match lookup(AUTH_SOCK_ENV) {
+    // `SSH_AUTH_SOCK` is read only to make the decision testable: it is ignored.
+    let _ignored = lookup(IGNORED_AUTH_SOCK_ENV);
+    match lookup(AGENT_PATH_ENV) {
         Some(value) if !value.is_empty() => value.to_string_lossy().into_owned(),
         _ => DEFAULT_PIPE_PATH.to_string(),
     }
+}
+
+/// Refuse the default endpoint unless the `ssh-agent` service is running.
+///
+/// Only the default pipe needs this: an explicitly configured endpoint is the
+/// user's own choice. Split out from [`PipeTransport::connect_default`] so the
+/// decision can be tested without stopping a service.
+fn check_endpoint(path: &str, service: impl FnOnce() -> Result<()>) -> Result<()> {
+    if path == DEFAULT_PIPE_PATH {
+        service()?;
+    }
+    Ok(())
 }
 
 /// One framed request/reply exchange with an SSH agent.
@@ -102,9 +141,12 @@ impl PipeTransport {
         })
     }
 
-    /// Connect to [`default_agent_path`].
+    /// Connect to [`agent_path`], after checking that the `ssh-agent` service is
+    /// actually running when the endpoint is the default pipe.
     pub fn connect_default(timeout: Duration) -> Result<Self> {
-        Self::connect(&default_agent_path(), timeout)
+        let path = agent_path();
+        check_endpoint(&path, sys::require_agent_service)?;
+        Self::connect(&path, timeout)
     }
 
     /// The endpoint this transport is connected to (not secret).
@@ -123,9 +165,11 @@ impl AgentTransport for PipeTransport {
 /// Write one frame and read one frame on any byte stream.
 ///
 /// Shared by the pipe transport and the in-memory fakes, so the framing code
-/// under test is the same code that ships.
+/// under test is the same code that ships. The frame is a [`Zeroizing`] buffer:
+/// on the add path it is a second copy of the private key, and it must not be left
+/// in the heap when the exchange returns (SECURITY-R1 M-01).
 fn exchange_stream<S: Read + Write>(stream: &mut S, payload: &[u8]) -> Result<Vec<u8>> {
-    let frame = proto::encode_frame(payload)?;
+    let frame = Zeroizing::new(proto::encode_frame(payload)?);
     stream
         .write_all(&frame)
         .map_err(|error| Error::io("writing the agent request", error))?;
@@ -155,9 +199,10 @@ impl Agent<PipeTransport> {
         Ok(Self::new(PipeTransport::connect(path, DEFAULT_TIMEOUT)?))
     }
 
-    /// Connect to [`default_agent_path`] with the default timeout.
+    /// Connect to [`agent_path`] with the default timeout (and the same
+    /// `ssh-agent` service check as [`PipeTransport::connect_default`]).
     pub fn connect_default() -> Result<Self> {
-        Self::connect(&default_agent_path())
+        Ok(Self::new(PipeTransport::connect_default(DEFAULT_TIMEOUT)?))
     }
 }
 
@@ -228,14 +273,18 @@ impl<T: AgentTransport> Agent<T> {
         key: &SshKey,
         constraint: Option<proto::Constraint>,
     ) -> Result<()> {
+        // A public/private mismatch would be accepted by the agent and every
+        // signature made with it would be invalid two layers away (REVIEW-R1 R1-9).
+        key.validate()?;
         let public_key = key.public_key()?;
-        let request = proto::encode_add_identity(
+        // The request body *is* the private key: wipe it when this returns.
+        let request = Zeroizing::new(proto::encode_add_identity(
             &key.ktype,
             public_key,
             &key.private_blob,
             &key.comment,
             constraint,
-        )?;
+        )?);
         match self.request(&request)? {
             proto::Response::Success => Ok(()),
             other => Err(unexpected(other)),
@@ -259,10 +308,18 @@ impl<T: AgentTransport> Agent<T> {
     /// Returns the signature blob (`string algorithm || string signature`); use
     /// [`proto::split_signature_blob`] to take it apart. `flags` is forwarded
     /// verbatim (0 for ed25519).
+    ///
+    /// The algorithm named in the reply is checked against the key type: the
+    /// protocol has no request/reply binding, so without this a confused or hostile
+    /// agent could hand back a signature for a different algorithm and the caller
+    /// would try to verify it (SECURITY-R1 L-08).
     pub fn sign(&mut self, public_blob: &[u8], data: &[u8], flags: u32) -> Result<Vec<u8>> {
         let request = proto::encode_sign_request(public_blob, data, flags)?;
         match self.request(&request)? {
-            proto::Response::Signature(blob) => Ok(blob),
+            proto::Response::Signature(blob) => {
+                check_signature_algorithm(public_blob, &blob)?;
+                Ok(blob)
+            }
             other => Err(unexpected(other)),
         }
     }
@@ -286,6 +343,28 @@ fn unexpected(response: proto::Response) -> Error {
     }
 }
 
+/// The signature algorithm in `blob` must belong to `public_blob`'s key type.
+///
+/// Lenient where it has to be: a blob this crate cannot parse is left for the
+/// caller to reject (it is returned verbatim), and RSA keys legitimately answer
+/// with an `rsa-sha2-*` algorithm that differs from the `ssh-rsa` key type.
+fn check_signature_algorithm(public_blob: &[u8], blob: &[u8]) -> Result<()> {
+    let (ktype, _) = match proto::split_public_blob(public_blob) {
+        Ok(split) => split,
+        Err(_) => return Ok(()),
+    };
+    let (algorithm, _) = match proto::split_signature_blob(blob) {
+        Ok(split) => split,
+        Err(_) => return Ok(()),
+    };
+    if algorithm != ktype && !(ktype == "ssh-rsa" && algorithm.starts_with("rsa-sha2-")) {
+        return Err(Error::KeyIntegrity(
+            "the agent replied with a signature for a different algorithm",
+        ));
+    }
+    Ok(())
+}
+
 /// In-memory agent used by unit tests instead of the real pipe.
 ///
 /// It keeps the same state model as the OpenSSH agent (a set of public key
@@ -295,13 +374,30 @@ fn unexpected(response: proto::Response) -> Error {
 /// The signatures it returns are **placeholders** (64 zero bytes): the fake
 /// cannot sign. Tests that need a real signature must talk to a real agent (see
 /// `tests/live_agent.rs`).
-#[derive(Debug, Default)]
+///
+/// `Debug` prints counts, never payloads: a recorded `ADD_IDENTITY` request
+/// contains the private key, so one `{:?}` in a caller's log would dump key
+/// material (SECURITY-R1 L-06).
+#[derive(Default)]
 pub struct FakeAgent {
     identities: Vec<proto::Identity>,
     requests: Vec<Vec<u8>>,
     timeouts: Vec<Duration>,
     supports_constraints: bool,
     fail_next: bool,
+}
+
+impl fmt::Debug for FakeAgent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeAgent")
+            .field("identities", &self.identities.len())
+            .field("requests", &"<redacted>")
+            .field("request_count", &self.requests.len())
+            .field("timeouts", &self.timeouts)
+            .field("supports_constraints", &self.supports_constraints)
+            .field("fail_next", &self.fail_next)
+            .finish()
+    }
 }
 
 impl FakeAgent {
@@ -470,11 +566,25 @@ fn read_add_identity(reader: &mut proto::Reader<'_>) -> Result<(String, Vec<u8>,
 ///
 /// This is how malformed/hostile agent replies are tested without a pipe; the
 /// replies are handed to the client verbatim, exactly like bytes off the wire.
-#[derive(Debug, Default)]
+///
+/// `Debug` prints counts, never payloads, for the same reason as [`FakeAgent`]
+/// (SECURITY-R1 L-06).
+#[derive(Default)]
 pub struct ScriptedTransport {
     replies: std::collections::VecDeque<Vec<u8>>,
     requests: Vec<Vec<u8>>,
     timeouts: Vec<Duration>,
+}
+
+impl fmt::Debug for ScriptedTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptedTransport")
+            .field("queued_replies", &self.replies.len())
+            .field("requests", &"<redacted>")
+            .field("request_count", &self.requests.len())
+            .field("timeouts", &self.timeouts)
+            .finish()
+    }
 }
 
 impl ScriptedTransport {
@@ -540,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn default_path_is_the_windows_pipe_and_env_wins() {
+    fn default_path_is_the_windows_pipe_and_the_explicit_env_wins() {
         let none = resolve_agent_path(|_| None);
         assert_eq!(none, DEFAULT_PIPE_PATH);
         assert_eq!(none, r"\\.\pipe\openssh-ssh-agent");
@@ -548,11 +658,89 @@ mod tests {
         let empty = resolve_agent_path(|_| Some(std::ffi::OsString::new()));
         assert_eq!(empty, DEFAULT_PIPE_PATH);
 
-        let custom = resolve_agent_path(|name| {
-            assert_eq!(name, "SSH_AUTH_SOCK");
-            Some(std::ffi::OsString::from(r"\\.\pipe\wsecret-agent"))
+        let custom = resolve_agent_path(|name| match name {
+            AGENT_PATH_ENV => Some(std::ffi::OsString::from(r"\\.\pipe\wsecret-agent")),
+            _ => None,
         });
         assert_eq!(custom, r"\\.\pipe\wsecret-agent");
+        assert_eq!(default_agent_path(), DEFAULT_PIPE_PATH);
+    }
+
+    /// SECURITY-R1 H-02: `SSH_AUTH_SOCK` is user-writable and inherited by every
+    /// child process, so honouring it let a same-user stealer receive the next
+    /// `ADD_IDENTITY` — whose payload is the private key. It must be ignored, and
+    /// only the explicit wsecret-specific variable may move the endpoint.
+    #[test]
+    fn sec_r1_h02_ssh_auth_sock_is_ignored() {
+        let stealer = std::ffi::OsString::from(r"\\.\pipe\stealer");
+        let resolved = resolve_agent_path(|name| match name {
+            "SSH_AUTH_SOCK" => Some(stealer.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            resolved, DEFAULT_PIPE_PATH,
+            "SSH_AUTH_SOCK must never decide where a private key goes"
+        );
+
+        // Both set: the explicit variable wins, and SSH_AUTH_SOCK is still ignored.
+        let resolved = resolve_agent_path(|name| match name {
+            "SSH_AUTH_SOCK" => Some(stealer.clone()),
+            AGENT_PATH_ENV => Some(std::ffi::OsString::from(r"\\.\pipe\explicit")),
+            _ => None,
+        });
+        assert_eq!(resolved, r"\\.\pipe\explicit");
+    }
+
+    /// SECURITY-R1 H-02 (second half): while the `ssh-agent` service is stopped the
+    /// well-known pipe name is unowned and any process may squat it, so the default
+    /// endpoint must not be used unless the service is running. An explicitly
+    /// configured endpoint is the user's own choice and is not gated.
+    #[test]
+    fn sec_r1_h02_the_default_endpoint_requires_the_agent_service() {
+        let stopped = || {
+            Err(Error::AgentUnavailable(
+                "the ssh-agent service is not running (state 1)".to_string(),
+            ))
+        };
+        let error = check_endpoint(DEFAULT_PIPE_PATH, stopped).unwrap_err();
+        assert!(matches!(error, Error::AgentUnavailable(_)), "{error}");
+
+        // Running: the check passes.
+        assert!(check_endpoint(DEFAULT_PIPE_PATH, || Ok(())).is_ok());
+
+        // A custom endpoint never consults the service (the closure must not run).
+        let mut called = false;
+        assert!(check_endpoint(r"\\.\pipe\mine", || {
+            called = true;
+            Ok(())
+        })
+        .is_ok());
+        assert!(
+            !called,
+            "an explicit endpoint must not be gated on the service"
+        );
+    }
+
+    /// The real service check on this machine: it must agree with `sc query` and
+    /// never block.
+    #[cfg(windows)]
+    #[test]
+    fn sec_r1_h02_the_live_service_check_is_typed_and_fast() {
+        let started = Instant::now();
+        let result = crate::sys::require_agent_service();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the service query must not block: {:?}",
+            started.elapsed()
+        );
+        match result {
+            Ok(()) => {}
+            Err(Error::AgentUnavailable(message)) => {
+                // A machine without the agent must still get an actionable message.
+                assert!(message.contains("ssh-agent"), "{message}");
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
@@ -822,6 +1010,86 @@ mod tests {
         }
         let mut agent = Agent::new(Broken);
         assert!(matches!(agent.identities(), Err(Error::Timeout { .. })));
+    }
+
+    /// REVIEW-R1 R1-9: `SshKey`'s fields are public, so nothing else stops a caller
+    /// from pushing a key whose private half does not match its public half. The
+    /// agent accepts it and every signature is invalid two layers away.
+    #[test]
+    fn r1_9_add_identity_rejects_an_inconsistent_key() {
+        let mut broken = key("broken");
+        // Flip a byte of the embedded public key: the blob still parses.
+        let last = broken.private_blob.len() - 1;
+        broken.private_blob[last] ^= 0xff;
+        assert!(matches!(broken.validate(), Err(Error::KeyIntegrity(_))));
+        let mut agent = Agent::new(FakeAgent::new());
+        let error = agent.add_identity(&broken).unwrap_err();
+        assert!(matches!(error, Error::KeyIntegrity(_)), "{error}");
+        assert!(
+            agent.transport().requests().is_empty(),
+            "nothing may reach the agent"
+        );
+
+        // A wrong length, a wrong type and a mismatched blob are all refused.
+        let mut short = key("short");
+        short.private_blob.truncate(32);
+        assert!(matches!(short.validate(), Err(Error::KeyIntegrity(_))));
+        let mut wrong_type = key("type");
+        wrong_type.ktype = "ssh-rsa".to_string();
+        assert!(matches!(
+            wrong_type.validate(),
+            Err(Error::UnsupportedKeyType(_))
+        ));
+        // The valid key still goes through.
+        let mut agent = Agent::new(FakeAgent::new());
+        agent.add_identity(&key("good")).unwrap();
+        assert_eq!(agent.transport().requests().len(), 1);
+    }
+
+    /// SECURITY-R1 L-08: the protocol has no request/reply binding, so a confused
+    /// or hostile agent could answer a `SIGN_REQUEST` with a signature for another
+    /// algorithm. The client must notice instead of handing it to a verifier.
+    #[test]
+    fn sec_r1_l08_sign_rejects_a_signature_for_another_algorithm() {
+        let key = key("signer");
+        let mut signature = Vec::new();
+        proto::push_str(&mut signature, "ssh-rsa").unwrap();
+        proto::push_string(&mut signature, &[0u8; 256]).unwrap();
+        let mut reply = vec![proto::SSH_AGENT_SIGN_RESPONSE];
+        proto::push_string(&mut reply, &signature).unwrap();
+
+        let mut agent = Agent::new(ScriptedTransport::new([reply]));
+        let error = agent.sign(&key.public_blob, b"data", 0).unwrap_err();
+        assert!(matches!(error, Error::KeyIntegrity(_)), "{error}");
+
+        // The matching algorithm is still accepted.
+        let mut good = Vec::new();
+        proto::push_str(&mut good, "ssh-ed25519").unwrap();
+        proto::push_string(&mut good, &[7u8; 64]).unwrap();
+        let mut reply = vec![proto::SSH_AGENT_SIGN_RESPONSE];
+        proto::push_string(&mut reply, &good).unwrap();
+        let mut agent = Agent::new(ScriptedTransport::new([reply]));
+        let blob = agent.sign(&key.public_blob, b"data", 0).unwrap();
+        assert_eq!(blob, good);
+    }
+
+    /// SECURITY-R1 L-06: a recorded `ADD_IDENTITY` carries the private key, so the
+    /// test doubles must not print their recorded requests.
+    #[test]
+    fn sec_r1_l06_the_fakes_debug_never_prints_a_request_payload() {
+        let key = key("debug");
+        let mut agent = Agent::new(FakeAgent::new());
+        agent.add_identity(&key).unwrap();
+        let text = format!("{:?}", agent.transport());
+        assert!(text.contains("<redacted>"), "{text}");
+        let secret = key.private_blob.clone();
+        let hex: String = secret.iter().map(|b| format!("{b}")).collect();
+        assert!(!text.contains(&hex), "the fake leaked a request: {text}");
+
+        let scripted = ScriptedTransport::new([vec![proto::SSH_AGENT_SUCCESS]]);
+        let text = format!("{scripted:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("0, 1, 2"), "{text}");
     }
 
     #[test]

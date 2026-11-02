@@ -10,6 +10,44 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
+/// `SC_MANAGER_CONNECT`.
+const SC_MANAGER_CONNECT: u32 = 0x0001;
+/// `SERVICE_QUERY_STATUS`.
+const SERVICE_QUERY_STATUS: u32 = 0x0004;
+/// `SERVICE_RUNNING`.
+const SERVICE_RUNNING: u32 = 0x0000_0004;
+/// The name of the machine-wide OpenSSH agent service.
+const AGENT_SERVICE: &str = "ssh-agent";
+
+/// `SERVICE_STATUS`, `#[repr(C)]` (seven `DWORD`s).
+#[repr(C)]
+struct ServiceStatus {
+    service_type: u32,
+    current_state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    service_specific_exit_code: u32,
+    checkpoint: u32,
+    wait_hint: u32,
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenSCManagerW(
+        machine_name: *const u16,
+        database_name: *const u16,
+        desired_access: u32,
+    ) -> *mut c_void;
+
+    fn OpenServiceW(
+        sc_manager: *mut c_void,
+        service_name: *const u16,
+        desired_access: u32,
+    ) -> *mut c_void;
+
+    fn QueryServiceStatus(service: *mut c_void, status: *mut ServiceStatus) -> i32;
+}
+
 /// `INVALID_HANDLE_VALUE`, as returned by `CreateFileW` on failure.
 const INVALID_HANDLE_VALUE: isize = -1;
 
@@ -281,6 +319,71 @@ impl Drop for Pipe {
             CloseHandle(self.handle);
         }
     }
+}
+
+/// Refuse to talk to the default agent pipe unless the `ssh-agent` service is
+/// running.
+///
+/// The pipe name `\.\pipe\openssh-ssh-agent` is only owned while the service
+/// runs; a stopped service leaves the name free for **any** process to squat, and
+/// the first thing wsecret sends to that pipe is a private key
+/// (SECURITY-R1 H-02). Asking the service control manager costs microseconds and
+/// removes that window without touching the protocol.
+pub(crate) fn require_agent_service() -> Result<()> {
+    // SAFETY: NULL machine/database names mean "the local service control
+    // manager"; both out-handles are checked before use.
+    let manager =
+        unsafe { OpenSCManagerW(core::ptr::null(), core::ptr::null(), SC_MANAGER_CONNECT) };
+    if manager.is_null() {
+        // SAFETY: GetLastError reads thread-local state.
+        let code = unsafe { GetLastError() };
+        return Err(Error::AgentUnavailable(format!(
+            "cannot open the service control manager (Win32 error {code}); refusing to              connect to the default agent pipe because the 'ssh-agent' service state is              unknown"
+        )));
+    }
+    let name = wide(AGENT_SERVICE)?;
+    // SAFETY: `manager` is a live handle from OpenSCManagerW and `name` is a
+    // NUL-terminated UTF-16 string; SERVICE_QUERY_STATUS is granted to users.
+    let service = unsafe { OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS) };
+    if service.is_null() {
+        // SAFETY: `manager` was returned by OpenSCManagerW and is closed once.
+        unsafe { CloseHandle(manager) };
+        // SAFETY: GetLastError reads thread-local state.
+        let code = unsafe { GetLastError() };
+        return Err(Error::AgentUnavailable(format!(
+            "the 'OpenSSH Authentication Agent' service (ssh-agent) is not installed              (Win32 error {code}); start it with `Get-Service ssh-agent` or install the              OpenSSH client feature"
+        )));
+    }
+    let mut status = ServiceStatus {
+        service_type: 0,
+        current_state: 0,
+        controls_accepted: 0,
+        win32_exit_code: 0,
+        service_specific_exit_code: 0,
+        checkpoint: 0,
+        wait_hint: 0,
+    };
+    // SAFETY: both handles are live and `status` is a valid SERVICE_STATUS.
+    let ok = unsafe { QueryServiceStatus(service, &mut status) };
+    // SAFETY: both handles were opened above and are each closed exactly once.
+    unsafe {
+        CloseHandle(service);
+        CloseHandle(manager);
+    }
+    if ok == 0 {
+        // SAFETY: GetLastError reads thread-local state.
+        let code = unsafe { GetLastError() };
+        return Err(Error::AgentUnavailable(format!(
+            "cannot query the ssh-agent service (Win32 error {code}); refusing to connect              to the default agent pipe"
+        )));
+    }
+    if status.current_state != SERVICE_RUNNING {
+        return Err(Error::AgentUnavailable(format!(
+            "the ssh-agent service is not running (state {}); start it with              `Start-Service ssh-agent`. While it is stopped any process could own the              agent pipe and receive your keys",
+            status.current_state
+        )));
+    }
+    Ok(())
 }
 
 /// Fill `buffer` with cryptographically secure bytes from the OS CSPRNG.

@@ -55,6 +55,14 @@ impl Write for Pipe {
     }
 }
 
+/// The `ssh-agent` service does not exist here, so the check is a typed failure
+/// rather than a silent pass: the default endpoint is unreachable anyway.
+pub(crate) fn require_agent_service() -> Result<()> {
+    Err(Error::UnsupportedPlatform(
+        "the Windows OpenSSH agent service check exists only on Windows",
+    ))
+}
+
 /// Fill `buffer` from `/dev/urandom` so key generation still works off Windows
 /// (tests, CI, and future ports).
 pub(crate) fn fill_random(buffer: &mut [u8]) -> Result<()> {

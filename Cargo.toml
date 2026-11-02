@@ -4,6 +4,9 @@ members = [
     "crates/hydrogen-sys",
     "crates/wsecret-core",
     "crates/wsecret-ssh",
+    "crates/wsecret-cli",
+    "crates/wsecret-session",
+    "crates/wsecret-app",
 ]
 
 [workspace.package]
@@ -17,6 +20,7 @@ publish = false
 hydrogen-sys = { path = "crates/hydrogen-sys" }
 wsecret-core = { path = "crates/wsecret-core" }
 wsecret-ssh = { path = "crates/wsecret-ssh" }
+wsecret-cli = { path = "crates/wsecret-cli" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

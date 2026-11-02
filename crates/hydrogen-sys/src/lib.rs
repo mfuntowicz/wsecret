@@ -125,10 +125,43 @@ pub fn secretbox_encrypt(m: &[u8], msg_id: u64, ctx: &[u8; 8], key: &[u8; 32]) -
 pub fn secretbox_decrypt(c: &[u8], msg_id: u64, ctx: &[u8; 8], key: &[u8; 32]) -> Option<Vec<u8>> {
     let mlen = c.len().checked_sub(SECRETBOX_HEADERBYTES)?;
     let mut m = vec![0u8; mlen];
-    // SAFETY: `m` is sized to plaintext length, `c` and `key` are valid for their lengths.
+    // libhydrogen writes the *unverified* plaintext into `m` before it checks the
+    // MAC, so on failure the buffer holds attacker-influenced plaintext of a torn
+    // block. Wipe it instead of just shortening the `Vec`.
+    if secretbox_decrypt_into(&mut m, c, msg_id, ctx, key) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+/// Decrypt `c` into the caller's buffer; `true` on success.
+///
+/// `out` must be exactly `c.len() - SECRETBOX_HEADERBYTES` bytes long. This is the
+/// allocating-free form of [`secretbox_decrypt`], for callers that scan many
+/// messages with one reused buffer. On failure `out` is zeroed (libhydrogen has
+/// already written the unverified plaintext into it).
+#[must_use]
+pub fn secretbox_decrypt_into(
+    out: &mut [u8],
+    c: &[u8],
+    msg_id: u64,
+    ctx: &[u8; 8],
+    key: &[u8; 32],
+) -> bool {
+    let Some(mlen) = c.len().checked_sub(SECRETBOX_HEADERBYTES) else {
+        memzero(out);
+        return false;
+    };
+    if out.len() != mlen {
+        memzero(out);
+        return false;
+    }
+    // SAFETY: `out` is exactly the plaintext length, `c` and `key` are valid for
+    // their lengths.
     let rc = unsafe {
         hydro_secretbox_decrypt(
-            m.as_mut_ptr().cast::<c_void>(),
+            out.as_mut_ptr().cast::<c_void>(),
             c.as_ptr(),
             c.len(),
             msg_id,
@@ -137,10 +170,10 @@ pub fn secretbox_decrypt(c: &[u8], msg_id: u64, ctx: &[u8; 8], key: &[u8; 32]) -
         )
     };
     if rc == 0 {
-        Some(m)
+        true
     } else {
-        m.clear();
-        None
+        memzero(out);
+        false
     }
 }
 
@@ -222,6 +255,34 @@ mod tests {
         let key = [0u8; 32];
         assert!(secretbox_decrypt(&[], 0, &CTX, &key).is_none());
         assert!(secretbox_decrypt(&[0u8; SECRETBOX_HEADERBYTES], 0, &CTX, &key).is_none());
+    }
+
+    #[test]
+    fn decrypt_into_a_reused_buffer_matches_the_allocating_form() {
+        init();
+        let key = [9u8; 32];
+        let msg = b"a 476-byte store block lives here";
+        let ct = secretbox_encrypt(msg, 0, &CTX, &key);
+
+        let mut buf = [0u8; 64];
+        let window = &mut buf[..msg.len()];
+        assert!(secretbox_decrypt_into(window, &ct, 0, &CTX, &key));
+        assert_eq!(window, msg);
+        assert_eq!(
+            secretbox_decrypt(&ct, 0, &CTX, &key).as_deref(),
+            Some(&msg[..])
+        );
+
+        // A wrong key fails and leaves no plaintext behind in the buffer.
+        let mut wrong = key;
+        wrong[0] ^= 1;
+        assert!(!secretbox_decrypt_into(window, &ct, 0, &CTX, &wrong));
+        assert!(window.iter().all(|&b| b == 0), "the buffer must be wiped");
+
+        // A size mismatch is refused rather than written out of bounds.
+        let mut short = [0xAAu8; 4];
+        assert!(!secretbox_decrypt_into(&mut short, &ct, 0, &CTX, &key));
+        assert!(short.iter().all(|&b| b == 0));
     }
 
     /// Golden value captured from the verified spike; guards against accidental

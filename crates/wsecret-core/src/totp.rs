@@ -11,7 +11,8 @@
 //! key. `dump` never applies TOTP — that is a CLI decision, not a core one.
 //!
 //! Limits are upstream's: a raw secret must be 1..=64 bytes (longer is silently
-//! not shown), and a base32 secret may decode to at most 63 bytes.
+//! not shown), and a base32 secret may decode to at most 64 bytes — 63 from the
+//! byte loop plus the unchecked tail byte of `s_totp32` (REVIEW-R1 R1-2).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +28,20 @@ pub const DIGITS: u32 = 6;
 /// Maximum raw HMAC key length upstream accepts (`if (!len || len > 64) return;`).
 pub const SECRET_MAX: usize = 64;
 
-/// Maximum number of bytes a base32 secret may decode to.
+/// Maximum number of bytes the base32 **loop** may emit.
+///
+/// This is upstream's `if (outlen == sizeof(out) - 1) s_fatal("TOTP too big")`,
+/// i.e. `sizeof(out) - 1 == 63` for its `char out[64]`.
 pub const BASE32_OUT_MAX: usize = 63;
+
+/// Maximum number of bytes a base32 secret may decode to in total.
+///
+/// Upstream's tail write has no bound check at all (`if (bits) out[outlen++] = …`),
+/// so 63 loop bytes plus one tail byte reach 64 — and `s_totp` still accepts 64
+/// (`len > 64` is what it refuses). Refusing the tail byte here would show a
+/// `Fatal` error for a 101–102-character base32 secret that upstream prints a code
+/// for (REVIEW-R1 R1-2).
+pub const BASE32_TOTAL_MAX: usize = 64;
 
 /// Which kind of TOTP secret a key name selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,9 +111,13 @@ pub fn totp_now(secret: &[u8]) -> Option<u32> {
 /// * uppercase `A-Z` and `2-7` only — anything else is an error;
 /// * `=`, `\n` or a NUL byte terminates the input;
 /// * a trailing partial group is padded with zero bits into one final byte;
-/// * at most [`BASE32_OUT_MAX`] bytes may be produced.
+/// * the byte loop may emit at most [`BASE32_OUT_MAX`] bytes, and the tail byte may
+///   take the total to [`BASE32_TOTAL_MAX`].
 pub fn base32_decode(input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let mut out = Zeroizing::new(Vec::new());
+    // Exactly the maximum size up front: a growing `Zeroizing<Vec<u8>>` would free
+    // the previous (already decoded) buffer un-wiped on every reallocation, leaving
+    // TOTP-seed prefixes in the heap (SECURITY-R1 L-02).
+    let mut out = Zeroizing::new(Vec::with_capacity(BASE32_TOTAL_MAX));
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
 
@@ -125,7 +142,8 @@ pub fn base32_decode(input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         out.push(((buf >> bits) & 0xff) as u8);
     }
     if bits > 0 {
-        if out.len() >= BASE32_OUT_MAX {
+        // Upstream has no check here; `s_totp` is what refuses > 64 bytes.
+        if out.len() >= BASE32_TOTAL_MAX {
             return Err(Error::TotpTooBig);
         }
         out.push(((buf << (8 - bits)) & 0xff) as u8);
@@ -175,7 +193,11 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     let mut outer = Zeroizing::new(Vec::with_capacity(84));
     outer.extend_from_slice(&outer_key);
     outer.extend_from_slice(&inner_hash);
-    sha1(&outer)
+    let digest = sha1(&outer);
+    // The padded keys are stack copies of the TOTP seed (SECURITY-R1 L-03).
+    hydrogen_sys::memzero(&mut inner_key);
+    hydrogen_sys::memzero(&mut outer_key);
+    digest
 }
 
 /// SHA-1 (FIPS 180-1), ported from upstream `s_sha1`.
@@ -398,6 +420,22 @@ mod tests {
         assert_eq!(base32_decode(b"MZXW6").unwrap().as_slice(), b"foo\0");
     }
 
+    /// SECURITY-R1 L-02: the output buffer is sized for the maximum up front, so a
+    /// growing `Zeroizing<Vec<u8>>` never frees a half-decoded seed prefix un-wiped.
+    #[test]
+    fn sec_r1_l02_the_output_buffer_is_preallocated() {
+        let decoded = base32_decode(&[b'A'; 102]).unwrap();
+        assert_eq!(decoded.len(), BASE32_TOTAL_MAX);
+        assert_eq!(
+            decoded.capacity(),
+            BASE32_TOTAL_MAX,
+            "no reallocation may happen while decoding"
+        );
+        // The smallest input also gets the same single allocation.
+        let small = base32_decode(b"MZXW6").unwrap();
+        assert_eq!(small.capacity(), BASE32_TOTAL_MAX);
+    }
+
     #[test]
     fn base32_terminators_are_not_errors() {
         assert!(base32_decode(b"MZXW6===").is_ok());
@@ -426,12 +464,38 @@ mod tests {
         // 100 base32 chars = 62 whole bytes + 1 partial = 63 bytes: allowed.
         let ok = vec![b'A'; 100];
         assert_eq!(base32_decode(&ok).unwrap().len(), BASE32_OUT_MAX);
-        let too_big = vec![b'A'; 101];
+        let too_big = vec![b'A'; 103];
         assert!(matches!(base32_decode(&too_big), Err(Error::TotpTooBig)));
+    }
+
+    /// REVIEW-R1 R1-2 + R1-10: upstream's tail write is unchecked, so 101 and 102
+    /// base32 characters decode to 64 bytes and `s_totp` still prints a code. This
+    /// used to be a `TotpTooBig` error here — a silent parity break on a
+    /// Linux-written store.
+    #[test]
+    fn r1_2_base32_tail_byte_reaches_the_upstream_limit_of_64() {
+        // 5 bits per character: 101 chars = 505 bits = 63 bytes + 1 tail byte.
+        for chars in [101usize, 102] {
+            let decoded = base32_decode(&vec![b'A'; chars]).unwrap();
+            assert_eq!(
+                decoded.len(),
+                BASE32_TOTAL_MAX,
+                "{chars} base32 chars must decode to 64 bytes"
+            );
+            // …and `s_totp` accepts exactly 64 bytes, so a code is printed.
+            assert_eq!(decoded.len(), SECRET_MAX);
+            assert!(hotp(&decoded, 0, 6).is_some());
+            assert!(code_for_key(b"x/totp32", &vec![b'A'; chars], 59)
+                .unwrap()
+                .is_some());
+        }
+        // 103 chars need a 64th loop byte, which upstream fatals on.
         assert!(matches!(
-            base32_decode(&[b'A'; 102]),
+            base32_decode(&[b'A'; 103]),
             Err(Error::TotpTooBig)
         ));
+        // A raw 65-byte secret is still "print nothing", not an error.
+        assert_eq!(hotp(&[7u8; 65], 0, 6), None);
     }
 
     #[test]

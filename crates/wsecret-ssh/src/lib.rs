@@ -5,15 +5,17 @@
 //! * [`proto`] — hand-written `PROTOCOL.agent` codec (framing, strict parsing,
 //!   bounded and panic-free).
 //! * [`agent`] — talks to the Windows OpenSSH agent over
-//!   `\\.\pipe\openssh-ssh-agent` (or `$SSH_AUTH_SOCK`) using raw Win32 calls,
+//!   `\\.\pipe\openssh-ssh-agent` (or `$WSECRET_SSH_AUTH_SOCK`) using raw Win32 calls,
 //!   behind the [`agent::AgentTransport`] trait so tests can substitute an
 //!   in-memory agent.
 //! * [`key`] — the `openssh-key-v1` container (PEM and binary), ed25519 only in
 //!   v1, plus in-memory generation behind the `keygen` feature.
 //! * [`error`] — typed errors that never contain secret bytes.
 //!
-//! It deliberately does **not** depend on `wsecret-core`: the CLI/session layer
-//! wires the store to this crate, and this crate never touches a file.
+//! It depends on `wsecret-core` for exactly one thing: [`wsecret_core::Zeroizing`],
+//! the reviewed volatile-wipe wrapper, so every private-key buffer in this crate is
+//! wiped with `hydro_memzero` instead of an elidable `fill(0)`
+//! (SECURITY-R1 M-01/M-02). It never touches the store file.
 //!
 //! # Example
 //!
@@ -45,8 +47,8 @@ mod b64;
 mod sys;
 
 pub use agent::{
-    default_agent_path, Agent, AgentTransport, FakeAgent, PipeTransport, ScriptedTransport,
-    DEFAULT_PIPE_PATH, DEFAULT_TIMEOUT,
+    agent_path, default_agent_path, Agent, AgentTransport, FakeAgent, PipeTransport,
+    ScriptedTransport, AGENT_PATH_ENV, DEFAULT_PIPE_PATH, DEFAULT_TIMEOUT,
 };
 pub use error::{Error, Result};
 pub use key::SshKey;

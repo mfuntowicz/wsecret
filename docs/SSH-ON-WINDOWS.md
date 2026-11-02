@@ -159,7 +159,11 @@ store entry secret = "ssh-ed25519" | pubkey | privkey64 | comment   (agent wire 
   needs the full CRT tuple (n, e, d, iqmp, p, q) and slow keygen. `sk-*` (FIDO) keys cannot be
   added — they live in hardware; detect and explain.
 * Not all users use the Windows OpenSSH agent: **PuTTY/Pageant** speaks a different protocol and
-  Git-for-Windows setups sometimes ship their own agent. Detect `SSH_AUTH_SOCK` (Win32-OpenSSH
+  Git-for-Windows setups sometimes ship their own agent. wsecret does **not** read
+  `SSH_AUTH_SOCK` (deviation D16: it is user-writable, so honouring it would let a same-user
+  stealer receive the next private key). A different agent must be requested explicitly with
+  `WSECRET_SSH_AUTH_SOCK`, and the default pipe is only used while the `ssh-agent` service is
+  running. Original plan, kept for context: detect `SSH_AUTH_SOCK` (Win32-OpenSSH
   honours it) and target the MS pipe by default; Pageant support is a later, separate client.
 
 ---
@@ -182,7 +186,8 @@ Details that matter:
 * **Logon trigger**: Task Scheduler, per-user, "run only when user is logged on", ~15 s delay;
   `HKCU\…\Run` is the simpler alternative. Wait for Explorer (`MESSAGE`/`EventWaitHandle` or just
   the delay) if the UI shows anything.
-* **The agent client is portable** (named pipe on Windows, `$SSH_AUTH_SOCK` elsewhere) → the same
+* **The agent client is portable** (named pipe on Windows, a Unix socket behind the same trait
+  elsewhere) → the same
   crate gives you macOS/Linux support later for free.
 * **Option B, designed as a switch**: run our own agent process and point Windows OpenSSH at it
   with `IdentityAgent` in `ssh.config` (`//./pipe/wsecret-agent`). Then *we* own the protocol and
@@ -232,7 +237,7 @@ Details that matter:
 | 5 | Hello/TPM availability, enrollment state | Medium | Detect and fall back to passphrase/DPAPI |
 | 6 | WinUI 3 runtime dependency, pre-1.0 churn, logon-time rendering | Medium | Isolate UI; helper stays Win32 |
 | 7 | Legacy key shredding on SSD | Medium | Phrase honestly; recommend rotation over shredding |
-| 8 | WSL / Pageant / Git-Bash users hitting a different agent | Medium | Detect `SSH_AUTH_SOCK`; document bridges; Pageant later |
+| 8 | WSL / Pageant / Git-Bash users hitting a different agent | Medium | Explicit `WSECRET_SSH_AUTH_SOCK` only (D16); document bridges; Pageant later |
 
 ---
 

@@ -1,0 +1,21 @@
+[package]
+name = "wsecret-app"
+description = "WinUI 3 desktop UI (windows-reactor, pinned) — never holds key material in the toolkit process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wsecret-core = { workspace = true }
+wsecret-ssh = { workspace = true }
+# D8: pinned exactly; WinUI 3 needs the Windows App Runtime 2.4+ at runtime.
+windows-reactor = "=0.100.0"
+
+[[bin]]
+name = "wsecret-app"
+path = "src/main.rs"

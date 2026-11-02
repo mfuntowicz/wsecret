@@ -54,6 +54,23 @@
 //!   always a redaction.
 //! * Key names are compared with `hydrogen_sys::equal` (constant time).
 //! * Errors never carry a key name, a secret or a ciphertext.
+//!
+//! # Two upstream behaviours the CLI must reproduce (REVIEW-R1 R1-11)
+//!
+//! They are not API calls because they are one line of caller logic each, but they
+//! are easy to get subtly wrong, so they are written down here:
+//!
+//! 1. **`update KEY` with empty input.** Upstream `s_do` exits **0** without
+//!    writing anything when no new name is given; with a new name
+//!    (`update KEY NEWKEY`) it copies the *old* secret under `NEWKEY`. Upstream
+//!    takes that length from the stored `slen` without checking it and can overrun
+//!    a 512-byte stack buffer on a corrupt store — do **not** copy that: clamp to
+//!    the decoded secret (`Entry::secret().len()`). The write itself is
+//!    [`Store::replace_at`] (see R1-1).
+//! 2. **"No secrets stored with this passphrase. Please, retype it to confirm"**
+//!    fires exactly when zero entries decrypt, i.e. when
+//!    `Store::scan_report(&key)?.entries == 0`; compare the retyped key with
+//!    [`key::confirm`]. It is asked *after* the first lookup fails, not on open.
 
 // `forbid` cannot be relaxed by an inner `allow`, so it is only used on targets
 // where `sys` contains no `unsafe` at all; elsewhere `deny` + a module-scoped
@@ -79,11 +96,11 @@ pub mod zeroize;
 #[cfg(test)]
 mod testutil;
 
-pub use entry::Entry;
+pub use entry::{Entry, EntryRef};
 pub use error::{Error, Result};
 pub use format::Header;
 pub use key::StoreKey;
-pub use store::Store;
+pub use store::{ScanReport, Store};
 pub use zeroize::{Zeroize, Zeroizing};
 
 static INIT: Once = Once::new();

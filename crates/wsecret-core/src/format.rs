@@ -74,6 +74,17 @@ pub const DEFAULT_OPSLIMIT: u64 = 10_000;
 /// Minimum iteration count accepted by `init` (upstream `argz_ull.min`).
 pub const MIN_OPSLIMIT: u64 = 100;
 
+/// Largest iteration count this build will derive with.
+///
+/// `opslimit` lives in the **plaintext** header of a shareable file, so an
+/// attacker who can write the file chooses it. libhydrogen runs `opslimit`
+/// Gimli permutations (~0.17 µs each here), so `2^64-1` hangs every unlock
+/// forever, and `0`/`1` silently downgrades the KDF to microseconds per
+/// passphrase guess (SECURITY-R1 H-01). 2^24 is ~3 s on this machine — far above
+/// any legitimate `init` value (default 10 000) and low enough that a hostile
+/// header is rejected instead of freezing the process.
+pub const MAX_OPSLIMIT: u64 = 1 << 24;
+
 /// Secretbox message id; upstream always passes 0.
 pub const SECRETBOX_MSG_ID: u64 = 0;
 
@@ -138,10 +149,21 @@ impl Header {
         let opslimit_bytes: [u8; OPSLIMIT_BYTES] = block[HEADER_OPSLIMIT_OFFSET..HEADER_USED]
             .try_into()
             .map_err(|_| Error::StoreTruncated)?;
+        let opslimit = u64::from_le_bytes(opslimit_bytes);
+        // The header is attacker-writable (SECURITY-R1 H-01): an unbounded
+        // `opslimit` is a permanent hang and a tiny one is a KDF downgrade.
+        // Upstream has the same hole; rejecting it breaks no legitimate store,
+        // because every store was created with `opslimit >= MIN_OPSLIMIT`.
+        if opslimit < MIN_OPSLIMIT {
+            return Err(Error::OpslimitTooSmall(MIN_OPSLIMIT));
+        }
+        if opslimit > MAX_OPSLIMIT {
+            return Err(Error::OpslimitTooBig(MAX_OPSLIMIT));
+        }
         Ok(Header {
             version,
             master,
-            opslimit: u64::from_le_bytes(opslimit_bytes),
+            opslimit,
         })
     }
 
@@ -219,6 +241,8 @@ mod tests {
         assert_eq!(PWHASH_KEYBYTES, hydrogen_sys::SECRETBOX_KEYBYTES);
         assert_eq!(DEFAULT_OPSLIMIT, 10_000);
         assert_eq!(MIN_OPSLIMIT, 100);
+        assert_eq!(MAX_OPSLIMIT, 16_777_216);
+        const { assert!(MAX_OPSLIMIT > DEFAULT_OPSLIMIT) };
         assert_eq!(SECRETBOX_MSG_ID, 0);
     }
 
@@ -279,6 +303,40 @@ mod tests {
             Header::parse(&block),
             Err(Error::UnknownVersion(1))
         ));
+    }
+
+    /// SECURITY-R1 H-01: the `opslimit` in a swapped store file must not be able
+    /// to hang the unlock (2^64-1) or downgrade the KDF to microseconds (0/1).
+    #[test]
+    fn sec_r1_h01_rejects_a_hostile_opslimit() {
+        let mut block = [0u8; BLOCK];
+        block[HEADER_MASTER_OFFSET..HEADER_OPSLIMIT_OFFSET].copy_from_slice(&master_00_1f());
+
+        block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            Header::parse(&block),
+            Err(Error::OpslimitTooBig(MAX_OPSLIMIT))
+        ));
+        block[HEADER_OPSLIMIT_OFFSET..HEADER_USED]
+            .copy_from_slice(&(MAX_OPSLIMIT + 1).to_le_bytes());
+        assert!(matches!(
+            Header::parse(&block),
+            Err(Error::OpslimitTooBig(MAX_OPSLIMIT))
+        ));
+
+        for tiny in [0u64, 1, 2, MIN_OPSLIMIT - 1] {
+            block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&tiny.to_le_bytes());
+            assert!(
+                matches!(Header::parse(&block), Err(Error::OpslimitTooSmall(100))),
+                "opslimit {tiny} must be refused"
+            );
+        }
+
+        // Every legitimate value still parses, including both bounds.
+        for ok in [MIN_OPSLIMIT, DEFAULT_OPSLIMIT, MAX_OPSLIMIT] {
+            block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&ok.to_le_bytes());
+            assert_eq!(Header::parse(&block).unwrap().opslimit(), ok);
+        }
     }
 
     #[test]

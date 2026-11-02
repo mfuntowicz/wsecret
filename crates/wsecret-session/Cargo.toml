@@ -1,0 +1,19 @@
+[package]
+name = "wsecret-session"
+description = "Headless logon helper: unlock, push SSH keys, evict on lock/logoff/idle, tray icon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wsecret-core = { workspace = true }
+wsecret-ssh = { workspace = true }
+
+[[bin]]
+name = "wsecret-session"
+path = "src/main.rs"

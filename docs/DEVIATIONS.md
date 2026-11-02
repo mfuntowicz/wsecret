@@ -53,3 +53,71 @@ Win32 tray (`Shell_NotifyIconW`), session notifications (`WTSRegisterSessionNoti
 DPAPI/Hello unlock and `SetWindowDisplayAffinity` have no std equivalent. Confined to per-crate
 `sys` modules with `// SAFETY:` comments; crate roots keep `#![deny(unsafe_code)]` and allow it
 only there, exactly as `wsecret-core` does today.
+
+## D10 — The store is opened exclusively, not serialised per 512-byte block
+Upstream opens the file once and takes a `fcntl(F_SETLK)` write lock around each entry write, so
+two concurrent `set`s on *different* keys both persist. `PROJECT.md` §3.8 mandates "no sharing for
+writes", so wsecret opens with `CreateFileW(.., dwShareMode = 0, ..)` and adds a byte-range
+`LockFileEx` on top. Consequence: while one wsecret holds the store, any second wsecret (writer *or*
+reader) fails immediately with
+`Fatal: the secret store is open in another wsecret process; wait for it to finish and retry`.
+Necessity: the byte-range lock alone would still let a reader open the file and read a half-written
+block (Windows locks are mandatory, but the *open* is what the lock cannot protect), and the store is
+the single copy of the user's secrets — a torn read is worse than a clear "busy, retry".
+Readers now share `FILE_SHARE_READ` only (no write, no delete), so a swap/rename mid-scan is
+refused (SECURITY-R1 L-04). Without this deviation, `docs/WINDOWS-MAPPING.md` §2.4's mandatory-lock
+model would have to be replaced by advisory semantics, which Windows cannot express.
+
+## D11 — `update KEY NEWKEY` refuses to rename onto an existing name
+Upstream writes the entry under `NEWKEY` in the old entry's slot even when `NEWKEY` already exists,
+producing two entries with that name and losing the old one. wsecret checks `Store::exists(NEWKEY)`
+*before* writing and fails with `Fatal: secret already exists`, leaving the store byte-identical.
+Necessity: `PROJECT.md`'s "an error must never cost data" and §3.7 (actionable errors) cannot both
+hold with upstream's behaviour; the check is one lookup and removes a silent data-loss path. Every
+non-colliding rename is byte-for-byte upstream's (`Store::replace_at`).
+
+## D12 — A torn trailing block is repaired, not skipped
+Upstream appends at end-of-file after a short read, so a crash mid-write leaves a partial block and
+every later write lands at a non-multiple-of-512 offset, desynchronising the grid for good. wsecret
+appends after the last *whole* block (`Store::append_offset`), overwriting the torn tail.
+Necessity: the alternative is silent, permanent corruption of every entry written after one crash.
+No legitimate store is affected (a store is always a whole number of blocks).
+
+## D13 — `opslimit` is bounded to `[100, 2^24]` on create *and* on open
+`opslimit` lives in the plaintext header of a shareable file, so whoever can write the file chooses
+it. Upstream derives with it unbounded: `2^64-1` hangs every unlock for ~10^11 years, and `0`/`1`
+turns the KDF into microseconds per passphrase guess (SECURITY-R1 H-01, measured). wsecret rejects
+out-of-range values in `Header::parse` (typed error, no derivation) and in `Store::create`.
+Necessity: a hostile header must not be able to freeze the product or downgrade its only defence
+against offline guessing. `2^24` is ~3 s on this machine, ~1700× the default 10 000; no legitimate
+store or `init` value is refused, and the golden `master/opslimit = 10000` value is unchanged.
+
+## D14 — `init` creates the store with an explicit owner-only DACL
+Upstream creates the file `0600`. Windows has no mode bits, and an inherited ACL from a synced or
+shared directory can grant other accounts read access to every secret. `init` therefore creates the
+file with the protected descriptor `D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)` — the creating user,
+`SYSTEM` and `Administrators` only (SECURITY-R1 M-03). Necessity: without it, `SECRET_STORE` pointing
+into a shared folder silently publishes the store; the DACL is the only equivalent of `0600`.
+Consequence: a store is not readable by other non-admin accounts even where the directory would
+allow it, which is the point.
+
+## D15 — `list` reports unreadable entries on stderr
+Upstream either fatals on a key name it cannot parse (`s_print_keys` → `s_keylen`) or trusts a
+corrupt length; wsecret keeps skipping them (no whole-file integrity, `PROJECT.md` §1.1) but prints
+`warning: N of M entries could not be read and are missing from this list` to stderr when a block
+decrypts and still does not decode (REVIEW-R1 R1-5). Necessity: silently hiding user data is
+indistinguishable from "the entry was never there", which is exactly the confusion a tampered store
+relies on. stdout is unchanged, so scripted consumers see upstream's bytes.
+
+## D16 — The SSH agent endpoint is not taken from `SSH_AUTH_SOCK`
+`SSH_AUTH_SOCK` is user-writable and inherited by every child process; honouring it meant a
+same-user stealer could `setx SSH_AUTH_SOCK \.\pipe\evil` and receive the next
+`SSH2_AGENTC_ADD_IDENTITY` — whose payload *is* the 64-byte private key (SECURITY-R1 H-02). wsecret
+now connects to `\.\pipe\openssh-ssh-agent` only, and additionally refuses to connect at all unless
+the `ssh-agent` service is `RUNNING` (while it is stopped, the well-known pipe name is unowned and
+any process may squat it). A non-default endpoint must be requested explicitly with
+`WSECRET_SSH_AUTH_SOCK` (the service check is skipped there, because that endpoint is the user's own
+choice). Necessity: there is no way to authenticate an agent pipe, so the only defensible design is
+"one hard-coded name, owned by a running service". Consequence: a user who points `SSH_AUTH_SOCK` at
+a custom agent (Pageant bridge, forwarded socket) must also set `WSECRET_SSH_AUTH_SOCK`; nothing else
+changes, and `ssh`/`ssh-add` keep honouring `SSH_AUTH_SOCK` as before.

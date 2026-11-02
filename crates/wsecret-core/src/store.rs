@@ -27,7 +27,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::entry::Entry;
+use crate::entry::{Entry, EntryRef};
 use crate::error::{Error, Result};
 use crate::format::{self, Header, BLOCK};
 use crate::key::StoreKey;
@@ -91,6 +91,12 @@ impl Store {
         crate::init();
         if opslimit < format::MIN_OPSLIMIT {
             return Err(Error::OpslimitTooSmall(format::MIN_OPSLIMIT));
+        }
+        // Refuse a count we would not be willing to derive with later: a store
+        // that cannot be opened is worse than an `init` that says why
+        // (SECURITY-R1 H-01 bounds the same value on the read path).
+        if opslimit > format::MAX_OPSLIMIT {
+            return Err(Error::OpslimitTooBig(format::MAX_OPSLIMIT));
         }
         let path = path.as_ref().to_path_buf();
         let header = Header::generate(opslimit);
@@ -187,8 +193,27 @@ impl Store {
     /// List key names in file order, optionally filtered by an ASCII
     /// case-insensitive substring (upstream `list [NEEDLE]`, deviation D5).
     pub fn list(&self, key: &StoreKey, needle: Option<&[u8]>) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+        Ok(self.list_with_report(key, needle)?.0)
+    }
+
+    /// [`Store::list`] plus the scan report, in one pass over the file.
+    ///
+    /// A caller that prints a list should tell the user when `report.corrupt > 0`:
+    /// those entries decrypted but could not be read, so they are silently missing
+    /// from the list (REVIEW-R1 R1-5).
+    pub fn list_with_report(
+        &self,
+        key: &StoreKey,
+        needle: Option<&[u8]>,
+    ) -> Result<(Vec<Zeroizing<Vec<u8>>>, ScanReport)> {
         let mut names: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+        let mut report = ScanReport::default();
         self.walk(key, |_, entry| {
+            report.entries += 1;
+            let Some(entry) = entry else {
+                report.corrupt += 1;
+                return true;
+            };
             let matches = match needle {
                 Some(needle) if !needle.is_empty() => ascii_contains(entry.key(), needle),
                 _ => true,
@@ -198,7 +223,7 @@ impl Store {
             }
             true
         })?;
-        Ok(names)
+        Ok((names, report))
     }
 
     /// Store a new entry, reusing the first `DELETED:` slot if there is one.
@@ -220,9 +245,25 @@ impl Store {
 
     /// Overwrite an existing entry in place (upstream `update`/`renew`).
     pub fn replace(&mut self, key: &StoreKey, entry: &Entry) -> Result<()> {
+        self.replace_at(key, entry.key(), entry)
+    }
+
+    /// Overwrite the entry stored under `old_name` with `entry`, which may carry a
+    /// **different** name: this is upstream's in-place rename.
+    ///
+    /// `s_do` (update) looks the entry up by the old key, seeks back to that very
+    /// block and writes the new key there, so the file keeps its size and no
+    /// `DELETED:` tombstone appears. Composing `remove` + `insert` instead would
+    /// leave a tombstone visible to `list` and could reuse a different slot.
+    ///
+    /// Note that upstream *also* succeeds when `entry.key()` already exists
+    /// elsewhere, silently producing two entries with that name and losing the old
+    /// one; callers that care about data loss must check [`Store::exists`] first.
+    pub fn replace_at(&mut self, key: &StoreKey, old_name: &[u8], entry: &Entry) -> Result<()> {
         self.ensure_writable()?;
+        name::validate(old_name)?;
         let (offset, _) = self
-            .scan(key, Some(entry.key()))?
+            .scan(key, Some(old_name))?
             .found
             .ok_or(Error::SecretNotFound)?;
         self.write_entry_at(key, offset, entry)
@@ -253,12 +294,27 @@ impl Store {
 
     /// Number of decryptable entries (deleted slots included).
     pub fn count(&self, key: &StoreKey) -> Result<usize> {
-        let mut count = 0usize;
-        self.walk(key, |_, _| {
-            count += 1;
+        Ok(self.scan_report(key)?.entries)
+    }
+
+    /// What a full scan saw: how many entries decrypted, and how many of those
+    /// were unreadable.
+    ///
+    /// Upstream fatals on a name it cannot parse; we skip it (a hostile or torn
+    /// entry must never stop a scan), but silently hiding *user data* is worse than
+    /// reporting it. A caller that prints a list should tell the user when
+    /// `corrupt > 0` (REVIEW-R1 R1-5). Undecryptable blocks are not counted: they
+    /// are indistinguishable from another store's data and are skipped by design.
+    pub fn scan_report(&self, key: &StoreKey) -> Result<ScanReport> {
+        let mut report = ScanReport::default();
+        self.walk(key, |_, entry| {
+            report.entries += 1;
+            if entry.is_none() {
+                report.corrupt += 1;
+            }
             true
         })?;
-        Ok(count)
+        Ok(report)
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -311,13 +367,16 @@ impl Store {
             deleted: None,
         };
         self.walk(key, |offset, entry| {
+            let Some(entry) = entry else {
+                return true;
+            };
             if out.deleted.is_none() && entry.is_deleted() {
                 out.deleted = Some(offset);
             }
             if let Some(want) = want {
                 // Constant-time compare, like upstream's `hydro_equal`.
                 if hydrogen_sys::equal(entry.key(), want) {
-                    out.found = Some((offset, entry.clone()));
+                    out.found = Some((offset, entry.to_entry()));
                     return false;
                 }
             }
@@ -327,16 +386,23 @@ impl Store {
     }
 
     /// Walk every decryptable entry in file order. Undecryptable blocks (wrong
-    /// key, a torn write, foreign data) are skipped silently, as upstream does.
+    /// key, a torn write, foreign data) are skipped silently, as upstream does;
+    /// blocks that decrypt but do not decode are reported as `None` so a caller can
+    /// count them ([`Store::scan_report`]).
+    ///
+    /// The visitor borrows the entry, so a scan allocates **nothing** per entry:
+    /// one 512-byte ciphertext buffer and one 476-byte plaintext buffer are reused
+    /// for the whole file, and both are wiped afterwards.
     ///
     /// `visit` returns `false` to stop early.
     fn walk<F>(&self, key: &StoreKey, mut visit: F) -> Result<()>
     where
-        F: FnMut(u64, &Entry) -> bool,
+        F: FnMut(u64, Option<EntryRef<'_>>) -> bool,
     {
         // One buffer for the whole scan; no per-entry allocation for the
-        // ciphertext, and the plaintext is wiped as soon as it is decoded.
+        // ciphertext, and the plaintext is wiped as soon as the scan ends.
         let mut block = Zeroizing::new([0u8; BLOCK]);
+        let mut plain = Zeroizing::new([0u8; format::ENTRY_PLAINTEXT]);
         let mut file = &self.file;
         file.seek(SeekFrom::Start(BLOCK as u64))?;
         let mut offset = BLOCK as u64;
@@ -345,8 +411,16 @@ impl Store {
             if read < BLOCK {
                 break;
             }
-            if let Some(entry) = decrypt_block(&block[..], key) {
-                if !visit(offset, &entry) {
+            let decrypted = hydrogen_sys::secretbox_decrypt_into(
+                &mut plain[..],
+                &block[..],
+                format::SECRETBOX_MSG_ID,
+                &format::CTX_SECRET,
+                key.as_bytes(),
+            );
+            if decrypted {
+                let entry = EntryRef::decode(&plain[..]).ok();
+                if !visit(offset, entry) {
                     break;
                 }
             }
@@ -369,6 +443,16 @@ impl fmt::Debug for Store {
 struct Scan {
     found: Option<(u64, Entry)>,
     deleted: Option<u64>,
+}
+
+/// The result of a full scan; see [`Store::scan_report`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    /// How many entries decrypted with this key (deleted slots included).
+    pub entries: usize,
+    /// How many of those decrypted but did not decode as an entry: a corrupt or
+    /// hostile block that is being skipped.
+    pub corrupt: usize,
 }
 
 fn map_open_error(e: io::Error) -> Error {
@@ -404,24 +488,6 @@ fn read_block<R: Read>(file: &mut R, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(done)
-}
-
-/// Decrypt one block and decode it; `None` means "skip this entry silently".
-///
-/// The only allocation per scanned entry is the plaintext `Vec` that
-/// `hydrogen_sys::secretbox_decrypt` returns (its API has no "decrypt into"
-/// form); it is wiped with `hydro_memzero` before it is freed, so a scan leaves
-/// no key or secret bytes behind in the heap.
-fn decrypt_block(block: &[u8], key: &StoreKey) -> Option<Entry> {
-    let mut plain = hydrogen_sys::secretbox_decrypt(
-        block,
-        format::SECRETBOX_MSG_ID,
-        &format::CTX_SECRET,
-        key.as_bytes(),
-    )?;
-    let entry = Entry::decode(&plain).ok();
-    hydrogen_sys::memzero(&mut plain);
-    entry
 }
 
 /// ASCII-only case-insensitive substring search (deviation D5: no locale).
@@ -521,6 +587,58 @@ mod tests {
         ));
         assert!(!path.exists(), "nothing may be created on a rejected init");
         assert!(Store::create(&path, 100).is_ok());
+    }
+
+    /// SECURITY-R1 H-01, write side: a count we would refuse to derive with must
+    /// not be baked into a store we then cannot open.
+    #[test]
+    fn sec_r1_h01_create_rejects_an_opslimit_above_the_limit() {
+        let dir = TestDir::new("create-opslimit-max");
+        let path = dir.file("store");
+        for too_big in [format::MAX_OPSLIMIT + 1, u64::MAX] {
+            assert!(matches!(
+                Store::create(&path, too_big),
+                Err(Error::OpslimitTooBig(format::MAX_OPSLIMIT))
+            ));
+            assert!(!path.exists(), "nothing may be created");
+        }
+        assert!(Store::create(&path, format::MAX_OPSLIMIT).is_ok());
+    }
+
+    /// SECURITY-R1 H-01, read side: a swapped store whose header claims
+    /// `opslimit = 2^64-1` used to hang every unlock for ~10^11 years; it must be
+    /// a typed error instead, and the process must come back immediately.
+    #[test]
+    fn sec_r1_h01_open_rejects_a_hostile_opslimit_instead_of_hanging() {
+        let dir = TestDir::new("hostile-opslimit");
+        for (tag, opslimit) in [
+            ("max", u64::MAX),
+            ("zero", 0u64),
+            ("one", 1u64),
+            ("above", format::MAX_OPSLIMIT + 1),
+        ] {
+            let path = dir.file(tag);
+            let mut block = Header::new(master_00_1f(), format::DEFAULT_OPSLIMIT).to_block();
+            block[format::HEADER_OPSLIMIT_OFFSET..format::HEADER_USED]
+                .copy_from_slice(&opslimit.to_le_bytes());
+            std::fs::write(&path, &block[..]).unwrap();
+
+            let started = Instant::now();
+            let error = Store::open(&path).unwrap_err();
+            assert!(
+                matches!(error, Error::OpslimitTooBig(_) | Error::OpslimitTooSmall(_)),
+                "opslimit {opslimit}: got {error:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "opslimit {opslimit} must be refused, not computed"
+            );
+        }
+        // A legitimate count still opens, so no real store is broken.
+        let path = dir.file("ok");
+        let block = Header::new(master_00_1f(), format::DEFAULT_OPSLIMIT).to_block();
+        std::fs::write(&path, &block[..]).unwrap();
+        assert_eq!(Store::open(&path).unwrap().opslimit(), 10_000);
     }
 
     #[test]
@@ -717,6 +835,160 @@ mod tests {
             .replace(&key, &Entry::new(b"missing", b"x").unwrap())
             .unwrap_err();
         assert!(matches!(err, Error::SecretNotFound), "got {err:?}");
+    }
+
+    /// REVIEW-R1 R1-1: upstream's `update KEY NEWKEY` writes the new name into the
+    /// *old* entry's block. Composing remove+insert leaves a `DELETED:` tombstone
+    /// visible to `list` and can reuse a different slot; `replace_at` cannot.
+    #[cfg_attr(
+        not(windows),
+        ignore = "store writes need the Win32 byte-range lock (see `sys`)"
+    )]
+    #[test]
+    fn r1_1_rename_in_place_keeps_the_size_and_leaves_no_tombstone() {
+        let dir = TestDir::new("rename-in-place");
+        let path = dir.file("store");
+        let mut store = Store::create(&path, OPS).unwrap();
+        let key = store.unlock(PASS);
+        store
+            .insert(&key, &Entry::new(b"a", b"one").unwrap())
+            .unwrap();
+        store
+            .insert(&key, &Entry::new(b"b", b"two").unwrap())
+            .unwrap();
+        // An unrelated tombstone sits *before* the renamed entry: a remove+insert
+        // composition would reuse it and move the entry.
+        store
+            .insert(&key, &Entry::new(b"gone", b"x").unwrap())
+            .unwrap();
+        store.remove(&key, b"gone").unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(before, BLOCK as u64 * 4);
+
+        store
+            .replace_at(&key, b"a", &Entry::new(b"c", b"uno").unwrap())
+            .unwrap();
+
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before, "in place");
+        let names: Vec<Vec<u8>> = store
+            .list(&key, None)
+            .unwrap()
+            .iter()
+            .map(|k| k.to_vec())
+            .collect();
+        // The renamed entry stayed in slot 0: no tombstone was added for it and
+        // the pre-existing DELETED slot was not consumed.
+        assert_eq!(
+            names,
+            vec![b"c".to_vec(), b"b".to_vec(), b"DELETED:gone".to_vec()]
+        );
+        assert!(!store.exists(&key, b"a").unwrap());
+        assert_eq!(store.require(&key, b"c").unwrap().secret(), b"uno");
+        assert_eq!(store.require(&key, b"b").unwrap().secret(), b"two");
+
+        // `replace` is the same-name case of `replace_at`.
+        store
+            .replace(&key, &Entry::new(b"c", b"zwei").unwrap())
+            .unwrap();
+        assert_eq!(store.require(&key, b"c").unwrap().secret(), b"zwei");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+
+        // Renaming from a name that is not there is an error, not a write.
+        assert!(matches!(
+            store.replace_at(&key, b"missing", &Entry::new(b"d", b"x").unwrap()),
+            Err(Error::SecretNotFound)
+        ));
+        assert!(matches!(
+            store.replace_at(&key, b"a b", &Entry::new(b"d", b"x").unwrap()),
+            Err(Error::KeySpecialChars)
+        ));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+    }
+
+    /// REVIEW-R1 N4: with several tombstones the **first** one in the file is the
+    /// slot the next write reuses (upstream `if (create && !slot …)`).
+    #[cfg_attr(
+        not(windows),
+        ignore = "store writes need the Win32 byte-range lock (see `sys`)"
+    )]
+    #[test]
+    fn n4_the_first_of_two_tombstones_is_reused() {
+        let dir = TestDir::new("two-tombstones");
+        let path = dir.file("store");
+        let mut store = Store::create(&path, OPS).unwrap();
+        let key = store.unlock(PASS);
+        for name in [&b"a"[..], b"b", b"c"] {
+            store
+                .insert(&key, &Entry::new(name, b"v").unwrap())
+                .unwrap();
+        }
+        let before = std::fs::metadata(&path).unwrap().len();
+        store.remove(&key, b"b").unwrap();
+        store.remove(&key, b"c").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+
+        store
+            .insert(&key, &Entry::new(b"new", b"w").unwrap())
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+        let names: Vec<Vec<u8>> = store
+            .list(&key, None)
+            .unwrap()
+            .iter()
+            .map(|k| k.to_vec())
+            .collect();
+        assert_eq!(
+            names,
+            vec![b"a".to_vec(), b"new".to_vec(), b"DELETED:c".to_vec()],
+            "the first tombstone (b) was reused, the second (c) was not"
+        );
+    }
+
+    /// REVIEW-R1 R1-5: an entry that decrypts but does not decode is *user data we
+    /// cannot read*, not noise. It stays skipped (no whole-file integrity), but a
+    /// scan must be able to say how many there were.
+    #[cfg_attr(
+        not(windows),
+        ignore = "store writes need the Win32 byte-range lock (see `sys`)"
+    )]
+    #[test]
+    fn r1_5_corrupt_entries_are_counted_not_silently_hidden() {
+        let dir = TestDir::new("corrupt-report");
+        let path = dir.file("store");
+        let mut store = Store::create(&path, OPS).unwrap();
+        let key = store.unlock(PASS);
+        store
+            .insert(&key, &Entry::new(b"good", b"v").unwrap())
+            .unwrap();
+        drop(store);
+
+        // A block that authenticates with the real key but whose key name has a
+        // space: it decrypts, so it is not "foreign data".
+        let mut hostile = vec![0u8; format::ENTRY_PLAINTEXT];
+        hostile[0..2].copy_from_slice(&1u16.to_le_bytes());
+        hostile[2..6].copy_from_slice(b"a b\0");
+        hostile[6] = b'x';
+        let cipher = hydrogen_sys::secretbox_encrypt(
+            &hostile,
+            format::SECRETBOX_MSG_ID,
+            &format::CTX_SECRET,
+            key.as_bytes(),
+        );
+        let mut raw = std::fs::read(&path).unwrap();
+        raw.extend_from_slice(&cipher);
+        std::fs::write(&path, &raw).unwrap();
+
+        let store = Store::open(&path).unwrap();
+        let report = store.scan_report(&key).unwrap();
+        assert_eq!(report.entries, 2, "both blocks decrypted");
+        assert_eq!(report.corrupt, 1, "one of them is unreadable");
+        assert_eq!(store.count(&key).unwrap(), 2);
+        // Still skipped for listing, so one bad block cannot break `list`.
+        assert_eq!(store.list(&key, None).unwrap().len(), 1);
+        assert_eq!(
+            store.scan_report(&store.unlock(b"wrong")).unwrap(),
+            ScanReport::default()
+        );
     }
 
     #[cfg_attr(

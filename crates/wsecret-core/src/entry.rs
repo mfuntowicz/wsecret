@@ -37,6 +37,10 @@ pub struct Entry {
 
 impl Entry {
     /// Build an entry, validating the key rules and the 474-byte size limit.
+    ///
+    /// A zero-length secret is accepted: upstream's CLI can never create one
+    /// (`s_do` exits 0 on empty input) but it round-trips such an entry fine, so
+    /// rejecting it would make a foreign store unreadable (REVIEW-R1 N3).
     pub fn new(key: &[u8], secret: &[u8]) -> Result<Self> {
         name::validate(key)?;
         let needed = key.len() + secret.len() + 1;
@@ -98,6 +102,60 @@ impl Entry {
 
     /// Decode the 476-byte secretbox plaintext. Strict; see the module docs.
     pub fn decode(plain: &[u8]) -> Result<Self> {
+        Ok(EntryRef::decode(plain)?.to_entry())
+    }
+}
+
+impl Clone for Entry {
+    fn clone(&self) -> Self {
+        Entry {
+            key: self.key.clone(),
+            secret: self.secret.clone(),
+        }
+    }
+}
+
+/// A decoded entry that borrows the decrypted 476-byte block instead of copying
+/// its key and secret into their own `Vec`s.
+///
+/// This is what a store scan uses: `PROJECT.md` §4 forbids per-entry allocation
+/// while scanning, and a scanned entry is usually just compared against a name or
+/// printed. Materialise one with [`EntryRef::to_entry`] only when it must outlive
+/// the block.
+#[derive(Clone, Copy)]
+pub struct EntryRef<'a> {
+    key: &'a [u8],
+    secret: &'a [u8],
+}
+
+impl<'a> EntryRef<'a> {
+    /// The key name (borrowed from the plaintext block).
+    pub fn key(&self) -> &'a [u8] {
+        self.key
+    }
+
+    /// The secret bytes (borrowed from the plaintext block).
+    pub fn secret(&self) -> &'a [u8] {
+        self.secret
+    }
+
+    /// `true` if this entry occupies a reusable `DELETED:` slot.
+    pub fn is_deleted(&self) -> bool {
+        let prefix = format::DELETED_PREFIX;
+        self.key.len() >= prefix.len() && hydrogen_sys::equal(&self.key[..prefix.len()], prefix)
+    }
+
+    /// Copy the borrowed halves into an owning [`Entry`].
+    pub fn to_entry(self) -> Entry {
+        Entry {
+            key: Zeroizing::new(self.key.to_vec()),
+            secret: Zeroizing::new(self.secret.to_vec()),
+        }
+    }
+
+    /// Decode the 476-byte secretbox plaintext without copying it. Strict; the
+    /// same rules as [`Entry::decode`].
+    pub fn decode(plain: &'a [u8]) -> Result<Self> {
         if plain.len() != ENTRY_PLAINTEXT {
             return Err(Error::EntryMalformed);
         }
@@ -116,21 +174,19 @@ impl Entry {
         if end > msg.len() {
             return Err(Error::EntryMalformed);
         }
-        let secret = &msg[start..end];
-
-        Ok(Entry {
-            key: Zeroizing::new(key.to_vec()),
-            secret: Zeroizing::new(secret.to_vec()),
+        Ok(EntryRef {
+            key,
+            secret: &msg[start..end],
         })
     }
 }
 
-impl Clone for Entry {
-    fn clone(&self) -> Self {
-        Entry {
-            key: self.key.clone(),
-            secret: self.secret.clone(),
-        }
+impl fmt::Debug for EntryRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntryRef")
+            .field("key", &"<redacted>")
+            .field("secret", &"<redacted>")
+            .finish()
     }
 }
 
@@ -287,6 +343,40 @@ mod tests {
         let back = Entry::decode(&e.encode().unwrap()).unwrap();
         assert!(back.is_deleted());
         assert_eq!(back.key(), b"DELETED:github");
+    }
+
+    #[test]
+    fn entry_ref_borrows_and_matches_the_owning_decode() {
+        let e = Entry::new(b"github", b"hunter2").unwrap();
+        let plain = e.encode().unwrap();
+        let borrowed = EntryRef::decode(&plain).unwrap();
+        assert_eq!(borrowed.key(), b"github");
+        assert_eq!(borrowed.secret(), b"hunter2");
+        assert!(!borrowed.is_deleted());
+        // The borrowed key points *into* the block, so nothing was copied.
+        let key_at = plain[2..].as_ptr() as usize;
+        assert_eq!(borrowed.key().as_ptr() as usize, key_at);
+        let owned = borrowed.to_entry();
+        assert_eq!(owned.key(), borrowed.key());
+        assert_eq!(owned.secret(), borrowed.secret());
+
+        // Same strictness as `Entry::decode`.
+        assert!(matches!(
+            EntryRef::decode(&plain[..ENTRY_PLAINTEXT - 1]),
+            Err(Error::EntryMalformed)
+        ));
+        let mut unterminated = vec![b'A'; ENTRY_PLAINTEXT];
+        unterminated[0] = 0;
+        unterminated[1] = 0;
+        assert!(matches!(
+            EntryRef::decode(&unterminated),
+            Err(Error::EntryMalformed)
+        ));
+        let tombstone = Entry::new(b"DELETED:x", b"").unwrap().encode().unwrap();
+        let deleted = EntryRef::decode(&tombstone).unwrap();
+        assert!(deleted.is_deleted());
+        let text = format!("{borrowed:?}");
+        assert!(text.contains("redacted") && !text.contains("hunter2"));
     }
 
     #[test]

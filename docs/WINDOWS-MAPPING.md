@@ -177,11 +177,11 @@ default because it introduces a background process, contrary to "no daemon, one 
 
 | Test | Assertion |
 |---|---|
-| store interop | C(Linux, WSL) writes a store → Rust opens, lists, shows, updates it; then C reads the Rust-modified store |
+| store interop | C(Linux, WSL) writes a store → Rust opens, lists, shows, updates it; then C reads the Rust-modified store. **Done:** `crates/wsecret-core/tests/fixtures/upstream.secret` + `tests/upstream_fixture.rs` (C-written bytes, pinned master/opslimit/entries/`pass` output) |
 | crypto goldens | fixed `(master, opslimit, passphrase)` ⇒ the verified key `8bf57b3e…022af96`; `pass` chain matches C bit-for-bit |
 | tty vs pipe | same commands under `IsTerminal = true/false` produce the exact upstream byte difference (trailing `\n`) |
-| prompt lock | two concurrent `show` calls serialise; second waits, no interleaved output |
-| entry lock | two concurrent `set` on distinct keys both persist; on the same key one wins |
+| prompt lock | two concurrent `show` calls serialise; second waits, no interleaved output — **not achieved:** `CreateFileW(CONIN$, share 0)` does not exclude a second open on Win11 28000 (CLI report, decision 8) |
+| entry lock | **deviation D10:** the store is opened with `dwShareMode = 0` for writes, so a second writer (or a reader) gets `Fatal: the secret store is open in another wsecret process; wait for it to finish and retry` instead of upstream's per-block `fcntl` serialisation. Two concurrent `set`s on *distinct* keys do **not** both persist |
 | `help` protocol | `secret help`, `secret show help` (piped) output identical to upstream |
 | exit codes | 0 / 1 / 255 cases match `argz_main` |
 | binary secrets | 32 random bytes through `set` → `dump` → `cmp` is byte-identical (pipe path) |
@@ -203,3 +203,8 @@ default because it introduces a background process, contrary to "no daemon, one 
    attribute, `CP_UTF8` console output.
 7. Preserved on purpose: the `pass` <25-char quirk, the `help`-as-completion protocol, one 512-byte
    block per secret, `DELETED:` slot reuse, exit-code conventions.
+8. **Exclusive store open** (no sharing) instead of per-block `fcntl` serialisation →
+   `docs/DEVIATIONS.md` D10.
+9. **Torn trailing block** is repaired rather than desynchronising the grid → D12.
+10. **`opslimit` bounded** on create and open (upstream accepts any value) → D13.
+11. **Owner-only DACL** at creation, the `0600` equivalent → D14.

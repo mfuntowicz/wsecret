@@ -54,6 +54,11 @@ pub enum Error {
     NoPassArgs,
     /// The iteration count is below the upstream minimum of 100.
     OpslimitTooSmall(u64),
+    /// The iteration count is above [`format::MAX_OPSLIMIT`](crate::format::MAX_OPSLIMIT).
+    ///
+    /// A header is attacker-writable, so an unbounded count is refused instead of
+    /// turning every unlock into a multi-year computation (SECURITY-R1 H-01).
+    OpslimitTooBig(u64),
     /// The default store path could not be determined from the environment.
     NoStorePath,
     /// A base32 character outside `A-Z`, `2-7` (and not a terminator) was found.
@@ -85,6 +90,10 @@ impl fmt::Display for Error {
             Error::OpslimitTooSmall(min) => {
                 write!(f, "opslimit must be at least {min}")
             }
+            Error::OpslimitTooBig(max) => write!(
+                f,
+                "the store's opslimit is above this build's limit of {max}; refusing to derive a key"
+            ),
             Error::NoStorePath => {
                 f.write_str("no store path: set SECRET_STORE or a home directory")
             }
@@ -124,6 +133,9 @@ mod tests {
         assert!(Error::Unsupported("byte-range locking")
             .to_string()
             .contains("not supported"));
+        let big = Error::OpslimitTooBig(crate::format::MAX_OPSLIMIT).to_string();
+        assert!(big.contains("opslimit"), "{big}");
+        assert!(big.contains("16777216"), "{big}");
     }
 
     #[test]

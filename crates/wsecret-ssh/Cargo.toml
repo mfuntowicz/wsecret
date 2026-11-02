@@ -17,6 +17,11 @@ keygen = ["dep:ed25519-dalek"]
 
 [dependencies]
 ed25519-dalek = { version = "2", optional = true }
+# `Zeroizing` (volatile wipe on drop). Path dependency on a workspace crate, not a
+# crates.io package: `PROJECT.md` §3.5 keeps the only `unsafe` zeroing in
+# `hydrogen-sys`, so re-using the reviewed wrapper is smaller and safer than
+# hand-rolling a second one here (SECURITY-R1 M-01/M-02).
+wsecret-core = { workspace = true }
 
 [dev-dependencies]
 # Signature verification in the live agent test also needs the implementation

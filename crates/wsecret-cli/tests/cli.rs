@@ -1,0 +1,437 @@
+//! End-to-end tests: the real `wsecret.exe` against a throw-away store.
+//!
+//! Every test sets `SECRET_STORE` to a fresh file under the OS temp directory and
+//! `SECRET_NO_CONSOLE=1`, so the passphrase prompt reads the piped stdin instead of
+//! a console (`docs/WINDOWS-MAPPING.md` §3.1 fallback). Nothing here touches the
+//! user's store, the network or the real SSH agent.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+/// The binary cargo just built for this test run.
+const BIN: &str = env!("CARGO_BIN_EXE_wsecret");
+
+/// One 512-byte store block.
+const BLOCK: u64 = 512;
+
+/// A throw-away directory, removed when the test ends.
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> TestDir {
+        let path = std::env::temp_dir().join(format!(
+            "wsecret-cli-it-{tag}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        TestDir(path)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run `wsecret <args>` against `store`, feeding `stdin`.
+fn run(store: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .env("SECRET_STORE", store)
+        .env("SECRET_NO_CONSOLE", "1")
+        .env_remove("SECRET_FORCE_TTY")
+        .env_remove("SSH_AUTH_SOCK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wsecret");
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(stdin)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for wsecret")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Assert that stderr ends with one fatal line.
+///
+/// The passphrase prompt itself goes to stderr in the stdin-fallback path
+/// (`SECRET_NO_CONSOLE=1`), so a fatal message is the *end* of stderr, not all
+/// of it.
+fn assert_fatal(output: &Output, message: &str) {
+    let text = stderr(output);
+    let expected = format!(
+        "Fatal: {message}
+"
+    );
+    assert!(text.ends_with(&expected), "stderr was {text:?}");
+    assert_eq!(
+        text.matches("Fatal: ").count(),
+        1,
+        "exactly one fatal line: {text:?}"
+    );
+}
+
+/// `init` + `set` with the passphrase `pw`, returning the store path.
+fn store_with(dir: &TestDir, name: &str, secret: &str) -> PathBuf {
+    let store = dir.file("store");
+    assert_eq!(run(&store, &["init"], b"").status.code(), Some(0));
+    let set = run(
+        &store,
+        &["set", name],
+        format!("pw\npw\n{secret}").as_bytes(),
+    );
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    store
+}
+
+#[test]
+fn the_whole_parity_flow_works_end_to_end() {
+    let dir = TestDir::new("flow");
+    let store = dir.file("store");
+
+    // --- init -------------------------------------------------------------
+    let init = run(&store, &["init"], b"");
+    assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+    assert_eq!(size(&store), BLOCK, "exactly one header block");
+    assert!(stdout(&init).is_empty());
+    assert!(stderr(&init).is_empty());
+
+    // --- set (fresh store: the passphrase is confirmed) --------------------
+    let set = run(&store, &["set", "gmail"], b"pw\npw\nhunter2");
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    assert!(stderr(&set).contains("No secrets stored with this passphrase."));
+    assert_eq!(size(&store), BLOCK * 2);
+
+    // --- show -------------------------------------------------------------
+    let show = run(&store, &["show", "gmail"], b"pw\n");
+    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
+    assert_eq!(stdout(&show), "hunter2", "no newline when stdout is a pipe");
+
+    // --- list -------------------------------------------------------------
+    let list = run(&store, &["list"], b"pw\n");
+    assert_eq!(list.status.code(), Some(0));
+    assert_eq!(stdout(&list), "gmail\n");
+    let filtered = run(&store, &["list", "MAIL"], b"pw\n");
+    assert_eq!(stdout(&filtered), "gmail\n", "ASCII case folding (D5)");
+    let none = run(&store, &["list", "nothing"], b"pw\n");
+    assert_eq!(none.status.code(), Some(0));
+    assert!(stdout(&none).is_empty());
+
+    // --- pass (deterministic, and the <25-character quirk is preserved) ---
+    let pass = run(&store, &["pass", "gmail"], b"pw\n");
+    assert_eq!(pass.status.code(), Some(0), "{}", stderr(&pass));
+    let derived = stdout(&pass);
+    assert!(
+        !derived.is_empty() && derived.len() <= 25,
+        "expected 1..=25 characters, got {derived:?}"
+    );
+    assert!(derived.bytes().all(|byte| (b'!'..=b'~').contains(&byte)));
+    let again = run(&store, &["pass", "gmail"], b"pw\n");
+    assert_eq!(stdout(&again), derived, "the chain is deterministic");
+    let chained = run(&store, &["pass", "gmail", "2024"], b"pw\n");
+    assert_ne!(stdout(&chained), derived, "a subkey changes the result");
+
+    // --- update KEY NEWKEY renames in place -------------------------------
+    let update = run(&store, &["update", "gmail", "work"], b"pw\nhunter3");
+    assert_eq!(update.status.code(), Some(0), "{}", stderr(&update));
+    assert_eq!(size(&store), BLOCK * 2, "no extra block for a rename");
+    assert_eq!(stdout(&run(&store, &["list"], b"pw\n")), "work\n");
+    assert_eq!(stdout(&run(&store, &["show", "work"], b"pw\n")), "hunter3");
+    let gone = run(&store, &["show", "gmail"], b"pw\n");
+    assert_eq!(gone.status.code(), Some(1));
+    assert_fatal(&gone, "secret not found");
+
+    // --- DELETED reuse: update KEY DELETED:KEY, then the slot is reused ---
+    let delete = run(&store, &["update", "work", "DELETED:work"], b"pw\n");
+    assert_eq!(delete.status.code(), Some(0), "{}", stderr(&delete));
+    assert_eq!(size(&store), BLOCK * 2, "the tombstone reuses the slot");
+    let set_again = run(&store, &["set", "next"], b"pw\nfresh");
+    assert_eq!(set_again.status.code(), Some(0), "{}", stderr(&set_again));
+    assert_eq!(size(&store), BLOCK * 2, "the tombstone slot is reused");
+    assert_eq!(stdout(&run(&store, &["list"], b"pw\n")), "next\n");
+    assert_eq!(stdout(&run(&store, &["show", "next"], b"pw\n")), "fresh");
+}
+
+#[test]
+fn renaming_onto_an_existing_name_is_refused_without_data_loss() {
+    let dir = TestDir::new("rename-collision");
+    let store = store_with(&dir, "a", "one");
+    assert_eq!(
+        run(
+            &store,
+            &["set", "b"],
+            b"pw
+two"
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let clash = run(
+        &store,
+        &["update", "a", "b"],
+        b"pw
+uno",
+    );
+    assert_eq!(clash.status.code(), Some(1), "{}", stderr(&clash));
+    assert_fatal(&clash, "secret already exists");
+    assert_eq!(size(&store), BLOCK * 3, "nothing was written");
+
+    // Both entries are intact, so the user can pick another name.
+    assert_eq!(
+        stdout(&run(
+            &store,
+            &["show", "a"],
+            b"pw
+"
+        )),
+        "one"
+    );
+    assert_eq!(
+        stdout(&run(
+            &store,
+            &["show", "b"],
+            b"pw
+"
+        )),
+        "two"
+    );
+    let retry = run(
+        &store,
+        &["update", "a", "c"],
+        b"pw
+uno",
+    );
+    assert_eq!(retry.status.code(), Some(0), "{}", stderr(&retry));
+    assert_eq!(size(&store), BLOCK * 3);
+    assert_eq!(
+        stdout(&run(
+            &store,
+            &["show", "c"],
+            b"pw
+"
+        )),
+        "uno"
+    );
+}
+
+#[test]
+fn update_with_empty_input_keeps_the_previous_secret() {
+    let dir = TestDir::new("update-empty");
+    let store = store_with(&dir, "a", "one");
+    // No secret bytes after the passphrase: the old secret is copied.
+    let update = run(&store, &["update", "a", "b"], b"pw\n");
+    assert_eq!(update.status.code(), Some(0), "{}", stderr(&update));
+    assert_eq!(stdout(&run(&store, &["show", "b"], b"pw\n")), "one");
+    // …and `update KEY` with no input at all writes nothing and exits 0.
+    let noop = run(&store, &["update", "b"], b"pw\n");
+    assert_eq!(noop.status.code(), Some(0), "{}", stderr(&noop));
+    assert_eq!(size(&store), BLOCK * 2);
+    assert_eq!(stdout(&run(&store, &["show", "b"], b"pw\n")), "one");
+}
+
+#[test]
+fn new_and_renew_generate_printable_secrets() {
+    let dir = TestDir::new("new-renew");
+    let store = dir.file("store");
+    assert_eq!(run(&store, &["init"], b"").status.code(), Some(0));
+
+    let new = run(&store, &["new", "k"], b"pw\npw\n");
+    assert_eq!(new.status.code(), Some(0), "{}", stderr(&new));
+    let generated = stdout(&new);
+    assert_eq!(generated.len(), 25, "{generated:?}");
+
+    let show = run(&store, &["show", "k"], b"pw\n");
+    assert_eq!(stdout(&show), generated, "the generated secret is stored");
+
+    let renew = run(&store, &["renew", "k"], b"pw\n");
+    assert_eq!(renew.status.code(), Some(0), "{}", stderr(&renew));
+    assert_eq!(stdout(&renew).len(), 25);
+    assert_ne!(stdout(&renew), generated);
+    assert_eq!(size(&store), BLOCK * 2, "renew overwrites in place");
+
+    // `renew` requires an existing key.
+    let missing = run(&store, &["renew", "absent"], b"pw\n");
+    assert_eq!(missing.status.code(), Some(1));
+    assert_fatal(&missing, "secret not found");
+}
+
+#[test]
+fn a_binary_secret_survives_dump_byte_for_byte() {
+    let dir = TestDir::new("binary");
+    let store = dir.file("store");
+    assert_eq!(run(&store, &["init"], b"").status.code(), Some(0));
+
+    let secret: Vec<u8> = (0u8..=255).cycle().take(200).collect();
+    let mut stdin = b"pw\npw\n".to_vec();
+    stdin.extend_from_slice(&secret);
+    let set = run(&store, &["set", "bin"], &stdin);
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+
+    let dump = run(&store, &["dump", "bin"], b"pw\n");
+    assert_eq!(dump.status.code(), Some(0), "{}", stderr(&dump));
+    assert_eq!(dump.stdout, secret, "dump is byte-identical");
+}
+
+#[test]
+fn totp_is_selected_by_the_key_name() {
+    let dir = TestDir::new("totp");
+    let store = dir.file("store");
+    assert_eq!(run(&store, &["init"], b"").status.code(), Some(0));
+    // RFC 4648 base32 for "12345678901234567890".
+    let set = run(&store, &["set", "x/totp32"], b"pw\npw\nJBSWY3DPEHPK3PXP");
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+
+    let show = run(&store, &["show", "x/totp32"], b"pw\n");
+    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
+    let code = stdout(&show);
+    assert_eq!(code.len(), 6, "{code:?}");
+    assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
+
+    // `dump` never applies TOTP.
+    let dump = run(&store, &["dump", "x/totp32"], b"pw\n");
+    assert_eq!(stdout(&dump), "JBSWY3DPEHPK3PXP");
+}
+
+#[test]
+fn fatal_errors_are_one_line_on_stderr_and_exit_one() {
+    let dir = TestDir::new("fatal");
+    let store = store_with(&dir, "gmail", "hunter2");
+
+    // A missing key: no name, no secret, one line, exit 1.
+    let missing = run(&store, &["show", "absent"], b"pw\n");
+    assert_eq!(missing.status.code(), Some(1));
+    assert_fatal(&missing, "secret not found");
+    assert!(!stderr(&missing).contains("absent"));
+    assert!(stdout(&missing).is_empty());
+
+    // A missing store: reported without asking for a passphrase.
+    let nowhere = run(&dir.file("nope"), &["list"], b"");
+    assert_eq!(nowhere.status.code(), Some(1));
+    assert_eq!(stderr(&nowhere), "Fatal: the secret store doesn't exist\n");
+
+    // A duplicate key.
+    let duplicate = run(&store, &["set", "gmail"], b"pw\nother");
+    assert_eq!(duplicate.status.code(), Some(1));
+    assert_fatal(&duplicate, "secret already exists");
+
+    // Empty input is not an error: upstream exits 0 and writes nothing.
+    let empty = run(&store, &["set", "new"], b"pw\n");
+    assert_eq!(empty.status.code(), Some(0), "{}", stderr(&empty));
+    assert!(stderr(&empty).contains("Passphrase: "));
+    assert_eq!(size(&store), BLOCK * 2);
+}
+
+#[test]
+fn usage_errors_exit_255_with_upstream_wording() {
+    let dir = TestDir::new("usage");
+    let store = dir.file("store");
+
+    let unknown = run(&store, &["bogus"], b"");
+    assert_eq!(unknown.status.code(), Some(255));
+    assert_eq!(stderr(&unknown), "Option bogus is unknown\n");
+    assert!(stdout(&unknown).is_empty());
+
+    let incompatible = run(&store, &["version", "list"], b"");
+    assert_eq!(incompatible.status.code(), Some(255));
+    assert_eq!(
+        stderr(&incompatible),
+        "Option list is not compatible with version\n"
+    );
+
+    let bad_opslimit = run(&store, &["init", "99"], b"");
+    assert_eq!(bad_opslimit.status.code(), Some(255));
+    assert_eq!(
+        stderr(&bad_opslimit),
+        "Option opslimit must be a number greater than or equal to 100\n"
+    );
+    assert_eq!(size(&store), 0, "a rejected init creates nothing");
+}
+
+#[test]
+fn the_command_list_and_help_protocol_match_argz() {
+    let dir = TestDir::new("table");
+    let store = dir.file("store");
+
+    let bare = run(&store, &[], b"");
+    assert_eq!(bare.status.code(), Some(0), "no arguments succeeds");
+    let table = stdout(&bare);
+    assert_eq!(table.lines().count(), 11);
+    assert!(
+        table.starts_with("  init            Initialize secret\n"),
+        "{table}"
+    );
+    assert!(table.contains("  ssh             Manage SSH keys in the Windows agent\n"));
+    assert!(table.ends_with("  version         Show version\n"));
+
+    let help = run(&store, &["help"], b"");
+    assert_eq!(help.status.code(), Some(255), "help is not a success");
+    assert_eq!(stdout(&help), table, "the same table");
+
+    let version = run(&store, &["version"], b"");
+    assert_eq!(version.status.code(), Some(0));
+    assert_eq!(stdout(&version), format!("{}\n", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn the_completion_path_never_asks_for_a_passphrase() {
+    let dir = TestDir::new("completion");
+    let store = store_with(&dir, "gmail", "hunter2");
+    // `show help` with a piped stdout is upstream's `s_print_keys(NULL, 0)`:
+    // without the trusted-zone agent it exits 0 without prompting (D1).
+    let completion = run(&store, &["show", "help"], b"");
+    assert_eq!(completion.status.code(), Some(0));
+    assert!(stdout(&completion).is_empty());
+    assert!(stderr(&completion).is_empty(), "{}", stderr(&completion));
+
+    // `ssh help` answers `CMD`, the argz completion token.
+    let ssh = run(&store, &["ssh", "help"], b"");
+    assert_eq!(ssh.status.code(), Some(255));
+    assert_eq!(stdout(&ssh), "CMD\n");
+}
+
+#[test]
+fn a_wrong_passphrase_is_reported_without_leaking_anything() {
+    let dir = TestDir::new("wrong-pass");
+    let store = store_with(&dir, "gmail", "hunter2");
+    let wrong = run(&store, &["show", "gmail"], b"wrong\n");
+    assert_eq!(wrong.status.code(), Some(1));
+    assert_fatal(&wrong, "secret not found");
+    assert!(stdout(&wrong).is_empty());
+
+    // A fresh store confirms the passphrase and rejects a mismatch.
+    let empty = dir.file("fresh");
+    assert_eq!(run(&empty, &["init"], b"").status.code(), Some(0));
+    let mismatch = run(&empty, &["set", "k"], b"pw\nother\nsecret");
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert_fatal(&mismatch, "passphrases don't match");
+    assert_eq!(size(&empty), BLOCK);
+}

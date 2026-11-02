@@ -1,0 +1,454 @@
+//! The parity command surface: `init list show dump new set renew update pass
+//! version`, ported from `upstream/secret.c` one handler at a time.
+//!
+//! Every handler returns upstream `argz`'s "unconsumed trailing arguments" count,
+//! so the dispatcher in [`crate::argz`] can behave exactly like the C loop.
+//!
+//! Deliberate differences, all of them mandated by `PROJECT.md` §3.7: a fatal
+//! message never contains a key name. Upstream prints `Secret %s not found`; here
+//! it is `Fatal: secret not found`.
+
+use wsecret_core::{format, password, totp, Store, Zeroizing};
+
+use crate::argz::{self, Command, U64Opt};
+use crate::error::{Failure, Outcome};
+use crate::term::SECRET_MAX;
+use crate::vault::{Vault, PROMPT_SECRET};
+use crate::App;
+
+/// The command table, in upstream order with `agent` replaced by `ssh`
+/// (deviation D1). Printed by `wsecret` with no arguments and by `help`.
+pub static TOP_TABLE: &[Command] = &[
+    Command {
+        name: "init",
+        help: "Initialize secret",
+        group: 1,
+        run: cmd_init,
+    },
+    Command {
+        name: "list",
+        help: "List all secrets for a given passphrase",
+        group: 1,
+        run: cmd_list,
+    },
+    Command {
+        name: "show",
+        help: "Print a secret",
+        group: 1,
+        run: cmd_show,
+    },
+    Command {
+        name: "dump",
+        help: "Dump a raw secret",
+        group: 1,
+        run: cmd_dump,
+    },
+    Command {
+        name: "new",
+        help: "Generate a new random secret",
+        group: 1,
+        run: cmd_new,
+    },
+    Command {
+        name: "set",
+        help: "Set a new secret",
+        group: 1,
+        run: cmd_set,
+    },
+    Command {
+        name: "renew",
+        help: "Regenerate an existing secret",
+        group: 1,
+        run: cmd_renew,
+    },
+    Command {
+        name: "update",
+        help: "Update an existing secret",
+        group: 1,
+        run: cmd_update,
+    },
+    Command {
+        name: "pass",
+        help: "Print a deterministic secret",
+        group: 1,
+        run: cmd_pass,
+    },
+    Command {
+        name: "ssh",
+        help: "Manage SSH keys in the Windows agent",
+        group: 1,
+        run: crate::ssh::cmd_ssh,
+    },
+    Command {
+        name: "version",
+        help: "Show version",
+        group: 1,
+        run: cmd_version,
+    },
+];
+
+/// The sub-table `init help` prints (upstream `s_init`'s single option).
+static INIT_TABLE: &[Command] = &[Command {
+    name: "opslimit",
+    help: "Number of iterations to perform",
+    group: 0,
+    run: cmd_init_opslimit,
+}];
+
+/// What `wsecret version` prints.
+///
+/// Upstream prints its own `MAJOR.MINOR` (`0.19`); wsecret reports the version of
+/// the build the user is running, which is what a bug report needs.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Which of the four `s_do` variants a handler is (upstream `enum s_op`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Op {
+    /// `s_op_generate`: print and store a random printable secret.
+    generate: bool,
+    /// `s_op_create`: the key must *not* exist yet.
+    create: bool,
+}
+
+/// `new`: generate, and the key must be new.
+const OP_NEW: Op = Op {
+    generate: true,
+    create: true,
+};
+/// `set`: type it, and the key must be new.
+const OP_SET: Op = Op {
+    generate: false,
+    create: true,
+};
+/// `renew`: generate, and the key must already exist.
+const OP_RENEW: Op = Op {
+    generate: true,
+    create: false,
+};
+/// `update`: type it, and the key must already exist.
+const OP_UPDATE: Op = Op {
+    generate: false,
+    create: false,
+};
+
+impl Op {
+    /// Upstream treats `enum s_op` as a boolean in the usage test.
+    fn any(self) -> bool {
+        self.generate || self.create
+    }
+}
+
+/// Upstream's usage test: `argc != 2 && (op || argc != 3)`.
+///
+/// `argc` counts the command name, so `set k` is 2 and `update k v` is 3.
+fn usage_error(argc: usize, op: Op) -> bool {
+    argc != 2 && (op.any() || argc != 3)
+}
+
+/// `init [opslimit]` — create the store, exactly one 512-byte header block.
+fn cmd_init(app: &mut App, argv: &[String]) -> Outcome {
+    // Upstream runs a nested `argz` with a single `opslimit` option, so `help`
+    // prints that option's line and then the command list.
+    let mut opslimit = U64Opt {
+        min: Some(format::MIN_OPSLIMIT),
+        max: None,
+        value: format::DEFAULT_OPSLIMIT,
+    };
+    let argc = argv.len();
+    let mut index = 1usize;
+    while index < argc {
+        match argv.get(index).map(String::as_str) {
+            Some("help") => {
+                argz::print_table(app, INIT_TABLE)?;
+                return Ok(-2);
+            }
+            Some("opslimit") => {
+                let ret = argz::ull(app, &argv[index..], "opslimit", &mut opslimit)?;
+                if ret < 0 {
+                    return Ok(ret);
+                }
+                match argc.checked_sub(ret as usize) {
+                    Some(next) if next > index => index = next,
+                    _ => return Ok(-1),
+                }
+            }
+            // `init 20000`: the bare form named in the task's command list.
+            // Upstream only accepts `init opslimit 20000` (a bare number is an
+            // unknown option there); a lone number is unambiguous, so it is
+            // accepted as a superset and documented as such.
+            Some(other) if argz::parse_ull(other).is_ok() => {
+                let pair = ["opslimit".to_string(), other.to_string()];
+                let ret = argz::ull(app, &pair, "opslimit", &mut opslimit)?;
+                if ret < 0 {
+                    return Ok(ret);
+                }
+                index += 1;
+            }
+            _ => break,
+        }
+    }
+    if index < argc {
+        return Ok(i32::try_from(argc - index).unwrap_or(0));
+    }
+
+    Store::create(app.store_path(), opslimit.value)?;
+    Ok(0)
+}
+
+/// Never called: `init`'s nested table only exists to print help.
+fn cmd_init_opslimit(_app: &mut App, _argv: &[String]) -> Outcome {
+    Ok(-1)
+}
+
+/// `list [NEEDLE]` — print every matching key name.
+fn cmd_list(app: &mut App, argv: &[String]) -> Outcome {
+    if argz::help_requested(argv) || argv.len() > 2 {
+        if app.term.stdout_is_terminal() {
+            let line = format!(
+                "Usage: {} [NEEDLE]\n",
+                argv.first().map_or("list", String::as_str)
+            );
+            app.out(line.as_bytes())?;
+        }
+        return Ok(-1);
+    }
+    let needle = argv.get(1).map(|needle| needle.as_bytes());
+    let vault = Vault::open(app, false, true)?;
+    let (names, report) = vault.store.list_with_report(&vault.key, needle)?;
+    for name in names {
+        app.out(&name)?;
+        app.out(b"\n")?;
+    }
+    if report.corrupt > 0 {
+        // Never silently hide user data (REVIEW-R1 R1-5). stderr, so the
+        // machine-readable list on stdout is unchanged.
+        let line = format!(
+            "warning: {} of {} entries could not be read and are missing from this list\n",
+            report.corrupt, report.entries
+        );
+        app.err(line.as_bytes())?;
+    }
+    Ok(0)
+}
+
+/// `show KEY`.
+fn cmd_show(app: &mut App, argv: &[String]) -> Outcome {
+    show_impl(app, argv, false)
+}
+
+/// `dump KEY` — the raw bytes, TOTP selection disabled.
+fn cmd_dump(app: &mut App, argv: &[String]) -> Outcome {
+    show_impl(app, argv, true)
+}
+
+fn show_impl(app: &mut App, argv: &[String], dump: bool) -> Outcome {
+    let name = argv.first().map_or("show", String::as_str);
+    if argz::help_requested(argv) || argv.len() != 2 {
+        if app.term.stdout_is_terminal() {
+            let line = format!("Usage: {name} KEY\n");
+            app.out(line.as_bytes())?;
+        } else if argv.len() == 2 {
+            // Upstream `s_print_keys(NULL, 0)`: the machine-readable path used by
+            // the shell completion script. It never prompts (no trusted-zone key
+            // exists without the `agent` command, deviation D1), so it exits 0.
+            Vault::open(app, false, false)?;
+        }
+        return Ok(-1);
+    }
+    let Some(wanted) = argv.get(1) else {
+        return Ok(-1);
+    };
+    let mut vault = Vault::open(app, false, true)?;
+    let entry = vault.get(app, Some(wanted.as_bytes()), false)?;
+    if let Some(entry) = entry {
+        let secret = entry.secret();
+        let code = if dump {
+            None
+        } else {
+            // Upstream picks `totp32` before `totp`, by substring of the *name*.
+            totp::code_for_key(wanted.as_bytes(), secret, totp::unix_now())?
+        };
+        match code {
+            Some(code) => {
+                let digits = totp::format_code(code);
+                app.out(digits.as_bytes())?;
+            }
+            None => app.out(secret)?,
+        }
+        if app.term.stdout_is_terminal() {
+            app.out(b"\n")?;
+        }
+    }
+    Ok(0)
+}
+
+/// `new KEY`.
+fn cmd_new(app: &mut App, argv: &[String]) -> Outcome {
+    do_impl(app, argv, OP_NEW)
+}
+
+/// `set KEY`.
+fn cmd_set(app: &mut App, argv: &[String]) -> Outcome {
+    do_impl(app, argv, OP_SET)
+}
+
+/// `renew KEY`.
+fn cmd_renew(app: &mut App, argv: &[String]) -> Outcome {
+    do_impl(app, argv, OP_RENEW)
+}
+
+/// `update KEY [NEWKEY]`.
+fn cmd_update(app: &mut App, argv: &[String]) -> Outcome {
+    do_impl(app, argv, OP_UPDATE)
+}
+
+/// Upstream `s_do`: the shared body of `new`, `set`, `renew` and `update`.
+fn do_impl(app: &mut App, argv: &[String], op: Op) -> Outcome {
+    let argc = argv.len();
+    if argz::help_requested(argv) || usage_error(argc, op) {
+        if app.term.stdout_is_terminal() {
+            let name = argv.first().map_or("", String::as_str);
+            let extra = if op.any() { "" } else { "NEWKEY" };
+            let line = format!("Usage: {name} KEY {extra}\n");
+            app.out(line.as_bytes())?;
+        }
+        return Ok(-1);
+    }
+    let (Some(key), Some(new_key)) = (argv.get(1), argv.get(argc - 1)) else {
+        return Ok(-1);
+    };
+
+    let mut vault = Vault::open(app, true, true)?;
+    let old = vault.get(app, Some(key.as_bytes()), op.create)?;
+
+    let mut secret: Zeroizing<Vec<u8>>;
+    if op.generate {
+        secret = password::generate();
+        app.out(&secret)?;
+        if app.term.stdout_is_terminal() {
+            app.out(b"\n")?;
+        }
+    } else {
+        secret = if app.term.stdin_is_terminal() {
+            app.term.prompt(PROMPT_SECRET, SECRET_MAX)?
+        } else {
+            app.term.read_stdin(SECRET_MAX)?
+        };
+        // `update KEY NEWKEY` with empty input keeps the old secret (and length).
+        if secret.is_empty() && argc == 3 {
+            if let Some(old) = &old {
+                secret = Zeroizing::new(old.secret().to_vec());
+            }
+        }
+        if secret.is_empty() {
+            return Err(Failure::Abort);
+        }
+    }
+
+    if op.create {
+        vault.insert(new_key.as_bytes(), &secret)?;
+    } else {
+        vault.update(key.as_bytes(), new_key.as_bytes(), &secret)?;
+    }
+    Ok(0)
+}
+
+/// `pass KEY [SUBKEY...]` — the deterministic password chain.
+fn cmd_pass(app: &mut App, argv: &[String]) -> Outcome {
+    if argz::help_requested(argv) || argv.len() < 2 {
+        if app.term.stdout_is_terminal() {
+            let name = argv.first().map_or("pass", String::as_str);
+            let line = format!("Usage: {name} KEY [SUBKEY...]\n");
+            app.out(line.as_bytes())?;
+        }
+        return Ok(-1);
+    }
+    let mut vault = Vault::open(app, false, true)?;
+    // `s_get_secret(fd, NULL, 0)`: unlock (and confirm a fresh passphrase).
+    vault.get(app, None, false)?;
+    let opslimit = vault.store.opslimit();
+    let args: Vec<&[u8]> = argv[1..].iter().map(|arg| arg.as_bytes()).collect();
+    let derived = password::derive_password(&vault.key, &args, opslimit)?;
+    app.out(&derived)?;
+    if app.term.stdout_is_terminal() {
+        app.out(b"\n")?;
+    }
+    Ok(0)
+}
+
+/// `version` — upstream runs an empty `argz`, so only `help` is special.
+fn cmd_version(app: &mut App, argv: &[String]) -> Outcome {
+    let argc = argv.len();
+    if argc > 1 {
+        if argv.get(1).is_some_and(|token| token == "help") {
+            // `argz_print(NULL)` prints nothing; the caller prints the table.
+            return Ok(-2);
+        }
+        return Ok(i32::try_from(argc - 1).unwrap_or(0));
+    }
+    let line = format!("{VERSION}\n");
+    app.out(line.as_bytes())?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn the_table_is_upstreams_order_with_ssh_in_place_of_agent() {
+        let names: Vec<&str> = TOP_TABLE.iter().map(|command| command.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "init", "list", "show", "dump", "new", "set", "renew", "update", "pass", "ssh",
+                "version"
+            ]
+        );
+        assert!(!names.contains(&"agent"), "deviation D1 replaces agent");
+        for command in TOP_TABLE {
+            assert_eq!(command.group, 1, "{} is mutually exclusive", command.name);
+            assert!(!command.help.is_empty(), "{} needs help text", command.name);
+        }
+    }
+
+    #[test]
+    fn the_op_truthiness_matches_the_c_enum() {
+        // s_new = create|generate = 3, s_set = 2, s_rnw = 1, s_rst = 0.
+        let table = [
+            ("new", OP_NEW, true, true, true),
+            ("set", OP_SET, true, false, true),
+            ("renew", OP_RENEW, true, true, false),
+            ("update", OP_UPDATE, false, false, false),
+        ];
+        for (name, op, any, generate, create) in table {
+            assert_eq!(op.any(), any, "{name}: usage-test truthiness");
+            assert_eq!(op.generate, generate, "{name}: generate");
+            assert_eq!(op.create, create, "{name}: create");
+        }
+    }
+
+    #[test]
+    fn the_usage_rule_matches_the_c_condition() {
+        // `new KEY`, `set KEY`, `renew KEY`: exactly one name.
+        for op in [OP_NEW, OP_SET, OP_RENEW] {
+            assert!(!usage_error(2, op));
+            assert!(usage_error(1, op), "no key at all");
+            assert!(usage_error(3, op), "a second name is a usage error");
+            assert!(usage_error(4, op));
+        }
+        // `update KEY` and `update KEY NEWKEY`.
+        assert!(!usage_error(2, OP_UPDATE));
+        assert!(!usage_error(3, OP_UPDATE));
+        assert!(usage_error(1, OP_UPDATE));
+        assert!(usage_error(4, OP_UPDATE));
+    }
+
+    #[test]
+    fn the_version_is_the_package_version() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(VERSION.split('.').count() >= 2);
+    }
+}
