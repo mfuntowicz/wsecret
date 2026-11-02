@@ -10,9 +10,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# Zero dependencies beyond the two workspace crates: the Win32 layer is declared
+# by hand in `src/sys.rs` (`docs/DEVIATIONS.md` D8/D9). Do not add a crate here —
+# this is the process that holds key material.
 [dependencies]
 wsecret-core = { workspace = true }
 wsecret-ssh = { workspace = true }
+
+[lib]
+name = "wsecret_session"
+path = "src/lib.rs"
 
 [[bin]]
 name = "wsecret-session"

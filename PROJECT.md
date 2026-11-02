@@ -155,3 +155,24 @@ orchestrator.
   non-Windows fallback that returns a clear `Unsupported` error rather than failing to compile.
 * Report back: what you built, test names + counts, clippy/fmt status, anything you deliberately
   left out, and any new deviation.
+
+### 6.1 Automation rule (learned the hard way)
+
+`wsecret` prompts on `CONIN$` — the Windows equivalent of upstream's `/dev/tty` — so in a script or
+an agent shell there is nobody to type and the process **blocks forever**. Two agents lost ~1 hour
+to this. Every non-interactive invocation must be:
+
+```bash
+export SECRET_NO_CONSOLE=1                      # prompt state comes from stdin
+timeout 30 ./target/release/wsecret.exe list < /dev/null      # explicit stdin + timeout
+printf 'pass
+' | timeout 30 ./target/release/wsecret.exe show key   # when a passphrase is needed
+```
+
+* always set `SECRET_NO_CONSOLE=1`, always give stdin explicitly, always wrap in `timeout`;
+* a fresh store's first `set` needs **three** lines (passphrase, confirmation, secret);
+* binaries that keep running by design (`wsecret-session` tray, `wsecret-app` window) must be run
+  with `--no-tray --once` / `--smoke` and a `timeout`, and the process must be confirmed gone;
+* `scripts/smoke.sh` is the reference run: copy its pattern instead of inventing a new one;
+* if a command hangs, kill the *whole* `bash -c` tree, not just the child, or the script simply
+  advances to the next blocking command.

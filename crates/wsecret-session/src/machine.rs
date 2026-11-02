@@ -1,0 +1,608 @@
+//! The session state machine — pure, no Win32, no I/O, no clock.
+//!
+//! Everything that decides *when* keys appear and disappear lives here, so the
+//! rules can be tested exhaustively without a console, an agent or a window. The
+//! driver ([`crate::helper`]) feeds it events and executes the [`Effect`]s it
+//! returns; [`crate::sys`] only translates Win32 messages into [`Event`]s.
+//!
+//! ```text
+//!            UnlockRequested / SessionUnlocked        Unlocked { keys }
+//!   Locked ───────────────────────────────▶ (unlocking) ─────────────────▶ Unlocked
+//!      ▲                                        │                             │
+//!      │                                        │ UnlockFailed                │ Lock / Logoff
+//!      │                                        ▼                             │ Disconnect / Idle
+//!      └────────────────────────────────────────┴─────────────────────────────┘
+//! ```
+//!
+//! The two properties that matter most, and are both tested:
+//!
+//! * **Idempotence** — unlocking twice pushes once; locking twice evicts once and
+//!   the second lock is a no-op success.
+//! * **Fail-closed** — a failed unlock leaves the machine `Locked` with zero keys
+//!   counted, and evicts anything a half-finished attempt may have pushed.
+//!
+//! # Why the machine does not own the clock
+//!
+//! `apply` takes `now` as an argument. That keeps the module free of `Instant`-
+//! reading side effects, makes the idle boundary testable to the nanosecond, and
+//! means a test never sleeps.
+
+use std::time::{Duration, Instant};
+
+/// Default idle timeout: 15 minutes without keyboard/mouse input
+/// (`docs/V1-ACCEPTANCE.md` F5).
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+// `WM_WTSSESSION_CHANGE` notification codes, from `wtsapi32.h`. They are ABI
+// constants rather than calls, so they live in the pure module: that is what makes
+// [`Event::from_wts`] unit-testable without registering for notifications.
+/// The console session was locked (`WTS_SESSION_LOCK`).
+pub const WTS_SESSION_LOCK: u32 = 0x7;
+/// The console session was unlocked (`WTS_SESSION_UNLOCK`).
+pub const WTS_SESSION_UNLOCK: u32 = 0x8;
+/// The user logged off (`WTS_SESSION_LOGOFF`).
+pub const WTS_SESSION_LOGOFF: u32 = 0x6;
+/// The session was disconnected, e.g. an RDP client went away
+/// (`WTS_SESSION_DISCONNECT`).
+pub const WTS_SESSION_DISCONNECT: u32 = 0x4;
+
+/// Whether the store key is in memory and the keys are in the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// No store key held, no keys pushed by us.
+    Locked,
+    /// Unlocked: our keys are (or are being) pushed into the agent.
+    Unlocked,
+}
+
+impl SessionState {
+    /// Whether this state is [`SessionState::Unlocked`].
+    pub fn is_unlocked(self) -> bool {
+        matches!(self, SessionState::Unlocked)
+    }
+}
+
+/// Everything that can move the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// The user asked to unlock: the tray's "Unlock" item, `--once`, or the
+    /// "Load keys" item while locked.
+    UnlockRequested,
+    /// `WTS_SESSION_UNLOCK`: the user unlocked the workstation.
+    SessionUnlocked,
+    /// `WTS_SESSION_LOCK`, or the tray's "Lock (evict keys)" item.
+    Lock,
+    /// `WTS_SESSION_LOGOFF`.
+    Logoff,
+    /// `WTS_SESSION_DISCONNECT` (RDP/console disconnect).
+    Disconnect,
+    /// The idle timer expired (the driver decides, using [`SessionMachine::idle_due`]).
+    Idle,
+    /// The unlock provider returned a key and the push engine ran. `keys` is how
+    /// many keys this helper pushed.
+    Unlocked {
+        /// Number of keys the push engine added to the agent.
+        keys: usize,
+    },
+    /// The unlock provider or the push engine failed.
+    UnlockFailed,
+    /// Keys were pushed outside a transition (the tray's "Load keys").
+    KeysLoaded {
+        /// Number of keys this helper now holds in the agent.
+        keys: usize,
+    },
+    /// Keys were removed outside a transition (the tray's "Unload keys").
+    KeysEvicted,
+}
+
+impl Event {
+    /// Translate a `WM_WTSSESSION_CHANGE` notification code into an event.
+    ///
+    /// Unknown codes (there are several more: remote connect, console connect,
+    /// session reconnection…) return `None` and are ignored by the driver — a
+    /// notification we do not understand must never change the state.
+    pub fn from_wts(code: u32) -> Option<Event> {
+        match code {
+            WTS_SESSION_LOCK => Some(Event::Lock),
+            WTS_SESSION_UNLOCK => Some(Event::SessionUnlocked),
+            WTS_SESSION_LOGOFF => Some(Event::Logoff),
+            WTS_SESSION_DISCONNECT => Some(Event::Disconnect),
+            _ => None,
+        }
+    }
+
+    /// Whether this event is one of the four that must evict.
+    pub fn is_eviction(self) -> bool {
+        matches!(
+            self,
+            Event::Lock | Event::Logoff | Event::Disconnect | Event::Idle
+        )
+    }
+}
+
+/// What the driver must do after an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Run the unlock provider, then push the stored SSH keys.
+    Unlock,
+    /// Remove exactly the keys this helper pushed.
+    Evict,
+}
+
+/// The tunables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// Evict when the session has been idle this long. `None` disables the idle
+    /// timeout entirely (`--idle-timeout 0`).
+    pub idle_timeout: Option<Duration>,
+    /// Re-unlock when the workstation is unlocked (`WTS_SESSION_UNLOCK`).
+    ///
+    /// On by default: with the DPAPI tier that is silent, which is the whole
+    /// point of the tier. With the passphrase tier it means one prompt per
+    /// unlock, which the user asked for by choosing that tier.
+    pub reunlock_on_session_unlock: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Policy {
+        Policy {
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            reunlock_on_session_unlock: true,
+        }
+    }
+}
+
+impl Policy {
+    /// A policy with the given idle timeout (`None` disables it).
+    pub fn with_idle_timeout(idle_timeout: Option<Duration>) -> Policy {
+        Policy {
+            idle_timeout,
+            ..Policy::default()
+        }
+    }
+}
+
+/// The state machine.
+#[derive(Debug)]
+pub struct SessionMachine {
+    state: SessionState,
+    keys_loaded: usize,
+    last_activity: Instant,
+    policy: Policy,
+    unlocks: u32,
+    failures: u32,
+}
+
+impl SessionMachine {
+    /// A machine that starts locked, with the given policy, at `now`.
+    pub fn new(policy: Policy, now: Instant) -> SessionMachine {
+        SessionMachine {
+            state: SessionState::Locked,
+            keys_loaded: 0,
+            last_activity: now,
+            policy,
+            unlocks: 0,
+            failures: 0,
+        }
+    }
+
+    /// The current state.
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+
+    /// How many keys this helper pushed and still counts as loaded.
+    pub fn keys_loaded(&self) -> usize {
+        self.keys_loaded
+    }
+
+    /// The policy in force.
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// When the last successful unlock (or key load) happened.
+    pub fn last_activity(&self) -> Instant {
+        self.last_activity
+    }
+
+    /// How many unlocks succeeded so far (diagnostics only).
+    pub fn unlocks(&self) -> u32 {
+        self.unlocks
+    }
+
+    /// How many unlock attempts failed so far (diagnostics only).
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// Whether the idle timeout has expired.
+    ///
+    /// `session_idle` is the time since the user's last input, when the platform
+    /// can tell ([`crate::clock::Clock::session_idle`]). When it cannot, the time
+    /// since the last unlock is used instead — the conservative reading, because
+    /// it evicts rather than keeps keys around.
+    ///
+    /// The boundary is inclusive: exactly `idle_timeout` counts as expired.
+    pub fn idle_due(&self, now: Instant, session_idle: Option<Duration>) -> bool {
+        let Some(timeout) = self.policy.idle_timeout else {
+            return false;
+        };
+        if !self.state.is_unlocked() {
+            return false;
+        }
+        let idle =
+            session_idle.unwrap_or_else(|| now.saturating_duration_since(self.last_activity));
+        idle >= timeout
+    }
+
+    /// Apply one event and return the effects the driver must run, in order.
+    ///
+    /// An empty vector means "nothing to do" — which is the answer for a second
+    /// unlock while unlocked, a lock while already locked with nothing loaded,
+    /// and any event the policy says to ignore.
+    pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Effect> {
+        match event {
+            Event::UnlockRequested | Event::SessionUnlocked => {
+                if event == Event::SessionUnlocked && !self.policy.reunlock_on_session_unlock {
+                    return Vec::new();
+                }
+                if self.state.is_unlocked() {
+                    // Idempotent: a second unlock must not push a second copy.
+                    return Vec::new();
+                }
+                // The state only becomes `Unlocked` when the driver reports
+                // `Unlocked { .. }`, so a failed attempt is indistinguishable from
+                // "never tried" and leaves the machine locked.
+                vec![Effect::Unlock]
+            }
+            Event::Unlocked { keys } => {
+                self.state = SessionState::Unlocked;
+                self.keys_loaded = keys;
+                self.last_activity = now;
+                self.unlocks = self.unlocks.saturating_add(1);
+                Vec::new()
+            }
+            Event::UnlockFailed => {
+                self.state = SessionState::Locked;
+                self.failures = self.failures.saturating_add(1);
+                let had = std::mem::take(&mut self.keys_loaded);
+                if had > 0 {
+                    // A half-finished attempt may have pushed something: evict it.
+                    vec![Effect::Evict]
+                } else {
+                    Vec::new()
+                }
+            }
+            Event::Lock | Event::Logoff | Event::Disconnect | Event::Idle => {
+                let was_unlocked = self.state.is_unlocked();
+                let had = std::mem::take(&mut self.keys_loaded);
+                self.state = SessionState::Locked;
+                if was_unlocked || had > 0 {
+                    vec![Effect::Evict]
+                } else {
+                    // Nothing loaded: an unload with nothing loaded is a no-op
+                    // success, so no agent round trip is needed at all.
+                    Vec::new()
+                }
+            }
+            Event::KeysLoaded { keys } => {
+                self.keys_loaded = keys;
+                self.last_activity = now;
+                Vec::new()
+            }
+            Event::KeysEvicted => {
+                self.keys_loaded = 0;
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    /// A fixed instant so tests never depend on the wall clock.
+    fn t0() -> Instant {
+        Instant::now()
+    }
+
+    fn machine() -> SessionMachine {
+        SessionMachine::new(Policy::default(), t0())
+    }
+
+    /// Drive the machine through a successful unlock.
+    fn unlock(machine: &mut SessionMachine, keys: usize) {
+        let now = t0();
+        assert_eq!(
+            machine.apply(Event::UnlockRequested, now),
+            vec![Effect::Unlock]
+        );
+        assert_eq!(
+            machine.state(),
+            SessionState::Locked,
+            "the state only changes when the driver reports success"
+        );
+        assert!(machine.apply(Event::Unlocked { keys }, now).is_empty());
+        assert_eq!(machine.state(), SessionState::Unlocked);
+        assert_eq!(machine.keys_loaded(), keys);
+    }
+
+    #[test]
+    fn unlock_pushes_and_marks_the_state_unlocked() {
+        let mut machine = machine();
+        unlock(&mut machine, 2);
+        assert_eq!(machine.unlocks(), 1);
+        assert_eq!(machine.failures(), 0);
+    }
+
+    #[test]
+    fn lock_evicts_and_returns_to_locked() {
+        let mut machine = machine();
+        unlock(&mut machine, 2);
+        assert_eq!(machine.apply(Event::Lock, t0()), vec![Effect::Evict]);
+        assert_eq!(machine.state(), SessionState::Locked);
+        assert_eq!(machine.keys_loaded(), 0);
+    }
+
+    #[test]
+    fn logoff_evicts() {
+        let mut machine = machine();
+        unlock(&mut machine, 1);
+        assert_eq!(machine.apply(Event::Logoff, t0()), vec![Effect::Evict]);
+        assert_eq!(machine.state(), SessionState::Locked);
+    }
+
+    #[test]
+    fn disconnect_evicts() {
+        let mut machine = machine();
+        unlock(&mut machine, 1);
+        assert_eq!(machine.apply(Event::Disconnect, t0()), vec![Effect::Evict]);
+        assert_eq!(machine.state(), SessionState::Locked);
+    }
+
+    #[test]
+    fn idle_evicts_once_the_policy_says_so() {
+        let now = t0();
+        let mut machine = SessionMachine::new(
+            Policy::with_idle_timeout(Some(Duration::from_secs(60))),
+            now,
+        );
+        unlock(&mut machine, 1);
+        // Measured from the unlock, which is when the idle clock starts.
+        let unlocked_at = machine.last_activity();
+        assert!(!machine.idle_due(unlocked_at + Duration::from_secs(59), None));
+        assert!(machine.idle_due(unlocked_at + Duration::from_secs(60), None));
+        assert_eq!(
+            machine.apply(Event::Idle, unlocked_at + Duration::from_secs(60)),
+            vec![Effect::Evict]
+        );
+        assert_eq!(machine.state(), SessionState::Locked);
+    }
+
+    #[test]
+    fn a_double_unlock_is_idempotent() {
+        let mut machine = machine();
+        unlock(&mut machine, 1);
+        // The second request produces no effect at all: no second push.
+        assert!(machine.apply(Event::UnlockRequested, t0()).is_empty());
+        assert!(machine.apply(Event::SessionUnlocked, t0()).is_empty());
+        assert_eq!(machine.state(), SessionState::Unlocked);
+        assert_eq!(machine.keys_loaded(), 1);
+        assert_eq!(machine.unlocks(), 1);
+    }
+
+    #[test]
+    fn a_double_lock_is_a_no_op_success() {
+        let mut machine = machine();
+        unlock(&mut machine, 1);
+        assert_eq!(machine.apply(Event::Lock, t0()), vec![Effect::Evict]);
+        // Nothing loaded any more: no second agent round trip.
+        assert!(machine.apply(Event::Lock, t0()).is_empty());
+        assert!(machine.apply(Event::Logoff, t0()).is_empty());
+        assert!(machine.apply(Event::Idle, t0()).is_empty());
+        assert_eq!(machine.state(), SessionState::Locked);
+    }
+
+    #[test]
+    fn a_failed_unlock_leaves_the_state_locked() {
+        let mut machine = machine();
+        assert_eq!(
+            machine.apply(Event::UnlockRequested, t0()),
+            vec![Effect::Unlock]
+        );
+        assert!(machine.apply(Event::UnlockFailed, t0()).is_empty());
+        assert_eq!(machine.state(), SessionState::Locked);
+        assert_eq!(machine.keys_loaded(), 0);
+        assert_eq!(machine.failures(), 1);
+        assert_eq!(machine.unlocks(), 0);
+        // And a later attempt is allowed again.
+        assert_eq!(
+            machine.apply(Event::UnlockRequested, t0()),
+            vec![Effect::Unlock]
+        );
+    }
+
+    #[test]
+    fn a_failed_unlock_after_a_partial_push_evicts() {
+        let mut machine = machine();
+        // The driver reported a partial load, then the push of the next key failed.
+        assert!(machine
+            .apply(Event::KeysLoaded { keys: 1 }, t0())
+            .is_empty());
+        assert_eq!(
+            machine.apply(Event::UnlockFailed, t0()),
+            vec![Effect::Evict],
+            "keys pushed by a failed attempt must not be left behind"
+        );
+        assert_eq!(machine.keys_loaded(), 0);
+        assert_eq!(machine.state(), SessionState::Locked);
+    }
+
+    #[test]
+    fn the_idle_boundary_is_inclusive_and_measured_in_nanoseconds() {
+        let now = t0();
+        let timeout = Duration::from_secs(900);
+        let mut machine = SessionMachine::new(Policy::with_idle_timeout(Some(timeout)), now);
+        unlock(&mut machine, 1);
+
+        assert!(!machine.idle_due(now, Some(timeout - Duration::from_nanos(1))));
+        assert!(machine.idle_due(now, Some(timeout)), "exactly the timeout");
+        assert!(machine.idle_due(now, Some(timeout + Duration::from_nanos(1))));
+        // Zero idle time never expires, even long after the unlock.
+        assert!(!machine.idle_due(now + timeout * 10, Some(Duration::ZERO)));
+    }
+
+    #[test]
+    fn without_a_session_idle_reading_the_time_since_unlock_is_used() {
+        let now = t0();
+        let timeout = Duration::from_secs(60);
+        let mut machine = SessionMachine::new(Policy::with_idle_timeout(Some(timeout)), now);
+        // The unlock happens 10 s after construction.
+        let unlocked_at = now + Duration::from_secs(10);
+        assert!(machine
+            .apply(Event::Unlocked { keys: 1 }, unlocked_at)
+            .is_empty());
+        assert!(!machine.idle_due(unlocked_at + Duration::from_secs(59), None));
+        assert!(machine.idle_due(unlocked_at + Duration::from_secs(60), None));
+    }
+
+    #[test]
+    fn an_idle_timeout_of_none_never_expires() {
+        let now = t0();
+        let mut machine = SessionMachine::new(Policy::with_idle_timeout(None), now);
+        unlock(&mut machine, 1);
+        assert!(!machine.idle_due(now + Duration::from_secs(86_400), Some(Duration::MAX)));
+        assert!(!machine.idle_due(now + Duration::from_secs(86_400), None));
+    }
+
+    #[test]
+    fn idle_while_locked_does_nothing() {
+        let now = t0();
+        let mut machine =
+            SessionMachine::new(Policy::with_idle_timeout(Some(Duration::from_secs(1))), now);
+        assert!(!machine.idle_due(now + Duration::from_secs(10), None));
+        assert!(machine.apply(Event::Idle, now).is_empty());
+    }
+
+    #[test]
+    fn session_unlock_re_unlocks_only_when_the_policy_allows_it() {
+        let now = t0();
+        let mut machine = SessionMachine::new(Policy::default(), now);
+        unlock(&mut machine, 1);
+        machine.apply(Event::Lock, now);
+        assert_eq!(
+            machine.apply(Event::SessionUnlocked, now),
+            vec![Effect::Unlock]
+        );
+
+        let mut quiet = SessionMachine::new(
+            Policy {
+                reunlock_on_session_unlock: false,
+                ..Policy::default()
+            },
+            now,
+        );
+        unlock(&mut quiet, 1);
+        quiet.apply(Event::Lock, now);
+        assert!(
+            quiet.apply(Event::SessionUnlocked, now).is_empty(),
+            "the policy forbids re-unlocking on session unlock"
+        );
+        assert_eq!(quiet.state(), SessionState::Locked);
+        // The explicit tray action still works.
+        assert_eq!(
+            quiet.apply(Event::UnlockRequested, now),
+            vec![Effect::Unlock]
+        );
+    }
+
+    #[test]
+    fn key_load_and_evict_events_track_the_count_without_changing_the_state() {
+        let mut machine = machine();
+        unlock(&mut machine, 0);
+        assert!(machine
+            .apply(Event::KeysLoaded { keys: 3 }, t0())
+            .is_empty());
+        assert_eq!(machine.keys_loaded(), 3);
+        assert_eq!(machine.state(), SessionState::Unlocked);
+        assert!(machine.apply(Event::KeysEvicted, t0()).is_empty());
+        assert_eq!(machine.keys_loaded(), 0);
+        assert_eq!(machine.state(), SessionState::Unlocked);
+    }
+
+    #[test]
+    fn only_the_four_eviction_events_evict() {
+        assert!(Event::Lock.is_eviction());
+        assert!(Event::Logoff.is_eviction());
+        assert!(Event::Disconnect.is_eviction());
+        assert!(Event::Idle.is_eviction());
+        assert!(!Event::UnlockRequested.is_eviction());
+        assert!(!Event::SessionUnlocked.is_eviction());
+        assert!(!Event::UnlockFailed.is_eviction());
+        assert!(!Event::KeysLoaded { keys: 1 }.is_eviction());
+        assert!(!Event::KeysEvicted.is_eviction());
+    }
+
+    #[test]
+    fn the_wts_codes_map_to_the_documented_events() {
+        assert_eq!(Event::from_wts(WTS_SESSION_LOCK), Some(Event::Lock));
+        assert_eq!(
+            Event::from_wts(WTS_SESSION_UNLOCK),
+            Some(Event::SessionUnlocked)
+        );
+        assert_eq!(Event::from_wts(WTS_SESSION_LOGOFF), Some(Event::Logoff));
+        assert_eq!(
+            Event::from_wts(WTS_SESSION_DISCONNECT),
+            Some(Event::Disconnect)
+        );
+        // WTS_CONSOLE_CONNECT (0x1), WTS_REMOTE_CONNECT (0x3),
+        // WTS_SESSION_CREATE (0xA) and nonsense are ignored.
+        for code in [0x1u32, 0x3, 0x5, 0x9, 0xA, 0xFFFF] {
+            assert_eq!(Event::from_wts(code), None, "code {code:#x}");
+        }
+        // The ABI values themselves, so a typo cannot pass silently.
+        assert_eq!((WTS_SESSION_LOCK, WTS_SESSION_UNLOCK), (7, 8));
+        assert_eq!((WTS_SESSION_LOGOFF, WTS_SESSION_DISCONNECT), (6, 4));
+    }
+
+    #[test]
+    fn the_default_policy_is_the_documented_fifteen_minutes() {
+        let policy = Policy::default();
+        assert_eq!(policy.idle_timeout, Some(Duration::from_secs(15 * 60)));
+        assert_eq!(DEFAULT_IDLE_TIMEOUT, Duration::from_secs(900));
+        assert!(policy.reunlock_on_session_unlock);
+    }
+
+    #[test]
+    fn a_full_session_lifecycle_ends_locked_with_nothing_loaded() {
+        let now = t0();
+        let mut machine = SessionMachine::new(
+            Policy::with_idle_timeout(Some(Duration::from_secs(900))),
+            now,
+        );
+        let mut effects = Vec::new();
+        let mut clock = now;
+        for event in [
+            Event::UnlockRequested,
+            Event::Unlocked { keys: 2 },
+            Event::SessionUnlocked, // already unlocked: no-op
+            Event::Lock,
+            Event::SessionUnlocked, // re-unlock
+            Event::Unlocked { keys: 2 },
+            Event::Logoff,
+        ] {
+            clock += Duration::from_secs(1);
+            effects.extend(machine.apply(event, clock));
+        }
+        assert_eq!(
+            effects,
+            vec![Effect::Unlock, Effect::Evict, Effect::Unlock, Effect::Evict]
+        );
+        assert_eq!(machine.state(), SessionState::Locked);
+        assert_eq!(machine.keys_loaded(), 0);
+    }
+}

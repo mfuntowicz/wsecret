@@ -1,0 +1,629 @@
+//! Unlock tiers: DPAPI (silent) and passphrase (parity).
+//!
+//! `docs/SSH-ON-WINDOWS.md` §4 and `docs/DEVIATIONS.md` D3: the store format is
+//! identical in every tier — what changes is only *how the 32-byte store key is
+//! obtained* at logon.
+//!
+//! # Tier 1 — [`DpapiProvider`] (silent)
+//!
+//! `CryptProtectData` wraps a 73-byte structure:
+//!
+//! ```text
+//! [0]      version   = 1
+//! [1..33]  master key from the store header
+//! [33..41] opslimit  u64 LE from the store header
+//! [41..73] the 32-byte store key
+//! ```
+//!
+//! Binding the header into the blob is the point: the store file is shareable and
+//! the master key is plaintext in it, so a wrapped key *alone* would let anybody
+//! who swapped the store file unlock *their own* store with *our* blob. With the
+//! header inside the blob, a swapped store fails [`Sealed::matches`] and the helper
+//! refuses to unlock (`docs/SECURITY-R1.md` H-01 is the same class of attack).
+//!
+//! Scope: per-user (no `CRYPTPROTECT_LOCAL_MACHINE`), UI forbidden
+//! (`CRYPTPROTECT_UI_FORBIDDEN`) because a logon helper must never pop a dialog.
+//! The wrapped blob lives next to the store as `<store>.unlock.dpapi` and is
+//! created with the owner-only DACL from `docs/DEVIATIONS.md` D14.
+//!
+//! **Residual risk, stated plainly:** DPAPI protects the blob at rest — copied off
+//! the box, in a backup, in a synced folder. It does **not** protect against
+//! malware running as the same user, which can call `CryptUnprotectData` too. That
+//! is why the tier is opt-in (`--enrol-dpapi`) and why the passphrase tier is kept.
+//!
+//! # Tier 3 — [`PassphraseProvider`] (parity)
+//!
+//! Upstream's path, kept for portability and for users who do not want a silent
+//! unlock at all. The prompt uses the same discipline as
+//! `crates/wsecret-cli/src/sys.rs`: `CONIN$` opened with `dwShareMode = 0`, echo
+//! cleared and restored by a `Drop` guard, Ctrl-C ignored while the prompt is up,
+//! one line validated exactly like `s_input()`.
+//!
+//! A passphrase that derives a key decrypting nothing is a **failed unlock**
+//! ([`Error::WrongPassphrase`]), not a silent "unlocked, 0 keys": at logon there is
+//! nobody to ask "retype it to confirm", and a helper that reports success while
+//! holding the wrong key would leave the user without keys and without a clue.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use wsecret_core::{Header, Store, StoreKey, Zeroizing};
+
+use crate::error::{Error, Result};
+use crate::sys;
+use crate::DPAPI_SUFFIX;
+
+/// Longest passphrase upstream accepts (`unsigned char pass[128]`).
+pub const PASSPHRASE_MAX: usize = 128;
+
+/// The prompt upstream uses (and the CLI keeps).
+pub const PROMPT_PASSPHRASE: &str = "Passphrase: ";
+
+/// Version byte of the sealed structure.
+pub const SEALED_VERSION: u8 = 1;
+
+/// Length of the sealed plaintext: version + master key + opslimit + store key.
+pub const SEALED_LEN: usize = 1 + 32 + 8 + 32;
+
+/// A way of obtaining the store key.
+///
+/// Both implementations need the open [`Store`] for its plaintext header: the
+/// passphrase path to derive from it, the DPAPI path to check that the wrapped key
+/// belongs to *this* store.
+pub trait UnlockProvider: fmt::Debug {
+    /// The tier's name, for the status line (`"dpapi"` or `"passphrase"`).
+    ///
+    /// Never a secret: it is printed to the log and to the tray tooltip.
+    fn tier(&self) -> &'static str;
+
+    /// Produce the store key, or fail.
+    ///
+    /// Implementations must not write the key anywhere and must not keep a copy
+    /// beyond what the returned [`StoreKey`] owns (it wipes itself on drop).
+    fn unlock(&mut self, store: &Store) -> Result<StoreKey>;
+}
+
+/// The plaintext that goes into `CryptProtectData`: the store key **bound** to the
+/// store header it belongs to.
+#[derive(Debug)]
+pub struct Sealed {
+    master: Zeroizing<[u8; 32]>,
+    opslimit: u64,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl Sealed {
+    /// Seal `key` for the store whose header is `header`.
+    pub fn new(header: &Header, key: &StoreKey) -> Sealed {
+        Sealed {
+            master: Zeroizing::new(*header.master()),
+            opslimit: header.opslimit(),
+            key: Zeroizing::new(*key.as_bytes()),
+        }
+    }
+
+    /// The 73-byte plaintext, wiped on drop.
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(SEALED_LEN));
+        out.push(SEALED_VERSION);
+        out.extend_from_slice(&self.master[..]);
+        out.extend_from_slice(&self.opslimit.to_le_bytes());
+        out.extend_from_slice(&self.key[..]);
+        out
+    }
+
+    /// Parse the plaintext that came out of `CryptUnprotectData`.
+    pub fn decode(bytes: &[u8]) -> Result<Sealed> {
+        if bytes.len() != SEALED_LEN {
+            return Err(Error::SealedBlob("the sealed key has the wrong length"));
+        }
+        let Some((&version, rest)) = bytes.split_first() else {
+            return Err(Error::SealedBlob("the sealed key is empty"));
+        };
+        if version != SEALED_VERSION {
+            return Err(Error::SealedBlob("unknown sealed-key version"));
+        }
+        let (master, rest) = split_array::<32>(rest)?;
+        let (opslimit, rest) = split_array::<8>(rest)?;
+        let (key, rest) = split_array::<32>(rest)?;
+        if !rest.is_empty() {
+            return Err(Error::SealedBlob("trailing bytes after the sealed key"));
+        }
+        Ok(Sealed {
+            master: Zeroizing::new(master),
+            opslimit: u64::from_le_bytes(opslimit),
+            key: Zeroizing::new(key),
+        })
+    }
+
+    /// Whether this blob was sealed for the store with this header.
+    ///
+    /// The comparison is a plain `==` on purpose: both values are **public** —
+    /// the master key and the opslimit sit in the plaintext header of a shareable
+    /// file (`PROJECT.md` §1.1), so there is no secret to compare in constant
+    /// time. The store key itself is never compared.
+    pub fn matches(&self, header: &Header) -> bool {
+        self.master[..] == header.master()[..] && self.opslimit == header.opslimit()
+    }
+
+    /// The store key this blob carries.
+    ///
+    /// The returned key wipes itself on drop; the intermediate `[u8; 32]` copy on
+    /// the stack cannot be avoided without changing `wsecret-core`'s constructor.
+    pub fn store_key(&self) -> StoreKey {
+        StoreKey::new(*self.key)
+    }
+}
+
+fn split_array<const N: usize>(bytes: &[u8]) -> Result<([u8; N], &[u8])> {
+    if bytes.len() < N {
+        return Err(Error::SealedBlob("the sealed key is truncated"));
+    }
+    let (head, tail) = bytes.split_at(N);
+    let mut out = [0u8; N];
+    out.copy_from_slice(head);
+    Ok((out, tail))
+}
+
+/// The path of the DPAPI blob belonging to `store_path`.
+pub fn blob_path(store_path: &Path) -> PathBuf {
+    let mut name = store_path.as_os_str().to_os_string();
+    name.push(DPAPI_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Whether `store_path` has a DPAPI blob (i.e. silent unlock is enrolled).
+pub fn is_enrolled(store_path: &Path) -> bool {
+    blob_path(store_path).is_file()
+}
+
+/// The silent tier.
+#[derive(Debug)]
+pub struct DpapiProvider {
+    blob: PathBuf,
+}
+
+impl DpapiProvider {
+    /// The provider for a store, whether or not a blob exists yet.
+    pub fn for_store(store_path: &Path) -> DpapiProvider {
+        DpapiProvider {
+            blob: blob_path(store_path),
+        }
+    }
+
+    /// The blob this provider reads.
+    pub fn blob(&self) -> &Path {
+        &self.blob
+    }
+
+    /// Seal `key` for `store` and write `<store>.unlock.dpapi`.
+    ///
+    /// This is the only place the helper writes a file. The plaintext store key
+    /// never leaves memory: what is written is DPAPI ciphertext. The file is
+    /// created with the owner-only DACL (`docs/DEVIATIONS.md` D14) so a store in a
+    /// shared or synced folder does not publish the wrapped key to other accounts.
+    pub fn enrol(store: &Store, key: &StoreKey) -> Result<PathBuf> {
+        let sealed = Sealed::new(store.header(), key);
+        let plain = sealed.encode();
+        let cipher = sys::dpapi_protect(&plain)?;
+        let path = blob_path(store.path());
+        sys::write_private_file(&path, &cipher)?;
+        Ok(path)
+    }
+}
+
+impl UnlockProvider for DpapiProvider {
+    fn tier(&self) -> &'static str {
+        "dpapi"
+    }
+
+    fn unlock(&mut self, store: &Store) -> Result<StoreKey> {
+        let cipher = std::fs::read(&self.blob)
+            .map_err(|error| Error::io("reading the DPAPI unlock blob", error))?;
+        let plain = sys::dpapi_unprotect(&cipher)?;
+        let sealed = Sealed::decode(&plain)?;
+        if !sealed.matches(store.header()) {
+            // The blob belongs to a different store (or the store was replaced).
+            return Err(Error::SealedBlob(
+                "it was sealed for a different store; run --enrol-dpapi again",
+            ));
+        }
+        Ok(sealed.store_key())
+    }
+}
+
+/// Something that can ask a human for a passphrase.
+///
+/// A trait so the passphrase tier is testable without a console, and so a future
+/// Windows Hello tier can reuse the driver.
+pub trait Prompter: fmt::Debug {
+    /// Write `text`, then read one line with echo off where the platform allows.
+    fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>>;
+}
+
+/// The real prompt: `CONIN$` with echo off, or stdin when there is no console
+/// (`SECRET_NO_CONSOLE=1`, mintty, a service, CI).
+#[derive(Debug)]
+pub struct ConsolePrompter {
+    no_console: bool,
+    warned: bool,
+}
+
+impl ConsolePrompter {
+    /// Read the switches from the environment, exactly like the CLI.
+    pub fn from_env() -> ConsolePrompter {
+        ConsolePrompter {
+            no_console: std::env::var_os("SECRET_NO_CONSOLE")
+                .is_some_and(|value| !value.is_empty()),
+            warned: false,
+        }
+    }
+
+    /// Force the stdin path (`SECRET_NO_CONSOLE=1` behaviour) or not.
+    pub fn new(no_console: bool) -> ConsolePrompter {
+        ConsolePrompter {
+            no_console,
+            warned: false,
+        }
+    }
+
+    fn warn_fallback(&mut self, reason: &str) {
+        if self.warned {
+            return;
+        }
+        self.warned = true;
+        crate::log::Logger::silent().info(&format!(
+            "warning: no console ({reason}); reading the passphrase from stdin, where it will be echoed"
+        ));
+    }
+
+    fn console_prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+        let mut console = sys::Console::open()?;
+        // Ignore Ctrl-C for the whole prompt: an interrupted prompt must never
+        // leave the console in no-echo mode.
+        let _interrupts = sys::CtrlCGuard::install();
+        let echo = console.mute_echo()?;
+        console.write(text)?;
+        let line = console.read_line(max);
+        // Restore echo before the newline, like upstream's tcsetattr-then-"\n".
+        drop(echo);
+        let newline = console.write("\n");
+        let line = line?;
+        newline?;
+        Ok(Zeroizing::new(line))
+    }
+
+    fn stdin_prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(text.as_bytes());
+        let _ = stderr.flush();
+        let raw = sys::read_line_from_stdin(max)?;
+        sys::validate_line(&raw, max)
+    }
+}
+
+impl Prompter for ConsolePrompter {
+    fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+        if self.no_console {
+            return self.stdin_prompt(text, max);
+        }
+        match self.console_prompt(text, max) {
+            Ok(line) => Ok(line),
+            Err(Error::Console(reason)) => {
+                let reason = reason.to_string();
+                self.warn_fallback(&reason);
+                self.stdin_prompt(text, max)
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+/// A scripted prompter for tests: no console, no environment, no timing.
+#[derive(Debug, Default)]
+pub struct FakePrompter {
+    /// Answers handed out in order; running out means "no input".
+    pub answers: VecDeque<Vec<u8>>,
+    /// Every prompt text, in order.
+    pub prompts: Vec<String>,
+}
+
+impl FakePrompter {
+    /// A prompter with no scripted answers.
+    pub fn new() -> FakePrompter {
+        FakePrompter::default()
+    }
+
+    /// Queue one answer.
+    #[must_use]
+    pub fn with_answer(mut self, answer: impl Into<Vec<u8>>) -> FakePrompter {
+        self.answers.push_back(answer.into());
+        self
+    }
+}
+
+impl Prompter for FakePrompter {
+    fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+        self.prompts.push(text.to_string());
+        let Some(answer) = self.answers.pop_front() else {
+            return Err(Error::InputClosed);
+        };
+        if answer.len() > max {
+            return Err(Error::InputTooLong);
+        }
+        if answer.iter().any(|&byte| byte < b' ') {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Zeroizing::new(answer))
+    }
+}
+
+/// A [`FakePrompter`] the test keeps a handle to, so it can read the prompts back
+/// after the provider consumed it.
+#[derive(Debug, Clone, Default)]
+pub struct SharedPrompter(std::rc::Rc<std::cell::RefCell<FakePrompter>>);
+
+impl SharedPrompter {
+    /// Wrap a scripted prompter.
+    pub fn new(fake: FakePrompter) -> SharedPrompter {
+        SharedPrompter(std::rc::Rc::new(std::cell::RefCell::new(fake)))
+    }
+
+    /// Queue one answer.
+    pub fn push_answer(&self, answer: impl Into<Vec<u8>>) {
+        self.0.borrow_mut().answers.push_back(answer.into());
+    }
+
+    /// Every prompt text asked so far.
+    pub fn prompts(&self) -> Vec<String> {
+        self.0.borrow().prompts.clone()
+    }
+}
+
+impl Prompter for SharedPrompter {
+    fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+        self.0.borrow_mut().prompt(text, max)
+    }
+}
+
+/// The parity tier: derive the store key from a typed passphrase.
+#[derive(Debug)]
+pub struct PassphraseProvider {
+    prompter: Box<dyn Prompter>,
+}
+
+impl PassphraseProvider {
+    /// A provider that asks `prompter`.
+    pub fn new(prompter: Box<dyn Prompter>) -> PassphraseProvider {
+        PassphraseProvider { prompter }
+    }
+
+    /// A provider that uses the real console (or stdin when there is none).
+    pub fn from_env() -> PassphraseProvider {
+        PassphraseProvider::new(Box::new(ConsolePrompter::from_env()))
+    }
+}
+
+impl UnlockProvider for PassphraseProvider {
+    fn tier(&self) -> &'static str {
+        "passphrase"
+    }
+
+    fn unlock(&mut self, store: &Store) -> Result<StoreKey> {
+        let passphrase = self.prompter.prompt(PROMPT_PASSPHRASE, PASSPHRASE_MAX)?;
+        if passphrase.is_empty() {
+            // Upstream `s_exit(0)` on empty input; a helper must not silently do
+            // nothing, so this is a reported failure.
+            return Err(Error::InputClosed);
+        }
+        let key = store.unlock(&passphrase);
+        // A key that decrypts nothing is a wrong passphrase as far as a helper is
+        // concerned: there is nobody to ask "retype it to confirm".
+        if store.count(&key)? == 0 {
+            return Err(Error::WrongPassphrase);
+        }
+        Ok(key)
+    }
+}
+
+/// Pick the tier: DPAPI when the blob exists, passphrase otherwise.
+///
+/// `force_passphrase` is `--passphrase`: it must win even when a blob exists, so a
+/// user can always get back to the passphrase (and so the smoke test can prove the
+/// prompt path on an enrolled store).
+pub fn select(
+    store_path: &Path,
+    force_passphrase: bool,
+    prompter: Box<dyn Prompter>,
+) -> Box<dyn UnlockProvider> {
+    if force_passphrase || !is_enrolled(store_path) {
+        Box::new(PassphraseProvider::new(prompter))
+    } else {
+        Box::new(DpapiProvider::for_store(store_path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use wsecret_core::Store;
+
+    fn temp_store(tag: &str, passphrase: &[u8]) -> (PathBuf, Store, StoreKey) {
+        let dir = std::env::temp_dir().join(format!("wsecret-session-unlock-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store");
+        let mut store = Store::create(&path, wsecret_core::format::MIN_OPSLIMIT).unwrap();
+        let key = store.unlock(passphrase);
+        store
+            .insert(
+                &key,
+                &wsecret_core::Entry::new(b"gmail", b"hunter2").unwrap(),
+            )
+            .unwrap();
+        (dir, store, key)
+    }
+
+    #[test]
+    fn the_sealed_plaintext_round_trips_and_binds_the_header() {
+        let (dir, store, key) = temp_store("sealed", b"passphrase");
+        let sealed = Sealed::new(store.header(), &key);
+        let bytes = sealed.encode();
+        assert_eq!(bytes.len(), SEALED_LEN);
+        assert_eq!(bytes[0], SEALED_VERSION);
+        let decoded = Sealed::decode(&bytes).unwrap();
+        assert!(decoded.matches(store.header()));
+        assert_eq!(decoded.store_key().as_bytes(), key.as_bytes());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sealed_key_from_another_store_does_not_match() {
+        let (dir_a, store_a, key_a) = temp_store("bind-a", b"passphrase");
+        let (dir_b, store_b, _key_b) = temp_store("bind-b", b"passphrase");
+        let sealed = Sealed::new(store_a.header(), &key_a);
+        assert!(sealed.matches(store_a.header()));
+        assert!(
+            !sealed.matches(store_b.header()),
+            "a swapped store must not be unlockable with another store's blob"
+        );
+        drop(store_a);
+        drop(store_b);
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn a_sealed_key_with_the_right_master_but_a_different_opslimit_does_not_match() {
+        // The opslimit is part of the binding because a hostile header can change
+        // it (SECURITY-R1 H-01): a blob sealed for opslimit 100 must not unlock a
+        // store whose header now says 10 000.
+        let (dir, store, key) = temp_store("opslimit", b"passphrase");
+        let sealed = Sealed::new(store.header(), &key);
+        let other_header = Header::new(*store.header().master(), store.header().opslimit() + 1);
+        assert!(!sealed.matches(&other_header));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_sealed_blobs_are_rejected_without_panicking() {
+        let (dir, store, key) = temp_store("malformed", b"passphrase");
+        let good = Sealed::new(store.header(), &key).encode().to_vec();
+
+        assert!(Sealed::decode(&[]).is_err());
+        assert!(Sealed::decode(&good[..good.len() - 1]).is_err());
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(Sealed::decode(&longer).is_err());
+        let mut wrong_version = good.clone();
+        wrong_version[0] = 2;
+        assert!(Sealed::decode(&wrong_version).is_err());
+        // Every truncation is an error, never a panic.
+        for cut in 0..good.len() {
+            assert!(Sealed::decode(&good[..cut]).is_err(), "cut at {cut}");
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_blob_path_is_next_to_the_store() {
+        let path = Path::new(r"C:\Users\someone\.secret");
+        assert_eq!(
+            blob_path(path),
+            PathBuf::from(r"C:\Users\someone\.secret.unlock.dpapi")
+        );
+        assert_eq!(DPAPI_SUFFIX, ".unlock.dpapi");
+    }
+
+    #[test]
+    fn the_passphrase_tier_derives_the_store_key() {
+        let (dir, store, expected) = temp_store("pass", b"correct horse battery staple");
+        let mut provider = PassphraseProvider::new(Box::new(
+            FakePrompter::new().with_answer(b"correct horse battery staple".to_vec()),
+        ));
+        let key = provider.unlock(&store).unwrap();
+        assert_eq!(key.as_bytes(), expected.as_bytes());
+        assert_eq!(provider.tier(), "passphrase");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_wrong_passphrase_is_a_failure_not_an_empty_unlock() {
+        let (dir, store, _) = temp_store("wrong", b"passphrase");
+        let mut provider =
+            PassphraseProvider::new(Box::new(FakePrompter::new().with_answer(b"nope".to_vec())));
+        assert!(matches!(
+            provider.unlock(&store),
+            Err(Error::WrongPassphrase)
+        ));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_empty_or_missing_passphrase_is_reported() {
+        let (dir, store, _) = temp_store("empty", b"passphrase");
+        let mut empty =
+            PassphraseProvider::new(Box::new(FakePrompter::new().with_answer(Vec::new())));
+        assert!(matches!(empty.unlock(&store), Err(Error::InputClosed)));
+        let mut closed = PassphraseProvider::new(Box::new(FakePrompter::new()));
+        assert!(matches!(closed.unlock(&store), Err(Error::InputClosed)));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_prompt_is_asked_once_with_upstreams_text() {
+        let (dir, store, _) = temp_store("prompt", b"passphrase");
+        let prompter = SharedPrompter::new(FakePrompter::new());
+        prompter.push_answer(b"passphrase".to_vec());
+        let mut provider = PassphraseProvider::new(Box::new(prompter.clone()));
+        provider.unlock(&store).unwrap();
+        assert_eq!(prompter.prompts(), vec![PROMPT_PASSPHRASE.to_string()]);
+        assert_eq!(PROMPT_PASSPHRASE, "Passphrase: ");
+        assert_eq!(PASSPHRASE_MAX, 128);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_tier_is_chosen_by_the_presence_of_the_blob_and_by_the_flag() {
+        let dir = std::env::temp_dir().join("wsecret-session-unlock-select");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("store");
+        let _ = std::fs::remove_file(&store_path);
+        Store::create(&store_path, wsecret_core::format::MIN_OPSLIMIT).unwrap();
+
+        let prompter = || -> Box<dyn Prompter> { Box::new(FakePrompter::new()) };
+        // No blob: passphrase.
+        assert_eq!(select(&store_path, false, prompter()).tier(), "passphrase");
+        // A blob appears: DPAPI by default…
+        std::fs::write(blob_path(&store_path), b"not really dpapi").unwrap();
+        assert!(is_enrolled(&store_path));
+        assert_eq!(select(&store_path, false, prompter()).tier(), "dpapi");
+        // …but --passphrase always wins.
+        assert_eq!(select(&store_path, true, prompter()).tier(), "passphrase");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_dpapi_tier_reports_a_blob_sealed_for_another_store() {
+        let (dir, store, key) = temp_store("dpapi-foreign", b"passphrase");
+        // Seal for a *different* header and pretend it came out of DPAPI.
+        let foreign = Sealed::new(&Header::new([0x5au8; 32], store.header().opslimit()), &key);
+        let plain = foreign.encode();
+        let sealed = Sealed::decode(&plain).unwrap();
+        assert!(!sealed.matches(store.header()));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

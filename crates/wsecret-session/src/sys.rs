@@ -1,0 +1,1909 @@
+//! The Win32 layer — the only module in this crate that uses `unsafe`.
+//!
+//! `docs/DEVIATIONS.md` D9 allows `unsafe` here and nowhere else: the crate root is
+//! `#![deny(unsafe_code)]` and this module carries the single `#[allow(unsafe_code)]`.
+//! Every `unsafe` block has a `// SAFETY:` comment naming the invariant it relies
+//! on, and every declaration is hand-written (`extern "system"`, no `windows`
+//! crate — `PROJECT.md` §2.1 / D8).
+//!
+//! | what | why it cannot be `std` |
+//! |---|---|
+//! | `CryptProtectData` / `CryptUnprotectData` | the DPAPI unlock tier |
+//! | `CreateFileW` + a security descriptor | the owner-only DACL on the unlock blob (D14) |
+//! | `CONIN$` / `GetConsoleMode` / `ReadConsoleW` | the passphrase prompt with echo off |
+//! | `CreateMutexW` | single instance |
+//! | `CreateWindowExW` + `WTSRegisterSessionNotification` | session lock/logoff/disconnect |
+//! | `Shell_NotifyIconW` + `TrackPopupMenu` | the tray icon and its menu |
+//! | `RegSetValueExW` | the `HKCU\…\Run` autostart value |
+//! | `GetLastInputInfo` | the idle timeout |
+//!
+//! Off Windows the same API exists and reports
+//! [`Error::Unsupported`](crate::Error::Unsupported), so the crate still compiles
+//! and the pure modules stay testable (`PROJECT.md` §6).
+
+use std::path::Path;
+use std::time::Duration;
+
+use wsecret_core::Zeroizing;
+
+use crate::error::Result;
+use crate::machine::Event;
+use crate::tray::TrayStatus;
+
+/// What the tray window tells the helper.
+///
+/// Implemented by [`crate::helper::TrayApp`]; the window procedure owns a
+/// `Box<dyn WindowEvents>` and calls these. None of them return a `Result`: a
+/// window procedure has nowhere to put an error, so implementations log instead.
+pub trait WindowEvents: std::fmt::Debug {
+    /// Called once, immediately after the window exists, with its raw handle.
+    ///
+    /// The helper uses it to build the [`TrayNotifier`] it will later talk to.
+    fn attach(&mut self, hwnd: isize);
+
+    /// The state to show in the tooltip and the menu's status line.
+    fn status(&self) -> TrayStatus;
+
+    /// Whether the autostart value is currently installed.
+    fn autostart(&self) -> bool;
+
+    /// A `WM_WTSSESSION_CHANGE` we understand.
+    fn on_session_event(&mut self, event: Event);
+
+    /// A menu command (one of the `MENU_*` ids).
+    fn on_command(&mut self, id: u32);
+
+    /// The idle-check timer fired.
+    fn on_timer(&mut self);
+
+    /// Something the user should know that is not a state change (a tray icon
+    /// that could not be added, say). Never a secret.
+    fn on_warning(&mut self, text: &str);
+
+    /// The window is going away: evict and stop.
+    fn on_destroy(&mut self);
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{Duration, Event, Path, Result, TrayStatus, WindowEvents, Zeroizing};
+    use crate::error::Error;
+    use crate::machine::{
+        WTS_SESSION_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+    };
+    use crate::notifier::Notifier;
+    use crate::tray::{
+        menu_items, MenuItem, IDLE_TICK_MS, TIMER_IDLE, TRAY_ICON_ID, WM_APP_STATUS, WM_APP_TRAY,
+        WM_TIMER, WM_WTSSESSION_CHANGE,
+    };
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::path::PathBuf;
+    use std::ptr;
+
+    /// An opaque Win32 handle (`HWND`, `HANDLE`, `HKEY`, `HICON`, `HMENU`).
+    type Handle = *mut c_void;
+
+    const NULL: Handle = ptr::null_mut();
+    const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
+
+    // ---- constants (from the Windows SDK headers) --------------------------
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+    const ERROR_SHARING_VIOLATION: u32 = 32;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    /// `ERROR_FILE_NOT_FOUND` as the `LSTATUS` (i32) the registry functions return.
+    const ERROR_FILE_NOT_FOUND_STATUS: i32 = 2;
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+
+    /// `D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)` — the owner-only descriptor from
+    /// `docs/DEVIATIONS.md` D14: the creating user, `SYSTEM` and `Administrators`,
+    /// and no inheritance from a shared or synced directory.
+    const PRIVATE_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+
+    const GWLP_USERDATA: i32 = -21;
+    const HWND_MESSAGE: Handle = -3isize as Handle;
+
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+
+    /// `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` / `CTRL_CLOSE_EVENT`.
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const WM_NULL: u32 = 0x0000;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONUP: u32 = 0x0205;
+
+    const MF_STRING: u32 = 0x0000;
+    const MF_SEPARATOR: u32 = 0x0800;
+    const MF_GRAYED: u32 = 0x0001;
+    const MF_CHECKED: u32 = 0x0008;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_RETURNCMD: u32 = 0x0100;
+
+    const NIM_ADD: u32 = 0;
+    const NIM_MODIFY: u32 = 1;
+    const NIM_DELETE: u32 = 2;
+    const NIF_MESSAGE: u32 = 0x1;
+    const NIF_ICON: u32 = 0x2;
+    const NIF_TIP: u32 = 0x4;
+
+    /// `IDI_APPLICATION` as `MAKEINTRESOURCE(32512)`.
+    const IDI_APPLICATION: usize = 32512;
+
+    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
+    const HKEY_CURRENT_USER: Handle = 0x8000_0001u32 as usize as Handle;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    // ---- imports -----------------------------------------------------------
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            attributes: *const SecurityAttributes,
+            disposition: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+        fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: Handle, mode: u32) -> i32;
+        fn ReadConsoleW(
+            handle: Handle,
+            buffer: *mut c_void,
+            length: u32,
+            read: *mut u32,
+            reserved: *mut c_void,
+        ) -> i32;
+        fn WriteConsoleW(
+            handle: Handle,
+            buffer: *const c_void,
+            length: u32,
+            written: *mut u32,
+            reserved: *mut c_void,
+        ) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+        fn CreateMutexW(attributes: *const c_void, owner: i32, name: *const u16) -> Handle;
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+        fn GetTickCount64() -> u64;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(class: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Handle,
+            menu: Handle,
+            instance: Handle,
+            param: *mut c_void,
+        ) -> Handle;
+        fn DestroyWindow(hwnd: Handle) -> i32;
+        fn DefWindowProcW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetMessageW(msg: *mut Msg, hwnd: Handle, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn PostQuitMessage(code: i32);
+        fn PostMessageW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn SetTimer(hwnd: Handle, id: usize, timeout: u32, callback: *const c_void) -> usize;
+        fn KillTimer(hwnd: Handle, id: usize) -> i32;
+        fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
+        fn CreatePopupMenu() -> Handle;
+        fn AppendMenuW(menu: Handle, flags: u32, item: usize, text: *const u16) -> i32;
+        fn DestroyMenu(menu: Handle) -> i32;
+        fn TrackPopupMenu(
+            menu: Handle,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: Handle,
+            rect: *const c_void,
+        ) -> i32;
+        fn SetForegroundWindow(hwnd: Handle) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowLongPtrW(hwnd: Handle, index: i32, value: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: Handle, index: i32) -> isize;
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowLongW(hwnd: Handle, index: i32, value: i32) -> i32;
+        fn GetWindowLongW(hwnd: Handle, index: i32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
+        fn ShellExecuteW(
+            hwnd: Handle,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            key: Handle,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            access: u32,
+            attributes: *const c_void,
+            result: *mut Handle,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            key: Handle,
+            sub_key: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut Handle,
+        ) -> i32;
+        fn RegSetValueExW(
+            key: Handle,
+            value: *const u16,
+            reserved: u32,
+            kind: u32,
+            data: *const u8,
+            length: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: Handle,
+            value: *const u16,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            length: *mut u32,
+        ) -> i32;
+        fn RegDeleteValueW(key: Handle, value: *const u16) -> i32;
+        fn RegCloseKey(key: Handle) -> i32;
+        fn GetFileSecurityW(
+            file_name: *const u16,
+            information: u32,
+            descriptor: *mut c_void,
+            length: u32,
+            length_needed: *mut u32,
+        ) -> i32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *mut c_void,
+            revision: u32,
+            information: u32,
+            text: *mut *mut u16,
+            text_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSRegisterSessionNotification(hwnd: Handle, flags: u32) -> i32;
+        fn WTSUnRegisterSessionNotification(hwnd: Handle) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    // ---- structures --------------------------------------------------------
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        descriptor: *const c_void,
+        inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Handle,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        point: Point,
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        window_proc: Option<unsafe extern "system" fn(Handle, u32, usize, isize) -> isize>,
+        class_extra: i32,
+        window_extra: i32,
+        instance: Handle,
+        icon: Handle,
+        cursor: Handle,
+        background: Handle,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct LastInputInfo {
+        cb_size: u32,
+        dw_time: u32,
+    }
+
+    /// `NOTIFYICONDATAW` (Vista+ layout). `cb_size` is set to
+    /// `size_of::<NotifyIconDataW>()`, which is what `Shell_NotifyIconW` expects.
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        hwnd: Handle,
+        id: u32,
+        flags: u32,
+        callback_message: u32,
+        icon: Handle,
+        tip: [u16; 128],
+        state: u32,
+        state_mask: u32,
+        info: [u16; 256],
+        timeout_or_version: u32,
+        info_title: [u16; 64],
+        info_flags: u32,
+        guid: [u8; 16],
+        balloon_icon: Handle,
+    }
+
+    impl NotifyIconDataW {
+        fn new(hwnd: Handle) -> NotifyIconDataW {
+            NotifyIconDataW {
+                cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+                hwnd,
+                id: TRAY_ICON_ID,
+                flags: 0,
+                callback_message: WM_APP_TRAY,
+                icon: NULL,
+                tip: [0; 128],
+                state: 0,
+                state_mask: 0,
+                info: [0; 256],
+                timeout_or_version: 0,
+                info_title: [0; 64],
+                info_flags: 0,
+                guid: [0; 16],
+                balloon_icon: NULL,
+            }
+        }
+
+        fn set_tip(&mut self, text: &str) {
+            let units: Vec<u16> = text.encode_utf16().take(self.tip.len() - 1).collect();
+            self.tip = [0; 128];
+            self.tip[..units.len()].copy_from_slice(&units);
+        }
+    }
+
+    // ---- helpers -----------------------------------------------------------
+
+    fn wide(text: &str) -> Vec<u16> {
+        let mut out: Vec<u16> = text.encode_utf16().collect();
+        out.push(0);
+        out
+    }
+
+    fn last_error(what: &'static str) -> Error {
+        Error::io(what, io::Error::last_os_error())
+    }
+
+    // ---- idle time ---------------------------------------------------------
+
+    /// How long the session has been idle, from `GetLastInputInfo`.
+    ///
+    /// `dwTime` is a 32-bit tick count that wraps every ~49.7 days, so the
+    /// difference is taken modulo 2^32 against the 64-bit tick counter.
+    pub fn session_idle() -> Option<Duration> {
+        let mut info = LastInputInfo {
+            cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+            dw_time: 0,
+        };
+        // SAFETY: `info` is a live, fully initialised LASTINPUTINFO whose `cb_size`
+        // field is set to its own size, which is what the API requires.
+        if unsafe { GetLastInputInfo(&mut info) } == 0 {
+            return None;
+        }
+        // SAFETY: no arguments; GetTickCount64 reads the system tick counter.
+        let ticks = unsafe { GetTickCount64() };
+        let elapsed = ticks.wrapping_sub(u64::from(info.dw_time)) & 0xFFFF_FFFF;
+        Some(Duration::from_millis(elapsed))
+    }
+
+    // ---- DPAPI -------------------------------------------------------------
+
+    /// Wrap `plain` with `CryptProtectData` for the current user.
+    ///
+    /// No `CRYPTPROTECT_LOCAL_MACHINE`: the blob must be unreadable by other
+    /// accounts, which is the whole point of the tier. `CRYPTPROTECT_UI_FORBIDDEN`
+    /// keeps a logon helper from ever showing a dialog.
+    pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
+        let length = u32::try_from(plain.len())
+            .map_err(|_| Error::io("wrapping the store key", io::Error::other("too long")))?;
+        let input = DataBlob {
+            cb_data: length,
+            pb_data: plain.as_ptr().cast_mut(),
+        };
+        let mut output = DataBlob::default();
+        // SAFETY: `input` describes the live `plain` slice for the duration of the
+        // call; `output` is a valid out-parameter that DPAPI fills with a buffer it
+        // allocated with LocalAlloc, which we copy out and LocalFree below.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("wrapping the store key with DPAPI"));
+        }
+        // SAFETY: on success DPAPI returned a buffer of `output.cb_data` bytes that
+        // we own; it is copied into a Vec and then released with LocalFree, which
+        // is the documented owner of that allocation.
+        let bytes = unsafe {
+            let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec()
+            };
+            LocalFree(output.pb_data.cast());
+            bytes
+        };
+        Ok(bytes)
+    }
+
+    /// Unwrap a blob produced by [`dpapi_protect`]; the plaintext is wiped on drop.
+    pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let length = u32::try_from(cipher.len())
+            .map_err(|_| Error::io("unwrapping the store key", io::Error::other("too long")))?;
+        let input = DataBlob {
+            cb_data: length,
+            pb_data: cipher.as_ptr().cast_mut(),
+        };
+        let mut output = DataBlob::default();
+        let mut description: *mut u16 = ptr::null_mut();
+        // SAFETY: `input` describes the live `cipher` slice; `output` and
+        // `description` are valid out-parameters. DPAPI allocates both with
+        // LocalAlloc; both are released below.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                &mut description,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("unwrapping the store key with DPAPI"));
+        }
+        // SAFETY: on success both out-parameters are either NULL or point at
+        // LocalAlloc'd buffers we own. The data is copied into a `Zeroizing` Vec
+        // and both allocations are released exactly once.
+        let plain = unsafe {
+            let plain = if output.pb_data.is_null() || output.cb_data == 0 {
+                Zeroizing::new(Vec::new())
+            } else {
+                Zeroizing::new(
+                    std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec(),
+                )
+            };
+            LocalFree(output.pb_data.cast());
+            if !description.is_null() {
+                LocalFree(description.cast());
+            }
+            plain
+        };
+        Ok(plain)
+    }
+
+    // ---- private file ------------------------------------------------------
+
+    /// Create `path` with the owner-only DACL and write `bytes` into it.
+    ///
+    /// The file is removed first so `CREATE_NEW` really creates it: a security
+    /// descriptor passed to `CreateFileW` is only applied when the file is created,
+    /// so an existing file could otherwise keep a looser DACL.
+    pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+        if path.exists() {
+            std::fs::remove_file(path)
+                .map_err(|error| Error::io("replacing the DPAPI unlock blob", error))?;
+        }
+        let name = wide(&path.to_string_lossy());
+        let sddl = wide(PRIVATE_SDDL);
+        let mut descriptor: *mut c_void = ptr::null_mut();
+        let mut size = 0u32;
+        // SAFETY: `sddl` is a NUL-terminated UTF-16 string and both out-parameters
+        // are valid; the returned descriptor is ours and released with LocalFree.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                &mut size,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("building the owner-only DACL"));
+        }
+        let attributes = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: descriptor.cast(),
+            inherit_handle: 0,
+        };
+        // SAFETY: `name` is NUL-terminated and outlives the call; `attributes`
+        // lives on the stack for the call and its descriptor is valid until it is
+        // freed below.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL,
+            )
+        };
+        // SAFETY: the descriptor came from a successful conversion and is not used
+        // again; LocalFree is its documented release.
+        unsafe {
+            LocalFree(descriptor);
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error("creating the DPAPI unlock blob"));
+        }
+        // SAFETY: `handle` is a valid, owned kernel handle and the `File` becomes
+        // its sole owner, so it is closed exactly once when `file` drops.
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+        use std::io::Write;
+        file.write_all(bytes)
+            .map_err(|error| Error::io("writing the DPAPI unlock blob", error))?;
+        file.sync_all()
+            .map_err(|error| Error::io("flushing the DPAPI unlock blob", error))
+    }
+
+    /// The DACL of `path` as SDDL.
+    ///
+    /// Used by the tests to prove that [`write_private_file`] really applied the
+    /// owner-only descriptor, and by any future audit path (`docs/DEVIATIONS.md`
+    /// D14).
+    pub fn file_dacl_sddl(path: &Path) -> Result<String> {
+        let name = wide(&path.to_string_lossy());
+        let mut needed = 0u32;
+        // SAFETY: a NULL buffer with length 0 asks for the required size only.
+        unsafe {
+            GetFileSecurityW(
+                name.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            return Err(last_error("reading the file's DACL"));
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        // SAFETY: `buffer` is `needed` bytes, exactly what the previous call asked
+        // for, and the descriptor is written into it.
+        let ok = unsafe {
+            GetFileSecurityW(
+                name.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("reading the file's DACL"));
+        }
+        let mut text: *mut u16 = ptr::null_mut();
+        let mut text_len = 0u32;
+        // SAFETY: `buffer` holds a valid security descriptor; both out-parameters
+        // are valid and the returned string is owned by us until LocalFree.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                buffer.as_mut_ptr().cast(),
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut text_len,
+            )
+        };
+        if ok == 0 || text.is_null() {
+            return Err(last_error("rendering the file's DACL"));
+        }
+        // SAFETY: on success the API returned a NUL-terminated UTF-16 string of
+        // `text_len` characters (terminator included) that we now own; it is copied
+        // out and then released with LocalFree.
+        let sddl = unsafe {
+            let slice = std::slice::from_raw_parts(text, text_len as usize);
+            let end = slice
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(slice.len());
+            let sddl = String::from_utf16_lossy(&slice[..end]);
+            LocalFree(text.cast());
+            sddl
+        };
+        Ok(sddl)
+    }
+
+    // ---- single instance ---------------------------------------------------
+
+    /// The single-instance mutex, held for the lifetime of the process.
+    #[derive(Debug)]
+    pub struct SingleInstance {
+        handle: Handle,
+    }
+
+    impl SingleInstance {
+        /// Create (and hold) the named mutex; [`Error::AlreadyRunning`] if another
+        /// process already holds it.
+        ///
+        /// The mutex is not *owned* (`bInitialOwner = FALSE`): holding the handle is
+        /// enough to keep the name alive, and a mutex we never wait on cannot be
+        /// abandoned.
+        pub fn acquire(name: &str) -> Result<SingleInstance> {
+            let wide_name = wide(name);
+            // SAFETY: `wide_name` is NUL-terminated and outlives the call; the
+            // remaining arguments are the documented ones for an unnamed-DACL
+            // mutex that we do not own.
+            let handle = unsafe { CreateMutexW(ptr::null(), 0, wide_name.as_ptr()) };
+            if handle == NULL {
+                return Err(last_error("creating the single-instance mutex"));
+            }
+            // SAFETY: no arguments; GetLastError reads this thread's last error,
+            // which CreateMutexW just set.
+            let error = unsafe { GetLastError() };
+            if error == ERROR_ALREADY_EXISTS {
+                // SAFETY: `handle` is a valid handle we own and will not use again.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(Error::AlreadyRunning);
+            }
+            Ok(SingleInstance { handle })
+        }
+    }
+
+    impl Drop for SingleInstance {
+        fn drop(&mut self) {
+            // SAFETY: `handle` came from CreateMutexW, is still open, and is not
+            // used again: Drop runs once.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    // ---- console -----------------------------------------------------------
+
+    /// An open console: `CONIN$` for input, `CONOUT$` for the prompt text.
+    ///
+    /// `dwShareMode = 0` is the documented prompt lock (`docs/WINDOWS-MAPPING.md`
+    /// §3.2); on Windows 11 build 28000 the console device ignores it (measured by
+    /// the CLI crate), so the retry loop is a best-effort serialisation, not a
+    /// guarantee.
+    #[derive(Debug)]
+    pub struct Console {
+        input: Handle,
+        output: Handle,
+    }
+
+    const CONIN: &str = "CONIN$";
+    const CONOUT: &str = "CONOUT$";
+    const LOCK_RETRY_INTERVAL_MS: u64 = 100;
+    const LOCK_RETRY_ATTEMPTS: u32 = 100;
+
+    impl Console {
+        /// Open the console, retrying while another prompt holds it.
+        pub fn open() -> Result<Console> {
+            let mut attempt = 0u32;
+            loop {
+                match open_console_once() {
+                    Ok(console) => return Ok(console),
+                    Err(Error::Io { source, .. })
+                        if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                            && attempt + 1 < LOCK_RETRY_ATTEMPTS =>
+                    {
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(LOCK_RETRY_INTERVAL_MS));
+                    }
+                    Err(Error::Io { source, .. })
+                        if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+                    {
+                        return Err(Error::Console("another prompt holds the console"));
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+
+        /// Write prompt text to the console (never to a redirected stdout).
+        pub fn write(&self, text: &str) -> Result<()> {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let mut done = 0usize;
+            while done < units.len() {
+                let chunk = &units[done..];
+                let mut written = 0u32;
+                // SAFETY: `chunk` is a live slice of `units` and `written` is a
+                // valid out-parameter; `self.output` came from a successful
+                // CreateFileW and is closed only in `Drop`.
+                let ok = unsafe {
+                    WriteConsoleW(
+                        self.output,
+                        chunk.as_ptr().cast(),
+                        chunk.len() as u32,
+                        &mut written,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(last_error("writing to the console"));
+                }
+                if written == 0 {
+                    return Err(Error::io(
+                        "writing to the console",
+                        io::Error::other("WriteConsoleW reported zero characters"),
+                    ));
+                }
+                done += written as usize;
+            }
+            Ok(())
+        }
+
+        /// Clear `ENABLE_ECHO_INPUT`; the returned guard restores the mode.
+        pub fn mute_echo(&self) -> Result<EchoGuard> {
+            let mut mode = 0u32;
+            // SAFETY: `self.input` is a live console handle and `mode` is a valid
+            // out-parameter.
+            if unsafe { GetConsoleMode(self.input, &mut mode) } == 0 {
+                return Err(last_error("reading the console mode"));
+            }
+            // SAFETY: same handle, and `mode` came from GetConsoleMode, so clearing
+            // one documented bit yields a mode the console accepts.
+            if unsafe { SetConsoleMode(self.input, mode & !ENABLE_ECHO_INPUT) } == 0 {
+                return Err(last_error("disabling console echo"));
+            }
+            Ok(EchoGuard {
+                handle: self.input,
+                mode,
+            })
+        }
+
+        /// Read one line (at most `max` UTF-16 units), including its CRLF.
+        pub fn read_line(&mut self, max: usize) -> Result<Vec<u8>> {
+            if max == 0 {
+                return Err(Error::InputTooLong);
+            }
+            let mut buffer = vec![0u16; max];
+            let mut read = 0u32;
+            // SAFETY: `buffer` is a live `max`-element allocation, `read` is a valid
+            // out-parameter and `self.input` is a live console handle.
+            let ok = unsafe {
+                ReadConsoleW(
+                    self.input,
+                    buffer.as_mut_ptr().cast(),
+                    max as u32,
+                    &mut read,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("reading from the console"));
+            }
+            let read = read as usize;
+            if read == 0 {
+                return Err(Error::InputClosed);
+            }
+            let units = buffer.get(..read).unwrap_or(&buffer[..]);
+            let text = String::from_utf16(units).map_err(|_| Error::InvalidInput)?;
+            Ok(text.into_bytes())
+        }
+    }
+
+    impl Drop for Console {
+        fn drop(&mut self) {
+            // SAFETY: both handles came from CreateFileW, are still open, and are
+            // not used again: Drop runs once.
+            unsafe {
+                CloseHandle(self.input);
+                CloseHandle(self.output);
+            }
+        }
+    }
+
+    fn open_console_once() -> Result<Console> {
+        let input = open_device(CONIN)?;
+        match open_device(CONOUT) {
+            Ok(output) => Ok(Console { input, output }),
+            Err(error) => {
+                // SAFETY: `input` was opened just above and is not stored anywhere.
+                unsafe {
+                    CloseHandle(input);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn open_device(name: &str) -> Result<Handle> {
+        let wide_name = wide(name);
+        // SAFETY: `wide_name` is NUL-terminated and outlives the call; the rest are
+        // the documented arguments for opening a console device (`dwShareMode = 0`,
+        // `OPEN_EXISTING`, no template, no security attributes).
+        let handle = unsafe {
+            CreateFileW(
+                wide_name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                NULL,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: no arguments; GetLastError reads this thread's error, which
+            // CreateFileW just set.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_SHARING_VIOLATION {
+                return Err(Error::io(
+                    "opening the console",
+                    io::Error::from_raw_os_error(code as i32),
+                ));
+            }
+            return Err(Error::Console("no console is attached to this process"));
+        }
+        Ok(handle)
+    }
+
+    /// Restores the console mode it found, on every exit path including a panic.
+    #[derive(Debug)]
+    pub struct EchoGuard {
+        handle: Handle,
+        mode: u32,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `handle` is a live console handle for as long as the guard
+            // lives (it is borrowed from the `Console` that created it) and `mode`
+            // came from GetConsoleMode.
+            unsafe {
+                SetConsoleMode(self.handle, self.mode);
+            }
+        }
+    }
+
+    /// Ignores Ctrl-C / Ctrl-Break while a prompt is on screen, so an interrupted
+    /// prompt can never leave the console in no-echo mode.
+    #[derive(Debug)]
+    pub struct CtrlCGuard {
+        installed: bool,
+    }
+
+    unsafe extern "system" fn ignore_control_event(_event: u32) -> i32 {
+        1
+    }
+
+    impl CtrlCGuard {
+        /// Install the handler for the lifetime of the guard.
+        pub fn install() -> CtrlCGuard {
+            // SAFETY: the handler has the documented `PHANDLER_ROUTINE` signature,
+            // is `extern "system"`, does nothing but return TRUE, and stays valid
+            // for the whole program (it is a function item, not a closure).
+            let ok = unsafe { SetConsoleCtrlHandler(Some(ignore_control_event), 1) };
+            CtrlCGuard { installed: ok != 0 }
+        }
+    }
+
+    impl Drop for CtrlCGuard {
+        fn drop(&mut self) {
+            if self.installed {
+                // SAFETY: mirrors the successful install above with `add = 0`.
+                unsafe {
+                    SetConsoleCtrlHandler(Some(ignore_control_event), 0);
+                }
+                self.installed = false;
+            }
+        }
+    }
+
+    // ---- tray window -------------------------------------------------------
+
+    const WINDOW_CLASS: &str = "wsecret-session-tray";
+
+    /// Everything the window procedure needs, stored in `GWLP_USERDATA`.
+    struct WindowContext {
+        events: Box<dyn WindowEvents>,
+        with_tray: bool,
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: Handle,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        // SAFETY: `hwnd` is the window this procedure was registered for. The
+        // pointer was stored by `run_window` and is cleared (by destroying the
+        // window) before the box is freed, so a non-null value is a live
+        // `WindowContext` for as long as the message loop runs.
+        let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowContext;
+        if context.is_null() {
+            // Messages that arrive before `run_window` stored the context.
+            // SAFETY: forwarding to the default handler with the arguments we were
+            // given is always valid.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        // SAFETY: see above — the pointer is live and uniquely borrowed by the
+        // message loop (single-threaded), so a `&mut` is exclusive.
+        let context = unsafe { &mut *context };
+        match msg {
+            WM_WTSSESSION_CHANGE => {
+                if let Some(event) = Event::from_wts(wparam as u32) {
+                    context.events.on_session_event(event);
+                }
+                0
+            }
+            WM_TIMER => {
+                if wparam == TIMER_IDLE {
+                    context.events.on_timer();
+                }
+                0
+            }
+            WM_APP_STATUS => {
+                refresh_tooltip(hwnd, context);
+                0
+            }
+            WM_APP_TRAY => {
+                // Legacy (pre-version-4) notification: lParam is the mouse message.
+                match (lparam as u32) & 0xFFFF {
+                    WM_LBUTTONUP | WM_RBUTTONUP => {
+                        let command = show_menu(hwnd, context);
+                        if command != 0 {
+                            context.events.on_command(command);
+                        }
+                    }
+                    WM_LBUTTONDBLCLK => context.events.on_command(crate::tray::MENU_OPEN_APP),
+                    _ => {}
+                }
+                0
+            }
+            WM_DESTROY => {
+                context.events.on_destroy();
+                // SAFETY: no arguments; ends the message loop started by
+                // `run_window`.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                0
+            }
+            // SAFETY: forwarding any message we do not handle to the default
+            // handler with the arguments we were given is always valid.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn refresh_tooltip(hwnd: Handle, context: &WindowContext) {
+        if !context.with_tray {
+            return;
+        }
+        let status = context.events.status();
+        let mut data = NotifyIconDataW::new(hwnd);
+        data.flags = NIF_TIP;
+        data.set_tip(&status.tooltip());
+        // SAFETY: `data` is a fully initialised NOTIFYICONDATAW whose `cb_size` is
+        // its own size and whose `hwnd` is the live window; NIM_MODIFY updates the
+        // icon that was added for this (hwnd, id) pair.
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    /// Build the context menu from the model and run it; returns the chosen id.
+    fn show_menu(hwnd: Handle, context: &WindowContext) -> u32 {
+        let items = menu_items(&context.events.status(), context.events.autostart());
+        // SAFETY: no arguments; CreatePopupMenu returns a menu we own.
+        let menu = unsafe { CreatePopupMenu() };
+        if menu == NULL {
+            return 0;
+        }
+        for item in &items {
+            append_menu_item(menu, item);
+        }
+        let mut point = Point::default();
+        // SAFETY: `point` is a valid out-parameter for GetCursorPos.
+        unsafe {
+            GetCursorPos(&mut point);
+            // Required by the shell: without it the menu stays on screen when the
+            // user clicks elsewhere.
+            SetForegroundWindow(hwnd);
+        }
+        // SAFETY: `menu` is a live popup menu; TPM_RETURNCMD makes the call return
+        // the selected command id instead of posting WM_COMMAND, so no message is
+        // sent to a window that does not handle it.
+        let command = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                point.x,
+                point.y,
+                0,
+                hwnd,
+                ptr::null(),
+            )
+        };
+        // SAFETY: `menu` came from CreatePopupMenu and is not used again.
+        unsafe {
+            DestroyMenu(menu);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+        }
+        u32::try_from(command).unwrap_or(0)
+    }
+
+    fn append_menu_item(menu: Handle, item: &MenuItem) {
+        if item.is_separator() {
+            // SAFETY: `menu` is a live popup menu; a separator takes no text.
+            unsafe {
+                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            }
+            return;
+        }
+        let mut flags = MF_STRING;
+        if !item.enabled {
+            flags |= MF_GRAYED;
+        }
+        if item.checked {
+            flags |= MF_CHECKED;
+        }
+        let label = wide(&item.label);
+        // SAFETY: `menu` is live and `label` is a NUL-terminated UTF-16 string that
+        // outlives the call.
+        unsafe {
+            AppendMenuW(menu, flags, item.id as usize, label.as_ptr());
+        }
+    }
+
+    /// Create the (message-only) window, optionally add the tray icon, register for
+    /// session notifications and run the message loop until `WM_QUIT`.
+    pub fn run_window(events: Box<dyn WindowEvents>, with_tray: bool) -> Result<()> {
+        let context = Box::into_raw(Box::new(WindowContext { events, with_tray }));
+        let instance_name = wide(WINDOW_CLASS);
+        // SAFETY: no arguments; a NULL module name returns this process's module.
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        let class = WndClassW {
+            style: 0,
+            window_proc: Some(window_proc),
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: NULL,
+            cursor: NULL,
+            background: NULL,
+            menu_name: ptr::null(),
+            class_name: instance_name.as_ptr(),
+        };
+        // SAFETY: `class` is fully initialised and `class_name` points into
+        // `instance_name`, which outlives the call.
+        let atom = unsafe { RegisterClassW(&class) };
+        if atom == 0 {
+            // SAFETY: `context` came from `Box::into_raw` just above and was never
+            // shared; reclaiming it here keeps the allocation from leaking.
+            drop(unsafe { Box::from_raw(context) });
+            return Err(last_error("registering the tray window class"));
+        }
+        let title = wide("wsecret");
+        // SAFETY: both strings are NUL-terminated and outlive the call; a
+        // message-only window (HWND_MESSAGE) is what a tray helper wants: no taskbar
+        // button, no z-order, but it still receives the messages sent directly to
+        // it (session notifications, timers, tray callbacks).
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                instance_name.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                NULL,
+                instance,
+                ptr::null_mut(),
+            )
+        };
+        if hwnd == NULL {
+            // SAFETY: as above — reclaim the context we just leaked.
+            drop(unsafe { Box::from_raw(context) });
+            return Err(last_error("creating the tray window"));
+        }
+        // SAFETY: `hwnd` is live and `context` is a live box we own until the loop
+        // ends; storing the pointer in GWLP_USERDATA is how the window procedure
+        // finds it. It is cleared before the box is freed.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, context as isize);
+        }
+        // SAFETY: `context` is live and uniquely borrowed by the message loop.
+        unsafe { &mut *context }.events.attach(hwnd as isize);
+        // A Ctrl-C must evict the keys instead of leaving them behind.
+        install_close_on_console_event(hwnd as isize);
+
+        let mut tray_added = false;
+        if with_tray {
+            tray_added = add_tray_icon(hwnd, unsafe { &*context });
+            if !tray_added {
+                // The session watcher is the important part, so keep running — but
+                // say so instead of silently having no icon.
+                unsafe { &mut *context }
+                    .events
+                    .on_warning("the notification-area icon could not be added");
+            }
+        }
+        // SAFETY: `hwnd` is live; NOTIFY_FOR_THIS_SESSION asks for the notifications
+        // of the session this process runs in.
+        let registered =
+            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
+        // SAFETY: `hwnd` is live and the timer id is ours; a NULL callback means the
+        // window receives WM_TIMER.
+        unsafe {
+            SetTimer(hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null());
+        }
+
+        let mut message = Msg {
+            hwnd: NULL,
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            point: Point::default(),
+        };
+        loop {
+            // SAFETY: `message` is a valid out-parameter and a NULL window filter
+            // means "all messages for this thread".
+            let result = unsafe { GetMessageW(&mut message, NULL, 0, 0) };
+            if result <= 0 {
+                // 0 is WM_QUIT, -1 is an error: both end the loop.
+                break;
+            }
+            // SAFETY: `message` was filled in by GetMessageW above.
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+
+        // Teardown: the window is going away, so nothing may reference the context
+        // afterwards.
+        if registered {
+            // SAFETY: `hwnd` is still live here (it is destroyed below).
+            unsafe {
+                WTSUnRegisterSessionNotification(hwnd);
+            }
+        }
+        // SAFETY: `hwnd` is live and the timer id is the one we set.
+        unsafe {
+            KillTimer(hwnd, TIMER_IDLE);
+        }
+        if tray_added {
+            let mut data = NotifyIconDataW::new(hwnd);
+            data.flags = 0;
+            // SAFETY: `data` names the icon that was added for this (hwnd, id).
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &data);
+            }
+        }
+        // SAFETY: `hwnd` is live and was created above; destroying it clears the
+        // GWLP_USERDATA pointer before the box is freed.
+        unsafe {
+            DestroyWindow(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        // SAFETY: the pointer came from `Box::into_raw` above, the window is gone
+        // and the message loop has ended, so this is the only owner.
+        drop(unsafe { Box::from_raw(context) });
+        Ok(())
+    }
+
+    fn add_tray_icon(hwnd: Handle, context: &WindowContext) -> bool {
+        // SAFETY: a NULL instance with IDI_APPLICATION asks for the stock
+        // application icon; no resource file is involved.
+        let icon = unsafe { LoadIconW(NULL, IDI_APPLICATION as *const u16) };
+        let mut data = NotifyIconDataW::new(hwnd);
+        data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.icon = icon;
+        data.set_tip(&context.events.status().tooltip());
+        // SAFETY: `data` is a fully initialised NOTIFYICONDATAW whose `cb_size` is
+        // its own size; NIM_ADD registers the icon for this (hwnd, id).
+        unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 }
+    }
+
+    // ---- notifier ----------------------------------------------------------
+
+    /// The tray as a [`Notifier`]: it posts a message so the window refreshes its
+    /// tooltip on the message loop's thread (the helper may be called from the
+    /// window procedure itself, where a direct update would be re-entrant).
+    #[derive(Debug, Clone, Copy)]
+    pub struct TrayNotifier {
+        hwnd: isize,
+    }
+
+    impl TrayNotifier {
+        /// A notifier for the window with this handle.
+        pub fn new(hwnd: isize) -> TrayNotifier {
+            TrayNotifier { hwnd }
+        }
+    }
+
+    impl Notifier for TrayNotifier {
+        fn status(&mut self, _status: &TrayStatus) {
+            // SAFETY: `hwnd` is the live tray window (the notifier is only handed
+            // out from `WindowEvents::attach`); PostMessageW never blocks and
+            // ignores a window that has gone away.
+            unsafe {
+                PostMessageW(self.hwnd as Handle, WM_APP_STATUS, 0, 0);
+            }
+        }
+
+        fn message(&mut self, _text: &str) {
+            // A tray balloon would need a second icon update and a user-visible
+            // notification we do not want for routine events; the log carries the
+            // line instead.
+        }
+    }
+
+    // ---- shell -------------------------------------------------------------
+
+    /// The window a console control event should close, if any.
+    static CLOSE_TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    /// Turns Ctrl-C / Ctrl-Break / console-close into a clean shutdown.
+    ///
+    /// Without this, killing the helper with Ctrl-C would leave the keys in the
+    /// agent until the next lock or logoff. The handler only posts `WM_CLOSE`, so
+    /// the eviction runs on the message-loop thread exactly like the tray's "Quit".
+    unsafe extern "system" fn close_on_console_event(event: u32) -> i32 {
+        if !matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+            return 0;
+        }
+        let hwnd = CLOSE_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+        if hwnd == 0 {
+            return 0;
+        }
+        // SAFETY: `hwnd` was stored by `install_close_on_console_event` for a live
+        // window; PostMessageW never blocks and ignores a window that has already
+        // gone away, so a race with shutdown cannot fault.
+        unsafe {
+            PostMessageW(hwnd as Handle, WM_CLOSE, 0, 0);
+        }
+        1
+    }
+
+    /// Route Ctrl-C / Ctrl-Break / console-close to `WM_CLOSE` on `hwnd`.
+    pub fn install_close_on_console_event(hwnd: isize) {
+        CLOSE_TARGET.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the handler has the documented `PHANDLER_ROUTINE` signature, is
+        // `extern "system"`, and stays valid for the whole program (it is a
+        // function item, not a closure).
+        unsafe {
+            SetConsoleCtrlHandler(Some(close_on_console_event), 1);
+        }
+    }
+
+    /// Ask the tray window to close (`WM_CLOSE`), which ends the message loop via
+    /// `WM_DESTROY`. Used by the tray's "Quit" item after the keys were evicted.
+    pub fn post_close(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: `hwnd` is the live tray window (0 is refused above);
+        // PostMessageW never blocks and ignores a window that has already gone
+        // away, so a race with shutdown cannot fault.
+        unsafe {
+            PostMessageW(hwnd as Handle, WM_CLOSE, 0, 0);
+        }
+    }
+
+    /// Open `path` with its default handler (`ShellExecuteW`).
+    pub fn shell_open(path: &Path) -> Result<()> {
+        let operation = wide("open");
+        let file = wide(&path.to_string_lossy());
+        // SAFETY: all three strings are NUL-terminated and outlive the call; the
+        // remaining arguments are documented as optional/NULL.
+        let result = unsafe {
+            ShellExecuteW(
+                NULL,
+                operation.as_ptr(),
+                file.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if result <= 32 {
+            return Err(Error::io(
+                "starting wsecret-app",
+                io::Error::other(format!("ShellExecuteW returned {result}")),
+            ));
+        }
+        Ok(())
+    }
+
+    // ---- registry ----------------------------------------------------------
+
+    /// Write a `REG_SZ` value under `HKEY_CURRENT_USER\<key>`.
+    pub fn registry_set_string(key: &str, value: &str, data: &str) -> Result<()> {
+        let sub_key = wide(key);
+        let value_name = wide(value);
+        let mut handle = NULL;
+        // SAFETY: `sub_key` is NUL-terminated and outlives the call; `handle` is a
+        // valid out-parameter. HKCU is the per-user hive, so no elevation is ever
+        // needed.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                ptr::null(),
+                &mut handle,
+                ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(Error::io(
+                "opening the autostart registry key",
+                io::Error::from_raw_os_error(status),
+            ));
+        }
+        let mut bytes: Vec<u8> = data.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.extend_from_slice(&[0, 0]);
+        let length = u32::try_from(bytes.len())
+            .map_err(|_| Error::io("writing the autostart value", io::Error::other("too long")))?;
+        // SAFETY: `handle` is open, `value_name` is NUL-terminated, and `bytes` is a
+        // live buffer of `length` bytes that the API only reads.
+        let status = unsafe {
+            RegSetValueExW(
+                handle,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                bytes.as_ptr(),
+                length,
+            )
+        };
+        // SAFETY: `handle` came from RegCreateKeyExW and is not used again.
+        unsafe {
+            RegCloseKey(handle);
+        }
+        if status != 0 {
+            return Err(Error::io(
+                "writing the autostart value",
+                io::Error::from_raw_os_error(status),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read a `REG_SZ` value; `Ok(None)` when the key or the value is absent.
+    pub fn registry_get_string(key: &str, value: &str) -> Result<Option<String>> {
+        let sub_key = wide(key);
+        let value_name = wide(value);
+        let mut handle = NULL;
+        // SAFETY: `sub_key` is NUL-terminated and outlives the call; `handle` is a
+        // valid out-parameter.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut handle,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND_STATUS {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(Error::io(
+                "opening the autostart registry key",
+                io::Error::from_raw_os_error(status),
+            ));
+        }
+        let mut length = 0u32;
+        let mut kind = 0u32;
+        // SAFETY: `handle` is open, `value_name` is NUL-terminated, and a NULL data
+        // pointer with a zero length asks for the required size only.
+        let status = unsafe {
+            RegQueryValueExW(
+                handle,
+                value_name.as_ptr(),
+                ptr::null_mut(),
+                &mut kind,
+                ptr::null_mut(),
+                &mut length,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND_STATUS {
+            // SAFETY: `handle` came from RegOpenKeyExW and is not used again.
+            unsafe {
+                RegCloseKey(handle);
+            }
+            return Ok(None);
+        }
+        if status != 0 || length == 0 {
+            // SAFETY: as above.
+            unsafe {
+                RegCloseKey(handle);
+            }
+            return Err(Error::io(
+                "reading the autostart value",
+                io::Error::from_raw_os_error(status),
+            ));
+        }
+        let mut bytes = vec![0u8; length as usize];
+        let mut kind_out = 0u32;
+        // SAFETY: `bytes` is a live buffer of exactly `length` bytes, which is what
+        // the previous call asked for; the API writes at most that many.
+        let status = unsafe {
+            RegQueryValueExW(
+                handle,
+                value_name.as_ptr(),
+                ptr::null_mut(),
+                &mut kind_out,
+                bytes.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        // SAFETY: `handle` came from RegOpenKeyExW and is not used again.
+        unsafe {
+            RegCloseKey(handle);
+        }
+        if status != 0 {
+            return Err(Error::io(
+                "reading the autostart value",
+                io::Error::from_raw_os_error(status),
+            ));
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        Ok(Some(String::from_utf16_lossy(&units)))
+    }
+
+    /// Delete a value; `Ok(true)` when it existed.
+    pub fn registry_delete_value(key: &str, value: &str) -> Result<bool> {
+        let sub_key = wide(key);
+        let value_name = wide(value);
+        let mut handle = NULL;
+        // SAFETY: `sub_key` is NUL-terminated and outlives the call; `handle` is a
+        // valid out-parameter.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut handle,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND_STATUS {
+            return Ok(false);
+        }
+        if status != 0 {
+            return Err(Error::io(
+                "opening the autostart registry key",
+                io::Error::from_raw_os_error(status),
+            ));
+        }
+        // SAFETY: `handle` is open and `value_name` is NUL-terminated.
+        let status = unsafe { RegDeleteValueW(handle, value_name.as_ptr()) };
+        // SAFETY: `handle` came from RegOpenKeyExW and is not used again.
+        unsafe {
+            RegCloseKey(handle);
+        }
+        match status {
+            0 => Ok(true),
+            // Already absent: the caller asked for "not installed", which holds.
+            ERROR_FILE_NOT_FOUND_STATUS => Ok(false),
+            other => Err(Error::io(
+                "removing the autostart value",
+                io::Error::from_raw_os_error(other),
+            )),
+        }
+    }
+
+    /// The path of `wsecret-app.exe` next to this executable, if it exists.
+    pub fn app_path() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let candidate = exe.with_file_name("wsecret-app.exe");
+        candidate.is_file().then_some(candidate)
+    }
+
+    /// The WTS notification codes this module forwards, re-exported so a test can
+    /// assert the ABI values without importing `machine`.
+    pub const WTS_CODES: [u32; 4] = [
+        WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
+        WTS_SESSION_LOGOFF,
+        WTS_SESSION_DISCONNECT,
+    ];
+}
+
+#[cfg(not(windows))]
+mod imp {
+    //! Non-Windows fallback: the same API, every call reports `Unsupported`.
+    //!
+    //! `PROJECT.md` §6: keep the crate compiling everywhere and fail with a clear
+    //! error instead of a compile error. The pure modules (state machine, push
+    //! engine, tray model, autostart command line) stay fully testable.
+
+    use super::{Duration, Event, Path, Result, TrayStatus, WindowEvents, Zeroizing};
+    use crate::error::Error;
+    use crate::notifier::Notifier;
+
+    fn unsupported<T>(what: &'static str) -> Result<T> {
+        Err(Error::Unsupported(what))
+    }
+
+    /// No session idle time off Windows.
+    pub fn session_idle() -> Option<Duration> {
+        None
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn dpapi_protect(_plain: &[u8]) -> Result<Vec<u8>> {
+        unsupported("DPAPI")
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn dpapi_unprotect(_cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        unsupported("DPAPI")
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn write_private_file(_path: &Path, _bytes: &[u8]) -> Result<()> {
+        unsupported("writing a file with an owner-only DACL")
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn file_dacl_sddl(_path: &Path) -> Result<String> {
+        unsupported("reading a file's DACL")
+    }
+
+    /// Unconstructible off Windows.
+    #[derive(Debug)]
+    pub struct SingleInstance {
+        _private: (),
+    }
+
+    impl SingleInstance {
+        /// Always [`Error::Unsupported`].
+        pub fn acquire(_name: &str) -> Result<SingleInstance> {
+            unsupported("the single-instance mutex")
+        }
+    }
+
+    /// Unconstructible off Windows.
+    #[derive(Debug)]
+    pub struct Console {
+        _private: (),
+    }
+
+    impl Console {
+        /// Always [`Error::Unsupported`].
+        pub fn open() -> Result<Console> {
+            unsupported("the Win32 console")
+        }
+
+        /// Always [`Error::Unsupported`].
+        pub fn write(&self, _text: &str) -> Result<()> {
+            unsupported("the Win32 console")
+        }
+
+        /// Always [`Error::Unsupported`].
+        pub fn mute_echo(&self) -> Result<EchoGuard> {
+            unsupported("the Win32 console")
+        }
+
+        /// Always [`Error::Unsupported`].
+        pub fn read_line(&mut self, _max: usize) -> Result<Vec<u8>> {
+            unsupported("the Win32 console")
+        }
+    }
+
+    /// No-op off Windows.
+    #[derive(Debug)]
+    pub struct EchoGuard;
+
+    /// No-op off Windows.
+    #[derive(Debug)]
+    pub struct CtrlCGuard;
+
+    impl CtrlCGuard {
+        /// Nothing to install off Windows.
+        pub fn install() -> CtrlCGuard {
+            CtrlCGuard
+        }
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn run_window(_events: Box<dyn WindowEvents>, _with_tray: bool) -> Result<()> {
+        unsupported("the tray window")
+    }
+
+    /// Nothing to close off Windows.
+    pub fn post_close(_hwnd: isize) {}
+
+    /// Nothing to install off Windows.
+    pub fn install_close_on_console_event(_hwnd: isize) {}
+
+    /// A notifier that does nothing off Windows.
+    #[derive(Debug, Clone, Copy)]
+    pub struct TrayNotifier;
+
+    impl TrayNotifier {
+        /// Nothing to attach to.
+        pub fn new(_hwnd: isize) -> TrayNotifier {
+            TrayNotifier
+        }
+    }
+
+    impl Notifier for TrayNotifier {
+        fn status(&mut self, _status: &TrayStatus) {}
+
+        fn message(&mut self, _text: &str) {}
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn shell_open(_path: &Path) -> Result<()> {
+        unsupported("ShellExecuteW")
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn registry_set_string(_key: &str, _value: &str, _data: &str) -> Result<()> {
+        unsupported("the Windows registry")
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn registry_get_string(_key: &str, _value: &str) -> Result<Option<String>> {
+        unsupported("the Windows registry")
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn registry_delete_value(_key: &str, _value: &str) -> Result<bool> {
+        unsupported("the Windows registry")
+    }
+
+    /// No `wsecret-app.exe` next to a non-Windows build.
+    pub fn app_path() -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// No WTS notifications off Windows.
+    pub const WTS_CODES: [u32; 4] = [0; 4];
+}
+
+pub use imp::*;
+
+/// Upstream `s_input`'s post-read validation, shared by the console and the stdin
+/// paths so both behave identically (`crates/wsecret-cli/src/term.rs`).
+///
+/// ```c
+/// len = ret - 1;
+/// if (buf[len] != '\n') { if (ret == size) fatal("Input too long!"); exit(0); }
+/// for (i < len) if (buf[i] < ' ') fatal("Invalid input!");
+/// ```
+pub fn validate_line(raw: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let Some((&last, rest)) = raw.split_last() else {
+        return Err(crate::error::Error::InputClosed);
+    };
+    if last != b'\n' {
+        if raw.len() >= max {
+            return Err(crate::error::Error::InputTooLong);
+        }
+        return Err(crate::error::Error::InputClosed);
+    }
+    // A Windows console hands back CRLF where upstream's `ICRNL` termios gives a
+    // bare LF; strip it so the same passphrase hashes identically on both.
+    let line = match rest.split_last() {
+        Some((b'\r', body)) => body,
+        _ => rest,
+    };
+    if line.iter().any(|&byte| byte < b' ') {
+        return Err(crate::error::Error::InvalidInput);
+    }
+    Ok(Zeroizing::new(line.to_vec()))
+}
+
+/// Read one line from stdin, byte by byte so the rest of stdin stays available for
+/// a following read (the CLI's `read_line_from_stdin`).
+pub fn read_line_from_stdin(max: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut stdin = std::io::stdin();
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if raw.len() > max {
+            return Ok(raw);
+        }
+        match stdin.read(&mut byte) {
+            Ok(0) => return Ok(raw),
+            Ok(_) => {
+                raw.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return Ok(raw);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(crate::error::Error::io("reading stdin", error));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn a_normal_line_is_returned_without_its_ending() {
+        assert_eq!(
+            &*validate_line(b"passphrase\n", 128).unwrap(),
+            b"passphrase"
+        );
+        assert_eq!(
+            &*validate_line(b"passphrase\r\n", 128).unwrap(),
+            b"passphrase"
+        );
+        assert_eq!(&*validate_line(b"\n", 128).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_full_buffer_without_a_newline_is_input_too_long() {
+        let full = vec![b'a'; 128];
+        assert!(matches!(
+            validate_line(&full, 128),
+            Err(crate::error::Error::InputTooLong)
+        ));
+        let short = vec![b'a'; 127];
+        assert!(matches!(
+            validate_line(&short, 128),
+            Err(crate::error::Error::InputClosed)
+        ));
+        let mut exact = vec![b'a'; 127];
+        exact.push(b'\n');
+        assert_eq!(validate_line(&exact, 128).unwrap().len(), 127);
+    }
+
+    #[test]
+    fn control_bytes_below_space_are_invalid() {
+        assert!(matches!(
+            validate_line(b"pa\tss\n", 128),
+            Err(crate::error::Error::InvalidInput)
+        ));
+        assert_eq!(&*validate_line(b"a b~\xff\n", 128).unwrap(), b"a b~\xff");
+        assert!(matches!(
+            validate_line(b"", 128),
+            Err(crate::error::Error::InputClosed)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_wts_codes_match_the_machine_module() {
+        use crate::machine;
+        assert_eq!(
+            WTS_CODES,
+            [
+                machine::WTS_SESSION_LOCK,
+                machine::WTS_SESSION_UNLOCK,
+                machine::WTS_SESSION_LOGOFF,
+                machine::WTS_SESSION_DISCONNECT,
+            ]
+        );
+    }
+}

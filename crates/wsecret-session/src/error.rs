@@ -1,0 +1,162 @@
+//! One typed error for the session helper.
+//!
+//! Two rules, the same ones `wsecret-core` and `wsecret-ssh` follow
+//! (`PROJECT.md` §3.7):
+//!
+//! 1. A message never contains secret bytes, a ciphertext, or a key name. Key
+//!    names are encrypted inside the store, so echoing one back would leak it into
+//!    a log, a crash report or a shell transcript.
+//! 2. Nothing on a user-reachable path panics; every failure is a variant here.
+
+use std::fmt;
+use std::io;
+
+/// Result alias used throughout the crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Everything that can go wrong in `wsecret-session`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// A `wsecret-core` failure (store open, header, scan).
+    Core(wsecret_core::Error),
+    /// A `wsecret-ssh` failure (agent protocol, key shape).
+    Ssh(wsecret_ssh::Error),
+    /// An operating-system call failed. `what` says what we were doing.
+    Io {
+        /// What we were doing, in plain words.
+        what: &'static str,
+        /// The underlying operating-system error.
+        source: io::Error,
+    },
+    /// The operation exists but this platform cannot do it.
+    Unsupported(&'static str),
+    /// The passphrase derived a key that decrypts nothing in this store.
+    ///
+    /// A helper cannot ask "retype it to confirm" (there is nobody at the
+    /// console at logon), so a key that opens nothing is treated as a failed
+    /// unlock instead of a silent "unlocked, 0 keys".
+    WrongPassphrase,
+    /// The DPAPI blob is not one of ours, is truncated, or belongs to another
+    /// store.
+    SealedBlob(&'static str),
+    /// The console could not be used for a prompt.
+    Console(&'static str),
+    /// The typed line did not fit the upstream 128-byte buffer.
+    InputTooLong,
+    /// The typed line contained a byte below `' '`.
+    InvalidInput,
+    /// End of input before a newline (upstream exits 0; the helper reports it).
+    InputClosed,
+    /// Another `wsecret-session` already holds the single-instance mutex.
+    AlreadyRunning,
+    /// The command line could not be understood.
+    Usage(String),
+}
+
+impl Error {
+    /// Wrap an operating-system error with what we were doing.
+    pub fn io(what: &'static str, source: io::Error) -> Error {
+        Error::Io { what, source }
+    }
+
+    /// Whether the helper should keep running after this error.
+    ///
+    /// A wrong passphrase, a closed prompt or an unreachable agent are things the
+    /// user can fix and retry; a broken store or a bad command line are not.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Error::Ssh(_) | Error::WrongPassphrase | Error::InputClosed | Error::Console(_)
+        )
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Core(error) => write!(f, "secret store: {error}"),
+            Error::Ssh(error) => write!(f, "ssh agent: {error}"),
+            Error::Io { what, source } => write!(f, "{what}: {source}"),
+            Error::Unsupported(what) => write!(f, "{what} is not supported on this platform"),
+            Error::WrongPassphrase => f.write_str(
+                "the passphrase decrypted nothing in this store; check it and try again",
+            ),
+            Error::SealedBlob(reason) => {
+                write!(f, "the DPAPI unlock blob is unusable: {reason}")
+            }
+            Error::Console(reason) => write!(f, "no console for the passphrase prompt: {reason}"),
+            Error::InputTooLong => f.write_str("input too long"),
+            Error::InvalidInput => f.write_str("invalid input"),
+            Error::InputClosed => f.write_str(
+                "no passphrase was entered; a logon helper cannot prompt, so run \
+                 --enrol-dpapi once to enable silent DPAPI unlock",
+            ),
+            Error::AlreadyRunning => {
+                f.write_str("another wsecret-session is already running in this session")
+            }
+            Error::Usage(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Core(error) => Some(error),
+            Error::Ssh(error) => Some(error),
+            Error::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<wsecret_core::Error> for Error {
+    fn from(error: wsecret_core::Error) -> Error {
+        Error::Core(error)
+    }
+}
+
+impl From<wsecret_ssh::Error> for Error {
+    fn from(error: wsecret_ssh::Error) -> Error {
+        Error::Ssh(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn messages_are_actionable_and_never_carry_key_material() {
+        let text = Error::InputClosed.to_string();
+        assert!(text.contains("--enrol-dpapi"), "{text}");
+        assert!(Error::WrongPassphrase.to_string().contains("passphrase"));
+        assert!(Error::AlreadyRunning
+            .to_string()
+            .contains("already running"));
+        // The wrapped errors keep their own (already redacted) wording.
+        let core = Error::from(wsecret_core::Error::SecretNotFound);
+        assert_eq!(core.to_string(), "secret store: secret not found");
+    }
+
+    #[test]
+    fn io_errors_keep_their_context() {
+        let error = Error::io("writing the unlock blob", io::Error::from_raw_os_error(5));
+        let text = error.to_string();
+        assert!(text.starts_with("writing the unlock blob:"), "{text}");
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn only_user_fixable_errors_are_transient() {
+        assert!(Error::WrongPassphrase.is_transient());
+        assert!(Error::InputClosed.is_transient());
+        assert!(Error::Console("none").is_transient());
+        assert!(!Error::AlreadyRunning.is_transient());
+        assert!(!Error::io("x", io::Error::other("y")).is_transient());
+        assert!(!Error::from(wsecret_core::Error::StoreNotFound).is_transient());
+    }
+}
