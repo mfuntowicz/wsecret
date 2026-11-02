@@ -93,3 +93,15 @@ None of it is hypothetical, and none of it is fixed by a setting.
 
 Format, command parity and the list of deliberate deviations: `PROJECT.md`, `docs/DEVIATIONS.md`,
 `docs/SSH-ON-WINDOWS.md`, `docs/RUNBOOK.md`.
+
+## Building what you ship
+
+Use `scripts/dist.sh`, not `cargo build` by hand. It builds the `dist` profile and then **verifies**
+each artifact: `wsecret.exe` must be a console image (it is a CLI) and `wsecret-app.exe` /
+`wsecret-session.exe` must be GUI images, because a console-subsystem GUI binary makes Windows
+allocate a `conhost` window before `main()` — the black window that appears behind the UI. It also
+checks the size budget.
+
+This exists because a stale `target/dist/wsecret-app.exe` from a pre-fix build was launched and
+showed the console window again while every test stayed green: nothing in `cargo test` builds the
+`dist` profile. `tools/pe-subsystem.py <exe>` tells you what any binary actually is.
