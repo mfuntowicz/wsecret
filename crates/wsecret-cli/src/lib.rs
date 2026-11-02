@@ -69,6 +69,27 @@
 //! deviation D1 removed the trusted-zone agent there is no way to unlock without
 //! a prompt, so it exits 0 with no output — exactly upstream without an agent.
 //!
+//! # Options (`-h`/`--help`, unknown `--…` tokens — V-R4-1, deviation D21)
+//!
+//! Upstream has no option syntax at all: every token that is not a command name
+//! is a key name, so a mistyped `--flag` was silently used as one and the command
+//! opened the store and blocked forever at the passphrase prompt (V-R4-1). Two
+//! rules fix that without touching the upstream grammar (see `App::pre_parse` and
+//! `docs/DEVIATIONS.md` D21):
+//!
+//! 1. `-h`/`--help` as the *first* argument after a command prints that command's
+//!    usage on stdout and exits **0** — no store access, no prompt. The root
+//!    (`wsecret -h`, `wsecret --help`) prints the command table. This is the only
+//!    special case for a single-dash token.
+//! 2. In any argument slot, a token beginning with `--` that is not an option the
+//!    command accepts there is rejected **before the store is opened** with
+//!    `Option <token> is unknown` on stderr and exit 255, upstream's existing
+//!    unknown-option wording. Single-dash tokens are never options: upstream
+//!    treats `-x` as a key name and a stored key may legally begin with `-`, so
+//!    `show -x` and friends keep addressing such keys unchanged.
+//!
+//! Upstream's `help` token protocol is untouched and wins over both rules.
+//!
 //! # Environment
 //!
 //! | variable | meaning |
@@ -330,7 +351,9 @@ impl App {
     /// This is upstream `main`: no arguments prints the table and succeeds, then
     /// `argz_main` decides. The two wsecret-only global options (`--max-opslimit`,
     /// `--non-interactive`) are removed from `argv` first, so the `argz` port keeps
-    /// seeing exactly the upstream shape (deviations D17/D18).
+    /// seeing exactly the upstream shape (deviations D17/D18). The V-R4-1
+    /// pre-parse then answers `-h`/`--help` and rejects unknown `--` options
+    /// *before any handler can open the store* (deviation D21).
     pub fn dispatch(&mut self, argv: &[String]) -> Outcome {
         let argv = match self.take_global_options(argv) {
             Ok(argv) => argv,
@@ -339,6 +362,9 @@ impl App {
         if argv.len() <= 1 {
             argz::print_table(self, commands::TOP_TABLE)?;
             return Ok(0);
+        }
+        if let Some(outcome) = self.pre_parse(&argv) {
+            return outcome;
         }
         argz::argz_main(self, &argv, commands::TOP_TABLE)
     }
@@ -389,6 +415,85 @@ impl App {
         Ok(kept)
     }
 
+    /// V-R4-1 (deviation D21): answer `-h`/`--help` and reject unknown `--`
+    /// options *before* any handler runs. Returns `Some` when the command line
+    /// was decided here, `None` to hand the (unchanged) token stream to `argz`.
+    ///
+    /// The rule, stated once (also in `docs/DEVIATIONS.md` D21):
+    ///
+    /// 1. A literal `help` token anywhere in the arguments makes this whole
+    ///    function a no-op: upstream's `argz_help` protocol is reproduced byte
+    ///    for byte and wins (`wsecret help` → 254, `show help` → the upstream
+    ///    usage/completion path, `ssh gen help` → the R2-9 behaviour, …).
+    /// 2. `-h`/`--help` as the **first** argument after a command prints that
+    ///    command's usage on stdout and exits 0, without touching the store; the
+    ///    root prints the command table. This is the *only* special case for a
+    ///    single-dash token.
+    /// 3. In any argument slot, a token beginning with `--` that is not an
+    ///    option this command accepts there (and is not the value of one) is an
+    ///    unknown option: `Option <token> is unknown` on stderr, exit 255,
+    ///    before the store is opened — upstream's existing wording for the same
+    ///    mistake. Single-dash tokens are **never** options: upstream treats
+    ///    `-x` as a key name and a stored key may legally begin with `-`, so
+    ///    `show -x`, `set -dash-key`, `pass -x`, `update -a -b` keep working.
+    ///    (The `--`-prefixed namespace is reserved for options by rule 3; that
+    ///    sacrifice is deviation D21.)
+    fn pre_parse(&mut self, argv: &[String]) -> Option<Outcome> {
+        // Rule 1: the upstream `help` protocol is untouched and takes precedence.
+        if argv[1..].iter().any(|token| token == "help") {
+            return None;
+        }
+        // Rule 2, root: `wsecret -h` / `wsecret --help` print the command table.
+        if is_help_flag(argv.get(1).map(String::as_str).unwrap_or_default()) {
+            let _ = argz::print_table(self, commands::TOP_TABLE);
+            return Some(Ok(0));
+        }
+        // Resolve the command path down to the argument slice that follows it.
+        // A path that matches no table is left to `argz`, which already reports
+        // its first unrecognised token as `Option x is unknown`.
+        let (command, sub, args): (&str, Option<&str>, &[String]) = if argv[1] == "ssh" {
+            match argv.get(2).map(String::as_str) {
+                Some(sub) if ssh::SSH_TABLE.iter().any(|c| c.name == sub) => {
+                    ("ssh", Some(sub), &argv[3..])
+                }
+                _ => ("ssh", None, &argv[2..]),
+            }
+        } else if commands::TOP_TABLE
+            .iter()
+            .any(|c| c.name == argv[1].as_str())
+        {
+            (argv[1].as_str(), None, &argv[2..])
+        } else {
+            return None;
+        };
+        // Rule 2, sub-commands: `wsecret show --help`, `wsecret ssh gen -h`, …
+        if args.first().is_some_and(|arg| is_help_flag(arg.as_str())) {
+            return Some(self.print_usage(command, sub));
+        }
+        // Rule 3: the unknown-`--` guard.
+        if let Some(token) = unknown_option(command, sub, args) {
+            let _ = self.err(format!("Option {token} is unknown\n").as_bytes());
+            return Some(Ok(-1));
+        }
+        None
+    }
+
+    /// The `-h`/`--help` answer for one command path (V-R4-1): the sub-command
+    /// table for the `ssh` dispatcher, one `Usage:` line for every leaf.
+    ///
+    /// The writes are best effort — upstream's `printf` ignores write errors and
+    /// so does this help path, which promises exit 0 even with stdout closed.
+    fn print_usage(&mut self, command: &str, sub: Option<&str>) -> Outcome {
+        if command == "ssh" && sub.is_none() {
+            let _ = argz::print_table(self, ssh::SSH_TABLE);
+            return Ok(0);
+        }
+        if let Some(line) = usage_line(command, sub) {
+            let _ = self.out(line.as_bytes());
+        }
+        Ok(0)
+    }
+
     /// Run a command line and return the process exit code.
     ///
     /// Negative `argz` results keep upstream's C semantics: `-2` (the `help`
@@ -408,6 +513,87 @@ impl App {
             }
         }
     }
+}
+
+/// V-R4-1: is this token the first-argument help flag?
+///
+/// `-h` and `--help` only; every other single-dash token is an ordinary argument
+/// (a stored key may legally begin with `-`).
+fn is_help_flag(token: &str) -> bool {
+    token == "-h" || token == "--help"
+}
+
+/// The usage line `-h`/`--help` prints for one command path (V-R4-1).
+///
+/// `None` means "this path's usage is its sub-command table" (only `ssh`). The
+/// wording is the same `Usage: …` line each command's usage-error path prints.
+fn usage_line(command: &str, sub: Option<&str>) -> Option<&'static str> {
+    match (command, sub) {
+        ("ssh", None) => None,
+        ("ssh", Some("gen")) => Some("Usage: ssh gen NAME\n"),
+        ("ssh", Some("import")) => Some("Usage: ssh import NAME PATH [--shred]\n"),
+        ("ssh", Some("load")) => Some("Usage: ssh load [NAME...] [--agent <pipe>]\n"),
+        ("ssh", Some("status")) => Some("Usage: ssh status\n"),
+        ("ssh", Some("unload")) => Some("Usage: ssh unload [NAME...]\n"),
+        ("ssh", Some("export")) => Some("Usage: ssh export NAME [--public-only]\n"),
+        ("init", _) => Some("Usage: init [opslimit N]\n"),
+        ("list", _) => Some("Usage: list [NEEDLE]\n"),
+        ("show", _) => Some("Usage: show KEY\n"),
+        ("dump", _) => Some("Usage: dump KEY\n"),
+        ("new", _) => Some("Usage: new KEY\n"),
+        ("set", _) => Some("Usage: set KEY\n"),
+        ("renew", _) => Some("Usage: renew KEY\n"),
+        ("update", _) => Some("Usage: update KEY NEWKEY\n"),
+        ("pass", _) => Some("Usage: pass KEY [SUBKEY...]\n"),
+        ("version", _) => Some("Usage: version\n"),
+        _ => None,
+    }
+}
+
+/// V-R4-1: find the first token in one command's arguments that begins with
+/// `--` and is not an option this command accepts in this slot (rule 3 of
+/// [`App::pre_parse`]). The returned token must be reported as
+/// `Option <token> is unknown` before the store is opened.
+///
+/// The option grammar is exactly the wsecret one already documented elsewhere:
+/// `ssh load`'s `--agent <pipe>` / `--agent=<pipe>` (its value is data),
+/// `ssh import`'s `--shred` and `ssh export`'s `--public-only` in their existing
+/// flag slots, and `init`'s `opslimit <n>` (the number is data, and `argz_ull`
+/// reports its own errors for it). Everything else — including `-h`/`--help`
+/// outside the first slot — is not an option at all, and single-dash tokens are
+/// never options (upstream treats `-x` as a key name).
+fn unknown_option<'a>(command: &str, sub: Option<&str>, args: &'a [String]) -> Option<&'a str> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if command == "init" && token == "opslimit" {
+            // `init opslimit N`: the next token is the numeric value (data).
+            index += 2;
+            continue;
+        }
+        if !token.starts_with("--") {
+            // A single-dash token is an ordinary argument (a key name, a needle,
+            // a subkey, …): a stored key may legally begin with `-`.
+            index += 1;
+            continue;
+        }
+        let accepted = match (command, sub) {
+            ("ssh", Some("load")) => token == "--agent" || token.starts_with("--agent="),
+            ("ssh", Some("import")) => token == "--shred" && index == 2,
+            ("ssh", Some("export")) => token == "--public-only" && index == 1,
+            _ => false,
+        };
+        if !accepted {
+            return Some(token);
+        }
+        if token == "--agent" {
+            // `--agent <pipe>`: the next token is the pipe name (data).
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    None
 }
 
 /// The real program: environment store path, real terminal, real agent.

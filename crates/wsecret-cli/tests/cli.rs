@@ -10,6 +10,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// The binary cargo just built for this test run.
 const BIN: &str = env!("CARGO_BIN_EXE_wsecret");
@@ -604,4 +605,281 @@ fn r2_4_no_console_with_a_pipe_still_works() {
         "the piped path must not warn: {:?}",
         stderr(&show)
     );
+}
+
+// ---------------------------------------------------------------------------
+// V-R4-1: `-h`/`--help` usage, the unknown-`--` guard, and the parity pins that
+// keep upstream's `help` token protocol and single-dash key names untouched.
+// ---------------------------------------------------------------------------
+
+/// A run that was (or was not) finished when the harness deadline hit.
+struct TimedRun {
+    /// `None` when the child was killed at the deadline (a hang).
+    output: Option<Output>,
+    /// Wall-clock time from spawn to exit (or to the kill).
+    elapsed: Duration,
+}
+
+/// Run `wsecret <args>` with **stdin closed** and a hard deadline in the
+/// harness: the V-R4-1 defect was a *hang* at the passphrase prompt, so a
+/// regression must fail the test quickly instead of wedging the whole run.
+fn run_with_deadline(store: &Path, args: &[&str], deadline: Duration) -> TimedRun {
+    let start = Instant::now();
+    let mut child = Command::new(BIN)
+        .args(args)
+        .env("SECRET_STORE", store)
+        .env("SECRET_NO_CONSOLE", "1")
+        .env_remove("SECRET_FORCE_TTY")
+        .env_remove("SSH_AUTH_SOCK")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wsecret");
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(_) => {
+                let output = child.wait_with_output().expect("wait");
+                return TimedRun {
+                    output: Some(output),
+                    elapsed: start.elapsed(),
+                };
+            }
+            None if start.elapsed() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return TimedRun {
+                    output: None,
+                    elapsed: start.elapsed(),
+                };
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Every command shape and the usage text `-h`/`--help` must print for it.
+const HELP_CASES: &[(&[&str], &str)] = &[
+    (&[], "List all secrets for a given passphrase"), // root: the command table
+    (&["init"], "Usage: init [opslimit N]"),
+    (&["list"], "Usage: list [NEEDLE]"),
+    (&["show"], "Usage: show KEY"),
+    (&["dump"], "Usage: dump KEY"),
+    (&["new"], "Usage: new KEY"),
+    (&["set"], "Usage: set KEY"),
+    (&["renew"], "Usage: renew KEY"),
+    (&["update"], "Usage: update KEY NEWKEY"),
+    (&["pass"], "Usage: pass KEY [SUBKEY...]"),
+    (&["ssh"], "Generate an ed25519 key and store it"), // ssh: sub-command table
+    (&["version"], "Usage: version"),
+    (&["ssh", "gen"], "Usage: ssh gen NAME"),
+    (&["ssh", "import"], "Usage: ssh import NAME PATH [--shred]"),
+    (
+        &["ssh", "load"],
+        "Usage: ssh load [NAME...] [--agent <pipe>]",
+    ),
+    (&["ssh", "status"], "Usage: ssh status"),
+    (&["ssh", "unload"], "Usage: ssh unload [NAME...]"),
+    (&["ssh", "export"], "Usage: ssh export NAME [--public-only]"),
+];
+
+/// V-R4-1 required behaviour 1: `-h`/`--help` as the first argument after any
+/// (sub-)command prints that command's usage on stdout and exits **0** — no
+/// store access (the store path does not exist and stays that way) and no
+/// prompt.
+#[test]
+fn v_r4_1_help_flags_print_usage_without_touching_the_store() {
+    let dir = TestDir::new("v-r4-1-help");
+    // A store path that does not exist: any store access would end in
+    // "Fatal: … doesn't exist", never in usage text.
+    let store = dir.file("no-such-store");
+    for (args, expected) in HELP_CASES {
+        for flag in ["--help", "-h"] {
+            let mut full: Vec<&str> = args.to_vec();
+            full.push(flag);
+            let output = run(&store, &full, b"");
+            assert_eq!(output.status.code(), Some(0), "{full:?}");
+            let out = stdout(&output);
+            assert!(
+                out.contains(expected),
+                "{full:?} printed {out:?}, expected {expected:?}"
+            );
+            assert!(
+                !out.contains("doesn't exist") && !out.contains("Secret store"),
+                "{full:?} ran the store path: {out:?}"
+            );
+            assert!(
+                stderr(&output).is_empty(),
+                "{full:?} said {:?}",
+                stderr(&output)
+            );
+        }
+    }
+    assert_eq!(size(&store), 0, "the store was never created or opened");
+}
+
+/// V-R4-1 required behaviour 2 (and 3): an unknown `--` option on the twelve
+/// store-touching commands is rejected **before the store is opened** with
+/// upstream's `Option x is unknown` wording and exit 255 — no prompt (stderr is
+/// exactly the error line), and the run finishes well under a second (the
+/// harness kills anything that hangs; the old defect was rc 124 at `timeout`).
+#[test]
+fn v_r4_1_unknown_double_dash_options_fail_fast_without_a_prompt() {
+    let dir = TestDir::new("v-r4-1-bogus");
+    let store = dir.file("no-such-store");
+    let touching: &[&[&str]] = &[
+        &["list"],
+        &["show"],
+        &["set"],
+        &["new"],
+        &["renew"],
+        &["update"],
+        &["pass"],
+        &["dump"],
+        &["ssh", "gen"],
+        &["ssh", "load"],
+        &["ssh", "unload"],
+        &["ssh", "export"],
+    ];
+    for args in touching {
+        let mut full: Vec<&str> = args.to_vec();
+        full.push("--bogus");
+        let run = run_with_deadline(&store, &full, Duration::from_secs(10));
+        let Some(output) = run.output else {
+            panic!("{full:?} hung and was killed at the deadline (the V-R4-1 defect)");
+        };
+        assert!(
+            run.elapsed < Duration::from_secs(1),
+            "{full:?} took {:?}",
+            run.elapsed
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(255),
+            "{full:?}: {}",
+            stderr(&output)
+        );
+        // Exactly the error line: a prompt would have printed "Passphrase: ".
+        assert_eq!(stderr(&output), "Option --bogus is unknown\n", "{full:?}");
+        assert!(
+            stdout(&output).is_empty(),
+            "{full:?} printed {:?}",
+            stdout(&output)
+        );
+    }
+    assert_eq!(size(&store), 0, "the store was never created or opened");
+}
+
+/// V-R4-1 required behaviour 2, the *value-taking* and later-slot shapes: the
+/// guard is not first-argument-only (`pass KEY --bogus` must not silently derive
+/// with a `--bogus` subkey and open the store), and `ssh load --agent` without a
+/// value keeps its existing error.
+#[test]
+fn v_r4_1_unknown_options_are_rejected_in_any_slot_and_agent_still_takes_a_value() {
+    let dir = TestDir::new("v-r4-1-slots");
+    let store = store_with(&dir, "gmail", "hunter2");
+    let later: &[&[&str]] = &[
+        &["pass", "gmail", "--bogus"],
+        &["update", "gmail", "--bogus"],
+        &["show", "gmail", "--bogus"],
+        &["ssh", "load", "gmail", "--bogus"],
+    ];
+    for args in later {
+        let run = run_with_deadline(&store, args, Duration::from_secs(10));
+        let Some(output) = run.output else {
+            panic!("{args:?} hung and was killed at the deadline");
+        };
+        assert!(
+            run.elapsed < Duration::from_secs(1),
+            "{args:?} took {:?}",
+            run.elapsed
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(255),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stderr(&output), "Option --bogus is unknown\n", "{args:?}");
+    }
+    // Requirement 3: `--agent` without a value already errors; keep that.
+    let agent = run(&store, &["ssh", "load", "--agent"], b"");
+    assert_eq!(agent.status.code(), Some(255), "{}", stderr(&agent));
+    assert!(
+        stderr(&agent).contains("Option --agent requires a pipe name"),
+        "{}",
+        stderr(&agent)
+    );
+}
+
+/// V-R4-1 required behaviour 2, the single-dash parity decision: upstream
+/// treats `-x` as a key name and a stored key may legally begin with `-`, so a
+/// `-dash-key` must still round-trip — `-h` is the only single-dash special case.
+#[test]
+fn v_r4_1_a_key_named_dash_key_still_round_trips() {
+    let dir = TestDir::new("v-r4-1-dash-key");
+    let store = dir.file("store");
+    assert_eq!(run(&store, &["init"], b"").status.code(), Some(0));
+
+    let set = run(&store, &["set", "-dash-key"], b"pw\npw\nhunter2");
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    let show = run(&store, &["show", "-dash-key"], b"pw\n");
+    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
+    assert_eq!(stdout(&show), "hunter2");
+    assert_eq!(stdout(&run(&store, &["list"], b"pw\n")), "-dash-key\n");
+    // A single-dash name in every argument slot: as a `pass` chain head and
+    // subkeys, and as a rename source *and* target.
+    let pass = run(&store, &["pass", "-dash-key", "-subkey"], b"pw\n");
+    assert_eq!(pass.status.code(), Some(0), "{}", stderr(&pass));
+    assert!(
+        stdout(&pass).len() <= 25 && !stdout(&pass).is_empty(),
+        "a derived password, not an error: {:?}",
+        stdout(&pass)
+    );
+    let rename = run(&store, &["update", "-dash-key", "-dash-key2"], b"pw\n");
+    assert_eq!(rename.status.code(), Some(0), "{}", stderr(&rename));
+    let show2 = run(&store, &["show", "-dash-key2"], b"pw\n");
+    assert_eq!(stdout(&show2), "hunter2");
+}
+
+/// V-R4-1 required behaviour 1, the parity pin: upstream's `help` token
+/// protocol is untouched and wins over the new rules — `wsecret help` still
+/// exits 254 with the table, `show help` still behaves exactly like upstream.
+#[test]
+fn v_r4_1_the_upstream_help_token_protocol_is_unchanged() {
+    let dir = TestDir::new("v-r4-1-help-token");
+    let store = store_with(&dir, "gmail", "hunter2");
+
+    // `wsecret help` → 254 with the same table bare `wsecret` prints.
+    let help = run(&store, &["help"], b"");
+    assert_eq!(help.status.code(), Some(254), "{}", stderr(&help));
+    let bare = run(&store, &[], b"");
+    assert_eq!(bare.status.code(), Some(0));
+    assert_eq!(stdout(&help), stdout(&bare), "the same command table");
+
+    // `show help`, piped: upstream's completion path (`s_print_keys(NULL, 0)`),
+    // which cannot unlock without a prompt and exits 0 with no output.
+    let show_help = run(&store, &["show", "help"], b"");
+    assert_eq!(show_help.status.code(), Some(0), "{}", stderr(&show_help));
+    assert!(stdout(&show_help).is_empty(), "{:?}", stdout(&show_help));
+    assert!(stderr(&show_help).is_empty(), "{:?}", stderr(&show_help));
+
+    // `show help` on a terminal: upstream prints the usage line and exits 255.
+    let tty = Command::new(BIN)
+        .args(["show", "help"])
+        .env("SECRET_STORE", &store)
+        .env("SECRET_NO_CONSOLE", "1")
+        .env("SECRET_FORCE_TTY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run wsecret");
+    assert_eq!(tty.status.code(), Some(255), "{}", stderr(&tty));
+    assert_eq!(stdout(&tty), "Usage: show KEY\n");
+
+    // A `help` token anywhere still wins over the new `-h`/`--help` rule:
+    // this is the R2-9/R2-3 help path, not the V-R4-1 one.
+    let mixed = run(&store, &["show", "--help", "help"], b"");
+    assert_eq!(mixed.status.code(), Some(255), "{}", stderr(&mixed));
 }

@@ -250,3 +250,53 @@ must not be able to wedge a process (V1-ACCEPTANCE S3) or silently discard a sec
 Unix file literally named `CON` is refused as well; one rule for all three binaries was worth more
 than that edge case, and it keeps the check unit-testable everywhere. Ordinary paths, UNC shares and
 relative paths behave exactly as before (`store::tests::r4_03_*`).
+
+## D21 — `-h`/`--help` first-argument usage; unknown `--…` options are rejected before the store is opened (V-R4-1)
+
+Upstream's `argz` has no option syntax at all: every token that is not a command name is a key
+name, so `secret show --help` is a lookup of a key called `--help`. On Windows that lookup is the
+defect V-R4-1 measured (`docs/VERIFY-R4.md` §5): the command opens the store and prompts for the
+passphrase on `CONIN$`, and in a script or an agent shell there is nobody to answer — the process
+blocks forever holding the console, so every other invocation is stuck too (rc 124 under
+`timeout`). A mistyped `--flag` silently becoming a key name is exactly the mistake that must not
+reach the store.
+
+The rule wsecret adds (implemented in `App::pre_parse`, `crates/wsecret-cli/src/lib.rs`):
+
+* **`-h`/`--help` as the first argument** after any (sub-)command prints that command's usage on
+  stdout and exits **0** — no store access, no prompt. The root (`wsecret -h`, `wsecret --help`)
+  prints the command table. This is the *only* special case for a single-dash token.
+* **An unknown double-dash option is rejected in any argument slot, before the store is opened**:
+  a token beginning with `--` that is not an option the command accepts there — and is not the
+  value of one — is refused with `Option <token> is unknown` on stderr and exit **255**, upstream's
+  existing unknown-option wording. The options that keep working are exactly the documented
+  wsecret ones: `--max-opslimit`/`--non-interactive` (D17/D19, stripped before parsing),
+  `ssh load --agent <pipe>` / `--agent=<pipe>` (D16; the value slot is data),
+  `ssh import … --shred` and `ssh export … --public-only` in their existing flag slots, and
+  `init opslimit <n>`'s numeric value.
+* **Single-dash tokens are never options**: upstream treats `-x` as a key name and a stored key may
+  legally begin with `-`, so `show -x`, `set -dash-key`, `pass -x`, `update -a -b` keep working
+  byte for byte. `-h` is the single-dash exception, and only in the first argument slot.
+* **Upstream's `help` token protocol wins over both rules** and is reproduced byte for byte: when a
+  literal `help` token is anywhere in the arguments nothing above applies (`wsecret help` → 254
+  with the table, `show help` on a terminal prints `Usage: show KEY` and exits 255, the piped
+  completion path exits 0, `ssh gen help` keeps its R2-9 shape, …).
+
+Parity cost, stated plainly: the `--`-prefixed namespace is now reserved for options. A stored key
+that begins with `--` (the store format allows one) is still stored and still listed by `list`, but
+no argument slot will hand it to `show`/`set`/`update`/`pass`/`ssh …` any more, and a `--`-prefixed
+subkey in `pass KEY --SUBKEY`, rename target in `update KEY --NEWKEY`, needle in `list --NEEDLE`,
+or import path in `ssh import NAME --PATH` is rejected instead of used (single-dash names and
+values are fully unaffected). Necessity: with a human at the console those are the only casualties,
+and in automation every one of those shapes is today's rc 124 hang or an error; there is no way to
+make `--help`/`--bogus` fast-fail that does not claim the same namespace, and an unrecognised
+option must never silently become a key name. Rules 1–3 change no input that upstream can express
+without `--`-prefixed names, no store-format byte and no exit code upstream defines.
+
+Pins: `crates/wsecret-cli/tests/cli.rs` — `v_r4_1_help_flags_print_usage_without_touching_the_store`
+(every sub-command, `--help` and `-h`, store never opened),
+`v_r4_1_unknown_double_dash_options_fail_fast_without_a_prompt` (the twelve formerly-hanging
+commands, stdin closed, hard harness deadline, well under a second),
+`v_r4_1_unknown_options_are_rejected_in_any_slot_and_agent_still_takes_a_value`,
+`v_r4_1_a_key_named_dash_key_still_round_trips` (the single-dash decision is real) and
+`v_r4_1_the_upstream_help_token_protocol_is_unchanged`.
