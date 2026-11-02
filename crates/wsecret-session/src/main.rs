@@ -24,6 +24,12 @@
 //! `0` success (including "another instance is already running", which is not an
 //! error), `1` a reported failure, `2` a command line that could not be understood.
 
+// The black-console defect: Rust defaults `[[bin]]` to the console subsystem,
+// which makes Windows allocate a `conhost` window before `main` runs — visible
+// behind the tray app at logon. This is a GUI binary; `sys::console::attach_parent`
+// keeps the *text* working (tests, CI, a terminal) without ever owning a console.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -61,6 +67,11 @@ Unlock tiers: DPAPI when <store>.unlock.dpapi exists, passphrase otherwise.
 ";
 
 fn main() -> ExitCode {
+    // Before the first `print!`/`eprintln!` (Rust caches the standard handle at
+    // the first write): re-attach the text streams to the launching terminal when
+    // there is one. With no console anywhere this is a silent no-op, so the
+    // resident/tray path stays exactly as clean as it was.
+    sys::console::attach_parent();
     wsecret_core::init();
     match run(std::env::args_os().skip(1)) {
         Ok(code) => ExitCode::from(code),

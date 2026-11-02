@@ -528,6 +528,144 @@ pub fn dpapi_roundtrip_ok() -> bool {
     matches
 }
 
+/// Console plumbing for the GUI-subsystem binary.
+///
+/// `wsecret-app` is linked with `#![windows_subsystem = "windows"]` (the crate
+/// root), so Windows never allocates a console for it — no black `conhost`
+/// window behind the WinUI app. That also means `print!`/`eprintln!` only reach
+/// a terminal through the standard handles the launcher left behind, and
+/// `cmd.exe` deliberately leaves **none** for a GUI child of a real console
+/// (measured on Windows 11 build 28000: with redirected pipes/files the child
+/// inherits them; with a plain console it gets `NULL` handles and no console).
+///
+/// [`attach_parent`] is the measured recipe (probe report, V-console work
+/// order): attach to the parent's console **and** put the standard handles back
+/// afterwards. The restore matters because `AttachConsole` replaces the
+/// standard handles with console handles even when they were valid pipes —
+/// which would silently kill every redirected `--help`/`--smoke` output.
+pub mod console {
+    /// Attach to the launching terminal and make `print!`/`eprintln!` reach it.
+    ///
+    /// Call this before the first write to stdout or stderr: Rust reads
+    /// `GetStdHandle` lazily at the first write and caches the handle, so the
+    /// handles must be final by then. When there is no console anywhere
+    /// (Explorer, double-click) this fails silently in microseconds:
+    /// `AttachConsole` never *creates* a console, so the GUI path stays clean.
+    ///
+    /// Returns whether a console is attached afterwards.
+    pub fn attach_parent() -> bool {
+        imp::attach_parent()
+    }
+
+    #[cfg(windows)]
+    mod imp {
+        /// An opaque Win32 `HANDLE`.
+        type Handle = *mut core::ffi::c_void;
+
+        const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // (DWORD)-10
+        const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // (DWORD)-11
+        const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
+        /// `((DWORD)-1)`: the console of the parent process.
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        /// `ERROR_ACCESS_DENIED`: `AttachConsole` sets it when this process
+        /// already has a console, which counts as success here.
+        const ERROR_ACCESS_DENIED: u32 = 5;
+
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const OPEN_EXISTING: u32 = 3;
+        const NULL: Handle = core::ptr::null_mut();
+        const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+            fn GetStdHandle(which: u32) -> Handle;
+            fn SetStdHandle(which: u32, handle: Handle) -> i32;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: Handle,
+            ) -> Handle;
+            fn GetLastError() -> u32;
+        }
+
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain(core::iter::once(0)).collect()
+        }
+
+        fn valid(handle: Handle) -> bool {
+            !handle.is_null() && handle != INVALID_HANDLE_VALUE
+        }
+
+        pub(super) fn attach_parent() -> bool {
+            // SAFETY: all calls below are argument-only Win32 calls with the
+            // documented shapes; the handles they return are process-owned
+            // standard/console handles and are never closed here (the filled
+            // handles deliberately live for the process lifetime).
+            unsafe {
+                // Save whatever the launcher left us before attaching: the
+                // attach replaces the standard handles (measured), and a pipe
+                // or file handed over by `cmd /c`, a test harness or a script
+                // must keep working.
+                let saved_in = GetStdHandle(STD_INPUT_HANDLE);
+                let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+                let saved_err = GetStdHandle(STD_ERROR_HANDLE);
+                let attached = AttachConsole(ATTACH_PARENT_PROCESS) != 0
+                    || GetLastError() == ERROR_ACCESS_DENIED;
+                restore_or_fill(STD_INPUT_HANDLE, saved_in, "CONIN$", attached);
+                restore_or_fill(STD_OUTPUT_HANDLE, saved_out, "CONOUT$", attached);
+                restore_or_fill(STD_ERROR_HANDLE, saved_err, "CONOUT$", attached);
+                attached
+            }
+        }
+
+        /// Put `saved` back if the launcher gave the stream one; otherwise point
+        /// the stream at the attached console's device so `print!`/`eprintln!`
+        /// have somewhere to go. Both are no-ops without an attached console.
+        fn restore_or_fill(which: u32, saved: Handle, device: &str, attached: bool) {
+            // SAFETY: `which` is one of the three standard-handle ids,
+            // `device` outlives the call and the handles are process-owned.
+            unsafe {
+                if valid(saved) {
+                    SetStdHandle(which, saved);
+                } else if attached {
+                    let name = wide(device);
+                    // A sharing handle on purpose: the passphrase prompt opens
+                    // `CONIN$` exclusively (`wsecret-session`'s `sys::Console`),
+                    // and a held exclusive share here would make every prompt
+                    // report "another prompt holds the console".
+                    let opened = CreateFileW(
+                        name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL,
+                        OPEN_EXISTING,
+                        0,
+                        NULL,
+                    );
+                    if valid(opened) {
+                        SetStdHandle(which, opened);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod imp {
+        pub(super) fn attach_parent() -> bool {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

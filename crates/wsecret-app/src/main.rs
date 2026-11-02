@@ -31,6 +31,11 @@
 
 #![deny(unsafe_code)]
 #![warn(missing_debug_implementations)]
+// The black-console defect: Rust defaults `[[bin]]` to the console subsystem,
+// which makes Windows allocate a `conhost` window before `main` runs. This is a
+// GUI binary; `sys::console::attach_parent` keeps the *text* working (tests, CI,
+// a terminal) without ever owning a console.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
 mod clipboard;
@@ -44,6 +49,11 @@ mod vault;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Before the first `print!`/`eprintln!` (Rust caches the standard handle at
+    // the first write): re-attach the text streams to the launching terminal when
+    // there is one. With no console anywhere this is a silent no-op and the GUI
+    // run stays exactly as clean as it was.
+    sys::console::attach_parent();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = cli::Options::parse(&args);
     // SECURITY-R4 R4-06: `--smoke --passphrase VALUE` puts the passphrase into these

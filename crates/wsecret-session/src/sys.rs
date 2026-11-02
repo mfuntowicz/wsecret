@@ -92,6 +92,8 @@ mod imp {
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
     const OPEN_EXISTING: u32 = 3;
     const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -181,6 +183,9 @@ mod imp {
         ) -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
         fn GetLastError() -> u32;
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(which: u32) -> Handle;
+        fn SetStdHandle(which: u32, handle: Handle) -> i32;
         fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32;
         fn SetConsoleMode(handle: Handle, mode: u32) -> i32;
         fn ReadConsoleW(
@@ -842,6 +847,84 @@ mod imp {
     }
 
     // ---- console -----------------------------------------------------------
+
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // (DWORD)-10
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // (DWORD)-11
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
+    /// `((DWORD)-1)`: the console of the parent process.
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    /// `ERROR_ACCESS_DENIED`: `AttachConsole` sets it when this process already
+    /// has a console, which counts as success for [`attach_parent`].
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    /// Attach to the launching terminal and make `print!`/`eprintln!` reach it
+    /// (the implementation of [`super::console::attach_parent`], which the GUI
+    /// binaries call before their first write).
+    ///
+    /// The save/restore is not decoration: `AttachConsole` *replaces* the
+    /// standard handles with console handles even when they were valid pipes
+    /// (measured on Windows 11 build 28000), which would silently kill every
+    /// redirected `--help`/`--once` output.
+    pub fn attach_parent() -> bool {
+        // SAFETY: argument-only Win32 calls with the documented shapes; the
+        // handles they return are process-owned standard/console handles and
+        // are deliberately kept for the process lifetime (the filled handles
+        // *are* the standard handles afterwards).
+        unsafe {
+            // Save whatever the launcher left us before attaching: a pipe or
+            // file handed over by `cmd /c`, a test harness or a script must
+            // keep working after the attach.
+            let saved_in = GetStdHandle(STD_INPUT_HANDLE);
+            let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let saved_err = GetStdHandle(STD_ERROR_HANDLE);
+            let attached =
+                AttachConsole(ATTACH_PARENT_PROCESS) != 0 || GetLastError() == ERROR_ACCESS_DENIED;
+            restore_or_fill(STD_INPUT_HANDLE, saved_in, CONIN, attached);
+            restore_or_fill(STD_OUTPUT_HANDLE, saved_out, CONOUT, attached);
+            restore_or_fill(STD_ERROR_HANDLE, saved_err, CONOUT, attached);
+            attached
+        }
+    }
+
+    /// Put `saved` back if the launcher gave the stream one; otherwise point the
+    /// stream at the attached console's device so `print!`/`eprintln!` have
+    /// somewhere to go. Both branches are no-ops without an attached console.
+    fn restore_or_fill(which: u32, saved: Handle, device: &str, attached: bool) {
+        // SAFETY: `which` is one of the three standard-handle ids, `device`
+        // outlives the call, and the handles are process-owned.
+        unsafe {
+            if saved != NULL && saved != INVALID_HANDLE_VALUE {
+                SetStdHandle(which, saved);
+            } else if attached {
+                let name = wide(device);
+                // A sharing open on purpose: the passphrase prompt opens
+                // `CONIN$` exclusively (`Console::open`), and a held exclusive
+                // share here would make every prompt report "another prompt
+                // holds the console".
+                let opened = open_device_shared(&name);
+                if opened != NULL && opened != INVALID_HANDLE_VALUE {
+                    SetStdHandle(which, opened);
+                }
+            }
+        }
+    }
+
+    /// `CreateFileW` with sharing on a console device (see [`restore_or_fill`]).
+    fn open_device_shared(name: &[u16]) -> Handle {
+        // SAFETY: `name` is NUL-terminated and outlives the call; the rest are
+        // the documented arguments for opening a console device with sharing.
+        unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                NULL,
+            )
+        }
+    }
 
     /// An open console: `CONIN$` for input, `CONOUT$` for the prompt text.
     ///
@@ -1890,6 +1973,11 @@ mod imp {
         Err(Error::Unsupported(what))
     }
 
+    /// No console plumbing off Windows: the binaries are console binaries there.
+    pub fn attach_parent() -> bool {
+        false
+    }
+
     /// No session idle time off Windows.
     pub fn session_idle() -> Option<Duration> {
         None
@@ -2044,6 +2132,36 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// Console plumbing for the GUI-subsystem binary.
+///
+/// `wsecret-session` is linked with `#![windows_subsystem = "windows"]` (the
+/// crate root), so Windows never allocates a console for it — no black
+/// `conhost` window behind the tray app. That also means `print!`/`eprintln!`
+/// only reach a terminal through the standard handles the launcher left behind,
+/// and `cmd.exe` deliberately leaves **none** for a GUI child of a real console
+/// (measured on Windows 11 build 28000: with redirected pipes/files the child
+/// inherits them; with a plain console it gets `NULL` handles and no console).
+///
+/// [`attach_parent`] is the measured recipe (probe report, V-console work
+/// order): attach to the parent's console **and** put the standard handles back
+/// afterwards. The restore matters because `AttachConsole` replaces the
+/// standard handles with console handles even when they were valid pipes —
+/// which would silently kill every redirected `--help`/`--once` output.
+pub mod console {
+    /// Attach to the launching terminal and make `print!`/`eprintln!` reach it.
+    ///
+    /// Call this before the first write to stdout or stderr: Rust reads
+    /// `GetStdHandle` lazily at the first write and caches the handle, so the
+    /// handles must be final by then. When there is no console anywhere
+    /// (Explorer, autostart, a service) this fails silently in microseconds:
+    /// `AttachConsole` never *creates* a console, so the GUI path stays clean.
+    ///
+    /// Returns whether a console is attached afterwards.
+    pub fn attach_parent() -> bool {
+        super::imp::attach_parent()
+    }
+}
 
 /// Upstream `s_input`'s post-read validation, shared by the console and the stdin
 /// paths so both behave identically (`crates/wsecret-cli/src/term.rs`).
