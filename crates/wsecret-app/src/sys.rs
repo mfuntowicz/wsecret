@@ -111,24 +111,26 @@ extern "system" {
 #[cfg(test)]
 pub(crate) static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A NUL-terminated UTF-16 buffer.
-fn wide(text: &str) -> Vec<u16> {
-    let mut buffer: Vec<u16> = text.encode_utf16().collect();
-    buffer.push(0);
-    buffer
+/// One top-level window this process owns, as seen by `EnumWindows`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// The window handle.
+    pub hwnd: Hwnd,
+    /// Its current title (empty when it has none).
+    pub title: String,
+    /// Whether the system considers it visible.
+    pub visible: bool,
 }
 
 /// State shared with [`enum_proc`] for one `EnumWindows` call.
 struct FindContext {
     pid: u32,
-    /// Expected window title, if the caller wants a specific window.
-    title: Option<Vec<u16>>,
-    found: Hwnd,
+    windows: Vec<WindowInfo>,
 }
 
-/// `EnumWindows` callback: first visible window of `pid` with the wanted title.
+/// `EnumWindows` callback: collect every top-level window of `pid`.
 extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
-    // SAFETY: `lparam` is the `&mut FindContext` that `find_own_window` passed to
+    // SAFETY: `lparam` is the `&mut FindContext` that `own_windows` passed to
     // `EnumWindows`; it outlives the call and is not aliased while the callback
     // runs (the enum is synchronous).
     let context = unsafe { &mut *(lparam as *mut FindContext) };
@@ -141,40 +143,33 @@ extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
     if pid != context.pid {
         return 1;
     }
+    let mut buffer = [0u16; TITLE_MAX];
+    // SAFETY: `buffer` is a writable array of `TITLE_MAX` u16 and we pass its true
+    // length, which is what `GetWindowTextW` requires.
+    let length = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), TITLE_MAX as i32) };
+    let length = usize::try_from(length).unwrap_or(0).min(TITLE_MAX);
+    let title = String::from_utf16_lossy(buffer.get(..length).unwrap_or_default());
     // SAFETY: `hwnd` is live, as above.
-    if unsafe { IsWindowVisible(hwnd) } == 0 {
-        return 1;
-    }
-    if let Some(expected) = context.title.as_ref() {
-        let mut buffer = [0u16; TITLE_MAX];
-        // SAFETY: `buffer` is a writable array of `TITLE_MAX` u16 and we pass its
-        // true length, which is what `GetWindowTextW` requires.
-        let length = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), TITLE_MAX as i32) };
-        if length <= 0 {
-            return 1;
-        }
-        let length = length as usize;
-        if buffer.get(..length) != Some(expected.as_slice()) {
-            return 1;
-        }
-    }
-    context.found = hwnd as Hwnd;
-    // Stop enumerating.
-    0
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    context.windows.push(WindowInfo {
+        hwnd: hwnd as Hwnd,
+        title,
+        visible,
+    });
+    1
 }
 
-/// Find this process's own WinUI window, optionally by exact title.
+/// Every top-level window this process owns.
 ///
 /// `windows-reactor` 0.100 exposes no `HWND`, and `FindWindowW` by class name alone
 /// would happily return *another* WinUI app's window (two are running on the
 /// machine this was measured on), so the search is filtered by the owning process
-/// id. Returns [`NO_HWND`] when no visible window matches yet.
-pub fn find_own_window(title: Option<&str>) -> Hwnd {
+/// id and done here, in one place.
+pub fn own_windows() -> Vec<WindowInfo> {
     let mut context = FindContext {
         // SAFETY: no arguments, always safe to call.
         pid: unsafe { GetCurrentProcessId() },
-        title: title.map(wide),
-        found: NO_HWND,
+        windows: Vec::new(),
     };
     // SAFETY: `enum_proc` matches the `WNDENUMPROC` shape and `&mut context` is
     // passed as `lparam`, which is exactly the pointer `enum_proc` reads back. The
@@ -182,7 +177,36 @@ pub fn find_own_window(title: Option<&str>) -> Hwnd {
     unsafe {
         EnumWindows(Some(enum_proc), &mut context as *mut FindContext as isize);
     }
-    context.found
+    context.windows
+}
+
+/// Find this process's own visible window, optionally by exact title.
+///
+/// Returns [`NO_HWND`] when no visible window matches yet.
+pub fn find_own_window(title: Option<&str>) -> Hwnd {
+    own_windows()
+        .into_iter()
+        .find(|window| window.visible && title.is_none_or(|expected| window.title == expected))
+        .map(|window| window.hwnd)
+        .unwrap_or(NO_HWND)
+}
+
+/// A one-line description of this process's windows, for a diagnostic message.
+pub fn describe_own_windows() -> String {
+    let windows = own_windows();
+    if windows.is_empty() {
+        return "no top-level window of ours exists".to_string();
+    }
+    windows
+        .iter()
+        .map(|window| {
+            format!(
+                "0x{:X} visible={} title={:?}",
+                window.hwnd, window.visible, window.title
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The window that currently has keyboard focus, or [`NO_HWND`].
@@ -443,12 +467,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-
-    #[test]
-    fn wide_is_nul_terminated() {
-        let buffer = wide("ab");
-        assert_eq!(buffer, vec![0x61, 0x62, 0]);
-    }
 
     #[test]
     fn no_window_handle_is_never_visible() {

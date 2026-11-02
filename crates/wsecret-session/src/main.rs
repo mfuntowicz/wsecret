@@ -64,9 +64,14 @@ fn main() -> ExitCode {
     match run(std::env::args_os().skip(1)) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            // Actionable, and never a secret (`PROJECT.md` §3.7).
+            // Actionable, and never a secret (`PROJECT.md` §3.7). A command line we
+            // could not understand gets its own code so a wrapper script can tell it
+            // apart from a failure of the work itself.
             eprintln!("wsecret-session: {error}");
-            ExitCode::from(1)
+            match error {
+                Error::Usage(_) => ExitCode::from(2),
+                _ => ExitCode::from(1),
+            }
         }
     }
 }

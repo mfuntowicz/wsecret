@@ -69,11 +69,6 @@ impl Shell {
                 .style(ButtonStyle::Accent)
                 .is_enabled(!self.unlocking)
                 .on_click(click(context, || Msg::Unlock))
-                .key_accelerators(KeyAccelerators::new([KeyAccelerator::new(
-                    AcceleratorKey::Enter,
-                    AcceleratorModifiers::None,
-                    click(context, || Msg::Unlock),
-                )]))
                 .content(if self.unlocking {
                     "Unlocking…"
                 } else {
@@ -176,12 +171,7 @@ impl Shell {
                     .style(ButtonStyle::Subtle)
                     .grid_column(3)
                     .on_click(click(context, || Msg::Refresh))
-                    .key_accelerators(KeyAccelerators::new([KeyAccelerator::new(
-                        AcceleratorKey::R,
-                        AcceleratorModifiers::Control,
-                        click(context, || Msg::Refresh),
-                    )]))
-                    .content("Refresh (Ctrl+R)"),
+                    .content("Refresh"),
                 Button::new()
                     .grid_column(4)
                     .on_click(click(context, || Msg::Lock))

@@ -38,7 +38,28 @@ static SMOKE_FAILED: AtomicU8 = AtomicU8::new(0);
 pub const MAIN_TITLE: &str = "wsecret";
 
 /// How long the smoke path keeps the window up before closing it.
+///
+/// `WSECRET_SMOKE_HOLD_MS` overrides it so a person (or a screenshot script) can
+/// look at the window; it is read only in smoke mode.
 const SMOKE_HOLD: Duration = Duration::from_millis(2000);
+
+/// What the smoke path does after unlocking: `none`, `ssh` or `reveal`.
+///
+/// The WinUI window cannot be driven by a script, so this is how the reveal window
+/// and the SSH page are exercised without input injection (`docs/APP-UX.md` §5).
+const SMOKE_ACTION_ENV: &str = "WSECRET_SMOKE_ACTION";
+
+fn smoke_hold() -> Duration {
+    std::env::var("WSECRET_SMOKE_HOLD_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(SMOKE_HOLD)
+}
+
+fn smoke_action() -> String {
+    std::env::var(SMOKE_ACTION_ENV).unwrap_or_default()
+}
 
 /// How long a copied secret stays on the clipboard before the verified clear.
 const CLIPBOARD_LIFETIME: Duration = Duration::from_secs(30);
@@ -333,7 +354,15 @@ impl Shell {
                 self.page = Page::Vault;
                 self.passphrase = wsecret_core::Zeroizing::new(String::new());
                 self.session = Some(session);
+                if self.input.smoke {
+                    println!(
+                        "SMOKE unlock_ms={} entries={}",
+                        self.started.elapsed().as_millis(),
+                        entries
+                    );
+                }
                 self.schedule_ssh_refresh(context);
+                self.run_smoke_action(context);
                 self.report_smoke(context);
             }
             Err(error) => {
@@ -376,13 +405,38 @@ impl Shell {
 
     fn schedule_smoke_close(&self, context: &ComponentContext<Self>) {
         let started = self.started;
+        let hold = smoke_hold();
         let _ = context.spawn_background(move |_token| {
             let elapsed = started.elapsed();
-            if elapsed < SMOKE_HOLD {
-                std::thread::sleep(SMOKE_HOLD - elapsed);
+            if elapsed < hold {
+                std::thread::sleep(hold - elapsed);
             }
             Msg::SmokeClose
         });
+    }
+
+    /// The smoke path's optional extra step, so the reveal window and the SSH page
+    /// are reachable without a mouse.
+    fn run_smoke_action(&mut self, context: &ComponentContext<Self>) {
+        if !self.input.smoke {
+            return;
+        }
+        match smoke_action().as_str() {
+            "ssh" => {
+                self.page = Page::Ssh;
+                self.schedule_ssh_refresh(context);
+            }
+            "reveal" => {
+                if !self.names.is_empty() {
+                    self.selected = Some(0);
+                    self.schedule_tick(context);
+                    self.start_reveal(context);
+                } else {
+                    println!("SMOKE reveal_window=skipped reason=empty-store");
+                }
+            }
+            _ => {}
+        }
     }
 
     fn start_copy(&mut self, context: &ComponentContext<Self>) {
@@ -437,9 +491,13 @@ impl Shell {
             self.status = "select an entry first".to_string();
             return;
         };
+        let report = self.input.smoke;
         let _ = context.spawn_background(move |_token| {
-            let result =
-                vault::secret_for(&session, &name).map(|secret| RevealInput { name, secret });
+            let result = vault::secret_for(&session, &name).map(|secret| RevealInput {
+                name,
+                secret,
+                report,
+            });
             Msg::Revealed(Box::new(result))
         });
     }
@@ -712,6 +770,11 @@ impl Component for Shell {
             Msg::WindowReady(outcome) => match *outcome {
                 Ok(ready) => {
                     self.window_ready = Some(ready);
+                    // The smoke path never waits for a click: it unlocks with the
+                    // throwaway passphrase as soon as the window exists.
+                    if self.input.smoke && self.session.is_none() && !self.unlocking {
+                        self.start_unlock(context);
+                    }
                     self.report_smoke(context);
                 }
                 Err(error) => {
@@ -797,7 +860,10 @@ fn probe_window(started: Instant, smoke: bool) -> Result<WindowReady, String> {
             });
         }
         if Instant::now() > deadline {
-            return Err("the window never became visible".to_string());
+            return Err(format!(
+                "the window never became visible ({})",
+                sys::describe_own_windows()
+            ));
         }
         std::thread::sleep(Duration::from_millis(10));
     }

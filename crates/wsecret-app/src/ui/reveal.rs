@@ -53,6 +53,9 @@ pub struct RevealInput {
     pub name: String,
     /// The decrypted secret. Wiped when the window (and its input) is dropped.
     pub secret: SecretText,
+    /// Print one `SMOKE reveal_*` line when the guard resolves and when the window
+    /// hides itself. Only ever set by the smoke path (`docs/APP-UX.md` §5).
+    pub report: bool,
 }
 
 /// Messages the reveal window sends itself.
@@ -78,6 +81,7 @@ pub struct RevealView {
     hwnd: isize,
     seen_focus: bool,
     opened: Instant,
+    report: bool,
 }
 
 impl Component for RevealView {
@@ -121,6 +125,7 @@ impl Component for RevealView {
             hwnd: sys::NO_HWND,
             seen_focus: false,
             opened: Instant::now(),
+            report: input.report,
         }
     }
 
@@ -130,9 +135,15 @@ impl Component for RevealView {
                 Ok(hwnd) => {
                     self.hwnd = hwnd;
                     self.guarded = true;
+                    if self.report {
+                        println!("SMOKE reveal_window=guarded hwnd=0x{hwnd:X}");
+                    }
                     self.schedule_focus_check(context);
                 }
                 Err(error) => {
+                    if self.report {
+                        println!("SMOKE reveal_window=unguarded reason={error}");
+                    }
                     self.guard_error = Some(error);
                     // Keep watching anyway: if the window is alive it still has to
                     // close when the user moves on.
@@ -143,6 +154,12 @@ impl Component for RevealView {
                 if state.mine {
                     self.seen_focus = true;
                 } else if self.seen_focus || self.opened.elapsed() > FOCUS_GRACE {
+                    if self.report {
+                        println!(
+                            "SMOKE reveal_hidden=focus_lost after_ms={}",
+                            self.opened.elapsed().as_millis()
+                        );
+                    }
                     // Hide by closing: dropping the component drops `SecretText`,
                     // which wipes the secret.
                     let _ = context.window().request_close();

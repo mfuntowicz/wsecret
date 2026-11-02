@@ -23,7 +23,9 @@ Options:
                        print SMOKE lines and exit 0 after ~2 s. Only ever point
                        this at a throwaway store.
   --passphrase <text>  Passphrase for --smoke (default: the fixed smoke
-                       passphrase). Ignored without --smoke.
+                       passphrase). Refused without --smoke, because a
+                       passphrase on a command line is a secret in the
+                       process list for no reason.
   -h, --help           Show this help
 
 The smoke path is the only way a passphrase can reach this process without the

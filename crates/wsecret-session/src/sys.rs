@@ -977,6 +977,9 @@ mod imp {
         installed: bool,
     }
 
+    // SAFETY: this is the `PHANDLER_ROUTINE` the CRT/console will call from a
+    // system thread. It reads no state, calls nothing, and returns 1 ("handled"),
+    // so it is re-entrant and cannot fault whatever the console is doing.
     unsafe extern "system" fn ignore_control_event(_event: u32) -> i32 {
         1
     }
@@ -1014,6 +1017,11 @@ mod imp {
         with_tray: bool,
     }
 
+    // SAFETY: this is the `WNDPROC` registered for `WINDOW_CLASS` on this thread.
+    // Every argument comes from the message being dispatched; the only state it
+    // touches is the `WindowContext` in `GWLP_USERDATA`, which `run_window` keeps
+    // alive for exactly as long as the window exists (single-threaded, so the
+    // `&mut` borrow is exclusive).
     unsafe extern "system" fn window_proc(
         hwnd: Handle,
         msg: u32,
@@ -1227,10 +1235,12 @@ mod imp {
 
         let mut tray_added = false;
         if with_tray {
+            // SAFETY: `context` is live and not borrowed elsewhere at this point.
             tray_added = add_tray_icon(hwnd, unsafe { &*context });
             if !tray_added {
                 // The session watcher is the important part, so keep running — but
                 // say so instead of silently having no icon.
+                // SAFETY: same live box; the shared borrow above has ended.
                 unsafe { &mut *context }
                     .events
                     .on_warning("the notification-area icon could not be added");
@@ -1289,11 +1299,13 @@ mod imp {
                 Shell_NotifyIconW(NIM_DELETE, &data);
             }
         }
-        // SAFETY: `hwnd` is live and was created above; destroying it clears the
-        // GWLP_USERDATA pointer before the box is freed.
+        // SAFETY: `hwnd` was created above. It is usually already destroyed (the
+        // loop ends on the `WM_QUIT` that `WM_DESTROY` posted), in which case this
+        // call simply fails; if the loop ended on a `GetMessageW` error instead, it
+        // destroys the window now and the resulting `WM_DESTROY` still finds a live
+        // context because the box is freed on the next line.
         unsafe {
             DestroyWindow(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         // SAFETY: the pointer came from `Box::into_raw` above, the window is gone
         // and the message loop has ended, so this is the only owner.
@@ -1358,6 +1370,10 @@ mod imp {
     /// Without this, killing the helper with Ctrl-C would leave the keys in the
     /// agent until the next lock or logoff. The handler only posts `WM_CLOSE`, so
     /// the eviction runs on the message-loop thread exactly like the tray's "Quit".
+    // SAFETY: this is the `PHANDLER_ROUTINE` installed by
+    // `install_close_on_console_event`. It runs on a system thread, so it only
+    // reads an atomic and calls `PostMessageW` (which never blocks); it never
+    // touches the helper's state directly.
     unsafe extern "system" fn close_on_console_event(event: u32) -> i32 {
         if !matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
             return 0;

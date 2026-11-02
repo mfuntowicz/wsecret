@@ -1,0 +1,288 @@
+# RUNBOOK — `wsecret-session`, the logon helper
+
+Operational guide for `crates/wsecret-session`: how to install it, what makes it take the
+SSH keys away again, what to do when it dies with keys loaded, and exactly which residual
+risks apply to this process.
+
+Design background: `docs/SSH-ON-WINDOWS.md` (why a helper exists at all), `docs/DEVIATIONS.md`
+D2/D13/D16, `docs/V1-ACCEPTANCE.md` F5/F6. This file is the operator's view.
+
+---
+
+## 1. What the helper is, in one paragraph
+
+The Windows OpenSSH agent has no key lifetime and no per-use consent, and it is a
+machine-wide `LocalSystem` service, so a key pushed into it stays usable until somebody
+removes it — logoff does not remove it (`docs/SSH-ON-WINDOWS.md` §2). `wsecret-session` is
+the only component that can remove it, so it owns the whole lifecycle: **unlock → push →
+watch the session → evict**. It never writes a private key to disk and it never keeps the
+store key in memory after the push.
+
+---
+
+## 2. Install
+
+### 2.1 Prerequisites
+
+| | |
+|---|---|
+| store | an existing `wsecret` store (`wsecret init`), ideally with at least one key from `wsecret ssh gen`/`ssh import` |
+| agent | the `ssh-agent` service must be **running** (`Get-Service ssh-agent`); the helper refuses to push while it is stopped, because the well-known pipe name is unowned then (D16) |
+| binary | `wsecret-session.exe`, ideally next to `wsecret.exe` and `wsecret-app.exe` |
+
+### 2.2 First run, by hand (recommended)
+
+```powershell
+# 1. prove it works before installing anything
+wsecret-session.exe --no-tray --once --store "$env:USERPROFILE\.secret"
+#    -> "unlocked with passphrase", "loaded 1 key", the agent identities, "evicted 1 key"
+
+# 2. optional: make logon silent (DPAPI tier). One passphrase prompt, then no more.
+wsecret-session.exe --enrol-dpapi --store "$env:USERPROFILE\.secret"
+#    writes  %USERPROFILE%\.secret.unlock.dpapi   (owner-only DACL, DPAPI ciphertext)
+
+# 3. run the resident helper with the tray icon and watch the tooltip
+wsecret-session.exe --verbose
+```
+
+`--once` is the smoke test: it unlocks, pushes, prints the agent's identities (marking the
+keys it loaded as `[wsecret:<name>]` and everything else as `[other]`), then evicts and
+exits. It is safe to run next to a normal session as long as no other helper is running —
+it takes the same single-instance mutex and exits 0 with
+`another wsecret-session is already running in this session` if one is.
+
+### 2.3 Autostart: the `Run` key (what `--install-autostart` does)
+
+```powershell
+wsecret-session.exe --install-autostart --store "$env:USERPROFILE\.secret"
+wsecret-session.exe --autostart-status      # -> enabled: "…\wsecret-session.exe" --store "…"
+wsecret-session.exe --uninstall-autostart   # -> autostart removed
+```
+
+It writes exactly one value, and **never needs elevation**:
+
+```
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
+    wsecret-session = "C:\path\wsecret-session.exe" --store "C:\Users\me\.secret"
+```
+
+Both paths are quoted, and the store path is recorded explicitly so the helper unlocks the
+same store at logon whatever `SECRET_STORE` happens to be in the logon environment. The tray
+menu's **Autostart: on/off** item toggles the same value.
+
+Trade-offs of the `Run` key: it starts early (before the shell is fully up), it is not
+delayed, and it is not restarted if it crashes.
+
+### 2.4 Autostart: Task Scheduler (the alternative)
+
+Use this when you want the ~15 s delay (`docs/SSH-ON-WINDOWS.md` §6), a restart on failure,
+or a start that is not tied to the `Run` key:
+
+```powershell
+$exe   = "$env:LOCALAPPDATA\Programs\wsecret\wsecret-session.exe"
+$store = "$env:USERPROFILE\.secret"
+$action  = New-ScheduledTaskAction -Execute $exe -Argument "--store `"$store`""
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$trigger.Delay = "PT15S"
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive
+$settings  = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+                                          -ExecutionTimeLimit (New-TimeSpan -Hours 0)
+Register-ScheduledTask -TaskName "wsecret-session" -Action $action -Trigger $trigger `
+    -Principal $principal -Settings $settings
+```
+
+* **`-LogonType Interactive`** (the "run only when user is logged on" option) is required:
+  the DPAPI tier is per-user and the agent pipe is per-session, so a "run whether user is
+  logged on or not" task cannot work.
+* Do **not** tick "Run with highest privileges": the helper needs no elevation, and running
+  it elevated would put the store key in an administrator token's process.
+* Pick one mechanism. If both are installed, the second instance exits 0 (single-instance
+  mutex), so you get a harmless duplicate start rather than a fight.
+
+### 2.5 Uninstall
+
+```powershell
+wsecret-session.exe --uninstall-autostart
+# then, if you enrolled the silent tier:
+Remove-Item "$env:USERPROFILE\.secret.unlock.dpapi"
+# and, if you used Task Scheduler:
+Unregister-ScheduledTask -TaskName "wsecret-session"
+```
+
+Removing the `.unlock.dpapi` file is how you go back to the passphrase prompt; nothing else
+refers to it.
+
+---
+
+## 3. What evicts the keys, and when
+
+Eviction removes **only the public blobs this helper pushed**, by public key blob, never by
+name and never by "everything that looks like ours". A key that was already in the agent when
+the helper started — your own, one you loaded with `wsecret ssh load`, or one left behind by a
+helper that was killed — is never touched.
+
+| trigger | source | effect |
+|---|---|---|
+| workstation lock | `WTS_SESSION_LOCK` | evict |
+| logoff | `WTS_SESSION_LOGOFF` | evict |
+| session disconnect (RDP) | `WTS_SESSION_DISCONNECT` | evict |
+| idle timeout | `GetLastInputInfo`, checked every 30 s | evict when the session has had **no keyboard/mouse input** for `--idle-timeout` seconds (default **900** = 15 min; `0` disables) |
+| tray → **Lock (evict keys)** | menu | evict |
+| tray → **Unload keys** | menu | evict, but stay unlocked |
+| tray → **Quit**, window close, Ctrl-C | menu / console handler | evict, then exit |
+| workstation unlock | `WTS_SESSION_UNLOCK` | **re-unlock and push** (silent with DPAPI, one prompt with the passphrase tier) |
+
+Notes that matter in practice:
+
+* **"Idle" means idle.** The timer measures the session's last input, not "time since
+  unlock", so a session you are actively using keeps its keys indefinitely. On a machine
+  where something synthesises input events (`SendInput`), the idle timer may never fire —
+  lock the session instead; that path is a real notification, not a heuristic.
+* **Suspend/resume** is not a separate trigger: a resume is normally preceded by a lock, and
+  the lock evicts. If you suspend with the session unlocked, the keys stay until the idle
+  timeout or the next lock.
+* **The store key is not kept.** After the push it is dropped and wiped, so "Load keys" while
+  unlocked unlocks again (silent with DPAPI). This is why the tray can show *unlocked, 0 keys*
+  after an "Unload keys".
+* **The store file is only open during an unlock.** The helper does not hold the store
+  handle, so `wsecret set` keeps working while the helper runs (D10 makes an open handle
+  exclusive).
+
+---
+
+## 4. Recover when the helper dies with keys loaded
+
+Symptom: `ssh-add -l` still lists one of your `wsecret` keys, but no `wsecret-session.exe` is
+running (`Get-Process wsecret-session` is empty). This is expected: the helper is the only
+thing that evicts, so if it is killed hard (`TerminateProcess`, a bugcheck, a power loss) the
+keys stay in the agent until something removes them.
+
+**Fix, in order of preference:**
+
+```powershell
+# 1. the normal path: let the CLI remove the stored keys from the agent
+#    (the CLI does not read the DPAPI blob, so it asks for the passphrase)
+wsecret ssh unload                      # removes every *stored* key that is loaded
+wsecret ssh unload NAME                 # or just one
+
+# 2. if you cannot run the CLI, restart the agent service (drops every key, including
+#    keys you loaded by hand — that is the point of it being a blunt tool)
+Restart-Service ssh-agent               # needs elevation
+
+# 3. or sign out and back in — but only after the service restarted, because the agent
+#    outlives a logoff (docs/SSH-ON-WINDOWS.md §2)
+```
+
+Then start the helper again; it will re-push on its next unlock.
+
+**Why a hard kill is not a "wsecret bug":** `PROJECT.md` §3 forbids the helper from keeping a
+watchdog process, and the agent protocol has no "expire at" option on Windows (D2). The
+mitigations that *are* in place: the console handler turns Ctrl-C / console-close into a
+clean evict, the tray's Quit evicts before exiting, and `WM_DESTROY` evicts as a last resort.
+A `TerminateProcess` bypasses all three.
+
+**If the agent is not running at all**, nothing was pushed and there is nothing to clean up;
+the helper logs `ssh agent: …` and the tray shows `locked`.
+
+---
+
+## 5. Unlock tiers
+
+| tier | when it is used | what it costs |
+|---|---|---|
+| **DPAPI** (silent) | `<store>.unlock.dpapi` exists | no prompt at logon; any process running as you can call `CryptUnprotectData` too |
+| **passphrase** (parity) | no blob, or `--passphrase` | one prompt per unlock, on `CONIN$` with echo off; falls back to stdin with a warning when there is no console (`SECRET_NO_CONSOLE=1`, mintty, a service) |
+
+* `--passphrase` always wins, so you can always get back to the prompt without deleting the
+  blob.
+* The blob is **bound to the store**: it contains the header's master key and `opslimit` next
+  to the wrapped store key, so a swapped or edited store is refused with
+  `the DPAPI unlock blob is unusable: it was sealed for a different store`. Re-run
+  `--enrol-dpapi` after replacing a store.
+* The blob is created with the owner-only DACL from `docs/DEVIATIONS.md` D14
+  (`D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)`) and contains DPAPI ciphertext, never the raw
+  key.
+* A passphrase that decrypts nothing is a **failed unlock** (`exit 1`), not a silent
+  "unlocked, 0 keys" — at logon there is nobody to ask "retype it to confirm". A genuinely
+  empty store therefore cannot be unlocked with the passphrase tier; use `--enrol-dpapi` or
+  the CLI for that.
+
+---
+
+## 6. Logging and diagnostics
+
+* `--verbose` writes to **stderr only**: unlock tier, per-key `pushed`/`evicted`/`left alone`,
+  session events, idle decisions. Key *names* appear only at `--verbose`.
+* No files, no telemetry, no secrets. A passphrase, a private key or a ciphertext can never
+  reach the log: the logger takes `&str` and every call site builds it from names, counts and
+  tier labels.
+* `--no-tray` runs the same helper without the notification-area icon (session watching
+  still works) — useful for CI and for `--once`.
+* The tray tooltip is the state: `wsecret — locked` / `wsecret — unlocked, 2 keys`.
+
+---
+
+## 7. Residual risks that apply to this process
+
+These are the entries of `docs/SECURITY-R1.md` §4 that this process either inherits or
+introduces. They are stated here in plain language because the helper is where they become
+operational.
+
+1. **No per-use consent (HIGH, platform).** Once a key is in the Windows agent, *any* process
+   of that user — including malware — can authenticate with it silently. The eviction points
+   above shrink the window; they are not a gate. If you need a gate, you need the future
+   "own agent" option (`docs/SSH-ON-WINDOWS.md` §6, option B).
+2. **The agent is machine-wide (HIGH, platform).** It runs as `LocalSystem`, its pipe grants
+   read/write to *all authenticated users*, and keys survive logoff until eviction. On a
+   shared machine another account can list and use the keys this helper pushed. The helper
+   does not and cannot fix this; on a shared machine do not use the MS keystore at all.
+3. **Plaintext exists elsewhere (MEDIUM, inherent).** The agent process holds the private key
+   in cleartext; pagefile/hibernation/crash dumps may contain secrets. "Never written to disk
+   by wsecret" ≠ "never exists in plaintext anywhere". This helper adds no new copy: it
+   decrypts, pushes, and wipes (SECURITY-R1 M-01/M-02 are fixed in `wsecret-ssh`).
+4. **The DPAPI tier is a convenience tier (MEDIUM, opt-in).** `--enrol-dpapi` means the store
+   key is recoverable by any process running as you, with no gesture. It protects the blob at
+   rest (copied off the box, backups, synced folders) and nothing else. It is opt-in for
+   exactly this reason; the passphrase tier remains the strong one.
+5. **The passphrase is the whole vault (MEDIUM, inherent).** The KDF is CPU-only
+   (~1.7 ms/try at the default `opslimit = 10 000`), so a weak passphrase falls to an offline
+   attack on a copied store file. The helper's prompt does not change this.
+6. **A store that "suddenly looks empty" is an alarm, not a bug (MEDIUM, inherited).** After a
+   swap or tamper, unlock shows zero entries with no error (upstream behaviour). With the
+   passphrase tier the helper reports a failed unlock instead of a silent success; with the
+   DPAPI tier the header binding catches a swapped store. Neither catches a store that was
+   replaced *and* re-enrolled.
+7. **Environment variables steer secrets (LOW, inherited).** `SECRET_STORE` decides which
+   store is unlocked. `SSH_AUTH_SOCK` is deliberately ignored (D16); only
+   `WSECRET_SSH_AUTH_SOCK` can redirect the agent, and only because you set it.
+8. **A killed helper leaves keys behind (LOW, this process).** See §4. The window is "until
+   the next lock, logoff, idle timeout or manual unload".
+9. **The tray is a plain Win32 window (LOW, this process).** No UI toolkit is linked into the
+   process that holds key material (`PROJECT.md` §2.1). The tray shows counts and state only;
+   it never displays a secret, so `SetWindowDisplayAffinity` is not needed here (it is on the
+   app's secret-revealing surfaces).
+
+---
+
+## 8. Quick reference
+
+```
+wsecret-session [--store PATH] [--passphrase] [--idle-timeout SECS]
+                [--enrol-dpapi] [--install-autostart|--uninstall-autostart|--autostart-status]
+                [--verbose] [--no-tray] [--once] [--help]
+```
+
+| want | command |
+|---|---|
+| prove it works | `wsecret-session --no-tray --once` |
+| logon silently | `wsecret-session --enrol-dpapi` then `--install-autostart` |
+| keep a prompt at logon | do not enrol; `--install-autostart` only |
+| no tray icon | `--no-tray` |
+| evict sooner | `--idle-timeout 300` |
+| never evict on idle | `--idle-timeout 0` (lock/logoff still evict) |
+| see what it does | `--verbose` (stderr) |
+| check autostart | `--autostart-status` |
+| keys stuck after a crash | `wsecret ssh unload` |
+
+Exit codes: `0` success (including "another instance is already running"), `1` a reported
+failure, `2` an unusable command line.
