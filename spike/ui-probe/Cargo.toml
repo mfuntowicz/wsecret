@@ -1,0 +1,25 @@
+## Standalone spike workspace (docs/UI-STACK.md).
+##
+## This manifest is its own workspace root, so none of the probes below are
+## members of the repository workspace: `cargo test --workspace` / `cargo clippy
+## --workspace` at the repo root never see them, and `cargo` never tries to
+## resolve them against the root `[workspace.dependencies]`.
+##
+## Build with:  cargo build --manifest-path spike/ui-probe/Cargo.toml --release
+[workspace]
+resolver = "2"
+members = ["reactor-probe", "win32-probe", "tray-probe"]
+
+# Keep the probes' artefacts comparable with the shipping profile: this is a
+# size measurement, not a dev-loop build.
+[profile.release]
+strip = "debuginfo"
+
+# Mirrors the repository's shipping profile (`[profile.dist]` in the root
+# Cargo.toml) so the sizes in docs/UI-STACK.md are the sizes we would ship.
+[profile.dist]
+inherits = "release"
+panic = "abort"
+strip = true
+lto = true
+codegen-units = 1

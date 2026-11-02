@@ -76,6 +76,18 @@ Golden value that must keep passing:
 Out of scope for v1: browser integration, password autofill, cloud sync, macOS/Linux polish
 (the core must stay portable, but only Windows is tested).
 
+### 2.1 UI stack decision (settled, from `docs/UI-STACK.md`)
+
+* App window: `windows-reactor = "=0.100.0"` (WinUI 3), pinned exactly, **only** under
+  `crates/wsecret-app/src/ui/`. Requires Windows App Runtime 2.4+ (present on this machine).
+* Tray + logon helper: raw Win32, **zero dependencies**, in `crates/wsecret-session` — never link a
+  UI toolkit into the process that holds key material.
+* Never add the `windows` crate: it pulls `windows-core` 0.62 alongside 0.100.
+* Mica does not paint on raw Win32 here (measured), so it is a WinUI-only feature; Win32 windows
+  get the dark caption + rounded corners fallback.
+* Anything showing a secret must call `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`;
+  for WinUI reach the HWND via `FindWindowW(L"WinUIDesktopWin32WindowClass")`.
+
 ---
 
 ## 3. Security rules (review gate)

@@ -1,0 +1,10 @@
+[package]
+name = "tray-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Deliberately dependency-free: raw `extern "system"` declarations only, so the
+# measured binary size is the real cost of "shell + tray + menu" in the headless
+# helper. See docs/UI-STACK.md.
+[dependencies]

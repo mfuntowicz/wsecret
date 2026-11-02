@@ -1,0 +1,10 @@
+[package]
+name = "reactor-probe"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+# The stack named in docs/SSH-ON-WINDOWS.md §7.
+windows-reactor = "=0.100.0"

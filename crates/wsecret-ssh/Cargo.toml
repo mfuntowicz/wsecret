@@ -1,5 +1,6 @@
 [package]
 name = "wsecret-ssh"
+description = "SSH agent client + OpenSSH key container handling (no secret on disk)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,5 +10,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["keygen"]
+# Optional Ed25519 key generation (`ed25519-dalek`); see docs/DEVIATIONS.md D7.
+keygen = ["dep:ed25519-dalek"]
+
 [dependencies]
-hydrogen-sys = { workspace = true }
+ed25519-dalek = { version = "2", optional = true }
+
+[dev-dependencies]
+# Signature verification in the live agent test also needs the implementation
+# when the `keygen` feature is disabled.
+ed25519-dalek = "2"

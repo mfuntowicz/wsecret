@@ -38,3 +38,18 @@ Generating SSH keys in-process is required by "no plaintext key on disk" (shelli
 `ssh-keygen` writes files by design). Hand-rolling Ed25519 is unacceptable in a security tool, so
 the audited pure-Rust implementation is used, behind an optional feature. Parsing/serialisation of
 OpenSSH containers stays hand-written (no crate).
+
+## D8 — UI dependencies: `windows-reactor =0.100.0` (WinUI 3) for the window, raw Win32 for the tray
+Upstream has no GUI. v1 ships one, and the spike proved `windows-reactor` 0.100 builds and paints
+here (1.61 MiB `dist` exe, Mica works, `WDA_EXCLUDEFROMCAPTURE` works via
+`FindWindowW(L"WinUIDesktopWin32WindowClass")`) — but it requires the **Windows App Runtime 2.4+**
+at runtime, has no tray API, and exposes no `HWND`. Therefore: WinUI 3 only inside
+`crates/wsecret-app/src/ui/`, pinned exactly; the tray and the headless helper
+(`crates/wsecret-session`) stay dependency-free raw Win32. The `windows` crate must never enter
+the graph (it would pull `windows-core` 0.62 next to 0.100). Evidence: `docs/UI-STACK.md`.
+
+## D9 — `unsafe` allowed in `wsecret-session::sys` and `wsecret-app::sys`
+Win32 tray (`Shell_NotifyIconW`), session notifications (`WTSRegisterSessionNotification`),
+DPAPI/Hello unlock and `SetWindowDisplayAffinity` have no std equivalent. Confined to per-crate
+`sys` modules with `// SAFETY:` comments; crate roots keep `#![deny(unsafe_code)]` and allow it
+only there, exactly as `wsecret-core` does today.

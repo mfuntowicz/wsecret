@@ -1,0 +1,835 @@
+//! Transport to the Windows OpenSSH agent and a typed client on top of it.
+//!
+//! The default endpoint is `\\.\pipe\openssh-ssh-agent`, the machine-wide pipe
+//! served by the `ssh-agent` service. `SSH_AUTH_SOCK` overrides it: Win32-OpenSSH
+//! honours that variable too, so pointing both at the same pipe keeps `ssh`,
+//! `ssh-add` and `wsecret` consistent (see `docs/SSH-ON-WINDOWS.md` §5).
+//!
+//! # Framing and bounds
+//!
+//! Every request and reply is `uint32 length || payload`; both directions are
+//! capped at [`crate::proto::MAX_FRAME_LEN`] (1 MiB) *before* allocating.
+//!
+//! # Timeouts (and the one honest limitation)
+//!
+//! Each request gets a deadline (default [`DEFAULT_TIMEOUT`]). Connecting and
+//! **reading** honour it: the pipe is polled with `PeekNamedPipe` and
+//! `ReadFile` is only issued for bytes that are already buffered, so a silent or
+//! hung agent produces [`Error::Timeout`] instead of a hang.
+//!
+//! **Writes are not deadline-bounded.** `WriteFile` on a byte-mode named pipe
+//! blocks when the server's input buffer is full; interrupting it needs overlapped
+//! I/O (events + `CancelIoEx`), which v1 does not implement. In practice a
+//! request is at most ~1 MiB and the agent drains it immediately; a completely
+//! wedged agent that never reads could still block the calling thread inside
+//! `WriteFile`. This is documented rather than hidden.
+//!
+//! # No UI in this crate
+//!
+//! Errors are returned, never printed and never retried interactively: there is
+//! no place here to show a dialog or prompt. The CLI/session layer decides how to
+//! surface [`Error::AgentUnavailable`] (typically: "the ssh-agent service is not
+//! running") and whether to fall back to another unlock tier.
+
+use core::fmt;
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+use crate::key::SshKey;
+use crate::proto;
+use crate::sys;
+
+/// Default endpoint: the machine-wide OpenSSH agent pipe on Windows.
+pub const DEFAULT_PIPE_PATH: &str = r"\\.\pipe\openssh-ssh-agent";
+
+/// Environment variable that overrides the endpoint.
+const AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
+
+/// Default per-request deadline.
+///
+/// Generous enough for an agent under load, short enough that a wedged agent
+/// cannot freeze a logon helper forever.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The endpoint the agent client will use: `$SSH_AUTH_SOCK` when set, otherwise
+/// [`DEFAULT_PIPE_PATH`].
+///
+/// The variable is read as an `OsString` and lossily converted: a path that is
+/// not valid UTF-8 is still handed to Win32 (which takes UTF-16), but this
+/// helper's `String` view may contain replacement characters. Callers that need
+/// exact bytes should pass the path explicitly to [`Agent::connect`].
+pub fn default_agent_path() -> String {
+    resolve_agent_path(|name| std::env::var_os(name))
+}
+
+fn resolve_agent_path(mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>) -> String {
+    match lookup(AUTH_SOCK_ENV) {
+        Some(value) if !value.is_empty() => value.to_string_lossy().into_owned(),
+        _ => DEFAULT_PIPE_PATH.to_string(),
+    }
+}
+
+/// One framed request/reply exchange with an SSH agent.
+///
+/// Implementations own their framing; the client only hands them payloads. The
+/// trait exists so the protocol logic can be tested against
+/// [`FakeAgent`]/[`ScriptedTransport`] without a pipe, and so a future Unix
+/// socket or Pageant transport plugs in without touching the client.
+pub trait AgentTransport: fmt::Debug {
+    /// Send `request` (unframed payload) and return the reply payload.
+    ///
+    /// `timeout` is the total budget for the exchange. Implementations should
+    /// return [`Error::Timeout`] rather than block forever.
+    fn exchange(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>>;
+}
+
+/// Named-pipe transport for the Windows OpenSSH agent.
+#[derive(Debug)]
+pub struct PipeTransport {
+    pipe: sys::Pipe,
+    path: String,
+}
+
+impl PipeTransport {
+    /// Connect to `path`, waiting at most `timeout` for the pipe to become free.
+    pub fn connect(path: &str, timeout: Duration) -> Result<Self> {
+        let deadline = deadline_after(timeout);
+        let pipe = sys::Pipe::connect(path, deadline)?;
+        Ok(Self {
+            pipe,
+            path: path.to_string(),
+        })
+    }
+
+    /// Connect to [`default_agent_path`].
+    pub fn connect_default(timeout: Duration) -> Result<Self> {
+        Self::connect(&default_agent_path(), timeout)
+    }
+
+    /// The endpoint this transport is connected to (not secret).
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl AgentTransport for PipeTransport {
+    fn exchange(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        self.pipe.set_deadline(deadline_after(timeout));
+        exchange_stream(&mut self.pipe, request)
+    }
+}
+
+/// Write one frame and read one frame on any byte stream.
+///
+/// Shared by the pipe transport and the in-memory fakes, so the framing code
+/// under test is the same code that ships.
+fn exchange_stream<S: Read + Write>(stream: &mut S, payload: &[u8]) -> Result<Vec<u8>> {
+    let frame = proto::encode_frame(payload)?;
+    stream
+        .write_all(&frame)
+        .map_err(|error| Error::io("writing the agent request", error))?;
+    stream
+        .flush()
+        .map_err(|error| Error::io("flushing the agent request", error))?;
+    proto::read_frame(stream)
+}
+
+fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now)
+}
+
+/// A typed client for the SSH agent protocol.
+///
+/// Every method is one request/reply; the transport is pluggable for tests.
+#[derive(Debug)]
+pub struct Agent<T: AgentTransport> {
+    transport: T,
+    timeout: Duration,
+}
+
+impl Agent<PipeTransport> {
+    /// Connect to the agent at `path` with the default timeout.
+    pub fn connect(path: &str) -> Result<Self> {
+        Ok(Self::new(PipeTransport::connect(path, DEFAULT_TIMEOUT)?))
+    }
+
+    /// Connect to [`default_agent_path`] with the default timeout.
+    pub fn connect_default() -> Result<Self> {
+        Self::connect(&default_agent_path())
+    }
+}
+
+impl<T: AgentTransport> Agent<T> {
+    /// Wrap an already-connected transport.
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// Override the per-request deadline.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The per-request deadline currently in use.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Borrow the transport (to inspect a fake's recorded requests, say).
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Mutably borrow the transport, e.g. to arm a test fake.
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// Consume the client and return the transport.
+    pub fn into_transport(self) -> T {
+        self.transport
+    }
+
+    /// `SSH_AGENTC_REQUEST_IDENTITIES`: list the keys the agent holds.
+    pub fn identities(&mut self) -> Result<Vec<proto::Identity>> {
+        match self.request(&proto::request_identities())? {
+            proto::Response::Identities(identities) => Ok(identities),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// `SSH2_AGENTC_ADD_IDENTITY`: load `key` without constraints.
+    ///
+    /// The private key travels as the raw agent wire form
+    /// ([`SshKey::private_blob`]); it is never written to disk here.
+    pub fn add_identity(&mut self, key: &SshKey) -> Result<()> {
+        self.add_identity_with(key, None)
+    }
+
+    /// `SSH2_AGENTC_ADD_ID_CONSTRAINED` with a lifetime constraint.
+    ///
+    /// The Windows OpenSSH agent rejects this message (verified, see
+    /// `docs/SSH-ON-WINDOWS.md` §2); wsecret therefore owns eviction itself and
+    /// this is only useful against agents that implement the message.
+    pub fn add_identity_constrained(&mut self, key: &SshKey, lifetime: Duration) -> Result<()> {
+        let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX).max(1);
+        self.add_identity_with(key, Some(proto::Constraint::LifetimeSeconds(seconds)))
+    }
+
+    fn add_identity_with(
+        &mut self,
+        key: &SshKey,
+        constraint: Option<proto::Constraint>,
+    ) -> Result<()> {
+        let public_key = key.public_key()?;
+        let request = proto::encode_add_identity(
+            &key.ktype,
+            public_key,
+            &key.private_blob,
+            &key.comment,
+            constraint,
+        )?;
+        match self.request(&request)? {
+            proto::Response::Success => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// `SSH2_AGENTC_REMOVE_IDENTITY`: forget the key with this public blob.
+    ///
+    /// Removal is by public key blob, so it can only ever drop the key that was
+    /// named — never the user's other keys.
+    pub fn remove_identity(&mut self, public_blob: &[u8]) -> Result<()> {
+        let request = proto::encode_remove_identity(public_blob)?;
+        match self.request(&request)? {
+            proto::Response::Success => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// `SSH_AGENTC_SIGN_REQUEST`: sign `data` with the given key.
+    ///
+    /// Returns the signature blob (`string algorithm || string signature`); use
+    /// [`proto::split_signature_blob`] to take it apart. `flags` is forwarded
+    /// verbatim (0 for ed25519).
+    pub fn sign(&mut self, public_blob: &[u8], data: &[u8], flags: u32) -> Result<Vec<u8>> {
+        let request = proto::encode_sign_request(public_blob, data, flags)?;
+        match self.request(&request)? {
+            proto::Response::Signature(blob) => Ok(blob),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    fn request(&mut self, payload: &[u8]) -> Result<proto::Response> {
+        let reply = self.transport.exchange(payload, self.timeout)?;
+        proto::decode_response(&reply)
+    }
+}
+
+/// Map a reply that is not valid for the request onto a typed error.
+fn unexpected(response: proto::Response) -> Error {
+    match response {
+        proto::Response::Failure => Error::AgentFailure,
+        proto::Response::Unknown(kind) => Error::UnexpectedMessage(kind),
+        proto::Response::Success => Error::UnexpectedMessage(proto::SSH_AGENT_SUCCESS),
+        proto::Response::Identities(_) => {
+            Error::UnexpectedMessage(proto::SSH_AGENT_IDENTITIES_ANSWER)
+        }
+        proto::Response::Signature(_) => Error::UnexpectedMessage(proto::SSH_AGENT_SIGN_RESPONSE),
+    }
+}
+
+/// In-memory agent used by unit tests instead of the real pipe.
+///
+/// It keeps the same state model as the OpenSSH agent (a set of public key
+/// blobs) and exhibits the Windows agent's defining limitation: constrained
+/// adds are refused unless [`FakeAgent::with_constraints_support`] is used.
+///
+/// The signatures it returns are **placeholders** (64 zero bytes): the fake
+/// cannot sign. Tests that need a real signature must talk to a real agent (see
+/// `tests/live_agent.rs`).
+#[derive(Debug, Default)]
+pub struct FakeAgent {
+    identities: Vec<proto::Identity>,
+    requests: Vec<Vec<u8>>,
+    timeouts: Vec<Duration>,
+    supports_constraints: bool,
+    fail_next: bool,
+}
+
+impl FakeAgent {
+    /// A fake with no keys and no constraint support (like the Windows agent).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether `SSH2_AGENTC_ADD_ID_CONSTRAINED` is accepted.
+    #[must_use]
+    pub fn with_constraints_support(mut self, supported: bool) -> Self {
+        self.supports_constraints = supported;
+        self
+    }
+
+    /// Preload an identity, as if a key had been added earlier.
+    #[must_use]
+    pub fn with_identity(mut self, public_blob: Vec<u8>, comment: &str) -> Self {
+        self.identities.push(proto::Identity {
+            public_blob,
+            comment: comment.to_string(),
+        });
+        self
+    }
+
+    /// Payloads received so far, in order (framing excluded).
+    pub fn requests(&self) -> &[Vec<u8>] {
+        &self.requests
+    }
+
+    /// Timeouts the client passed in, in order.
+    pub fn timeouts(&self) -> &[Duration] {
+        &self.timeouts
+    }
+
+    /// Keys the fake currently holds.
+    pub fn keys(&self) -> &[proto::Identity] {
+        &self.identities
+    }
+
+    /// Make the next request return `SSH_AGENT_FAILURE` without changing state.
+    pub fn inject_failure(&mut self) {
+        self.fail_next = true;
+    }
+}
+
+impl AgentTransport for FakeAgent {
+    fn exchange(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        self.requests.push(request.to_vec());
+        self.timeouts.push(timeout);
+        if self.fail_next {
+            self.fail_next = false;
+            return Ok(vec![proto::SSH_AGENT_FAILURE]);
+        }
+        let mut reader = proto::Reader::new(request);
+        let kind = reader.read_u8()?;
+        match kind {
+            proto::SSH_AGENTC_REQUEST_IDENTITIES => {
+                reader.finish()?;
+                let mut reply = vec![proto::SSH_AGENT_IDENTITIES_ANSWER];
+                proto::push_uint32(&mut reply, self.identities.len() as u32);
+                for identity in &self.identities {
+                    proto::push_string(&mut reply, &identity.public_blob)?;
+                    proto::push_str(&mut reply, &identity.comment)?;
+                }
+                Ok(reply)
+            }
+            proto::SSH2_AGENTC_ADD_IDENTITY => {
+                let (_ktype, public_blob, comment) = read_add_identity(&mut reader)?;
+                reader.finish()?;
+                if !self
+                    .identities
+                    .iter()
+                    .any(|identity| identity.public_blob == public_blob)
+                {
+                    self.identities.push(proto::Identity {
+                        public_blob,
+                        comment,
+                    });
+                }
+                Ok(vec![proto::SSH_AGENT_SUCCESS])
+            }
+            proto::SSH2_AGENTC_ADD_ID_CONSTRAINED => {
+                if !self.supports_constraints {
+                    return Ok(vec![proto::SSH_AGENT_FAILURE]);
+                }
+                let (_ktype, public_blob, comment) = read_add_identity(&mut reader)?;
+                while !reader.is_empty() {
+                    match reader.read_u8()? {
+                        proto::SSH_AGENT_CONSTRAIN_LIFETIME => {
+                            reader.read_u32()?;
+                        }
+                        proto::SSH_AGENT_CONSTRAIN_CONFIRM => {}
+                        _ => {
+                            return Err(Error::Malformed {
+                                what: "agent constraint",
+                                reason: "unknown constraint tag",
+                            })
+                        }
+                    }
+                }
+                reader.finish()?;
+                if !self
+                    .identities
+                    .iter()
+                    .any(|identity| identity.public_blob == public_blob)
+                {
+                    self.identities.push(proto::Identity {
+                        public_blob,
+                        comment,
+                    });
+                }
+                Ok(vec![proto::SSH_AGENT_SUCCESS])
+            }
+            proto::SSH2_AGENTC_REMOVE_IDENTITY => {
+                let blob = reader.read_string()?.to_vec();
+                reader.finish()?;
+                let before = self.identities.len();
+                self.identities
+                    .retain(|identity| identity.public_blob != blob);
+                if self.identities.len() == before {
+                    Ok(vec![proto::SSH_AGENT_FAILURE])
+                } else {
+                    Ok(vec![proto::SSH_AGENT_SUCCESS])
+                }
+            }
+            proto::SSH_AGENTC_SIGN_REQUEST => {
+                let blob = reader.read_string()?.to_vec();
+                let _data = reader.read_string()?;
+                let _flags = reader.read_u32()?;
+                reader.finish()?;
+                if !self
+                    .identities
+                    .iter()
+                    .any(|identity| identity.public_blob == blob)
+                {
+                    return Ok(vec![proto::SSH_AGENT_FAILURE]);
+                }
+                let mut signature = Vec::new();
+                proto::push_str(&mut signature, "ssh-ed25519")?;
+                // Placeholder; see the type-level note above.
+                proto::push_string(&mut signature, &[0u8; 64])?;
+                let mut reply = vec![proto::SSH_AGENT_SIGN_RESPONSE];
+                proto::push_string(&mut reply, &signature)?;
+                Ok(reply)
+            }
+            _ => Ok(vec![proto::SSH_AGENT_FAILURE]),
+        }
+    }
+}
+
+fn read_add_identity(reader: &mut proto::Reader<'_>) -> Result<(String, Vec<u8>, String)> {
+    let ktype = reader.read_utf8()?.to_string();
+    let public_key = reader.read_string()?;
+    let _private = reader.read_string()?;
+    let comment = reader.read_string()?;
+    let public_blob = proto::encode_public_blob(&ktype, public_key)?;
+    Ok((
+        ktype,
+        public_blob,
+        String::from_utf8_lossy(comment).into_owned(),
+    ))
+}
+
+/// Returns pre-canned raw reply payloads, one per request.
+///
+/// This is how malformed/hostile agent replies are tested without a pipe; the
+/// replies are handed to the client verbatim, exactly like bytes off the wire.
+#[derive(Debug, Default)]
+pub struct ScriptedTransport {
+    replies: std::collections::VecDeque<Vec<u8>>,
+    requests: Vec<Vec<u8>>,
+    timeouts: Vec<Duration>,
+}
+
+impl ScriptedTransport {
+    /// Queue replies; a request with no queued reply gets `SSH_AGENT_FAILURE`.
+    pub fn new(replies: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        Self {
+            replies: replies.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Payloads received so far, in order.
+    pub fn requests(&self) -> &[Vec<u8>] {
+        &self.requests
+    }
+
+    /// Timeouts the client passed in, in order.
+    pub fn timeouts(&self) -> &[Duration] {
+        &self.timeouts
+    }
+}
+
+impl AgentTransport for ScriptedTransport {
+    fn exchange(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        self.requests.push(request.to_vec());
+        self.timeouts.push(timeout);
+        Ok(self
+            .replies
+            .pop_front()
+            .unwrap_or_else(|| vec![proto::SSH_AGENT_FAILURE]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Tests may unwrap freely; the library must not.
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::key::SshKey;
+
+    /// Deterministic ed25519 key: keeps the agent tests independent of the
+    /// optional `keygen` feature. Real generation is covered by the `key` tests
+    /// and by the live integration test.
+    fn key(comment: &str) -> SshKey {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static SEQUENCE: AtomicU8 = AtomicU8::new(0);
+        let step = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut seed = [0u8; 32];
+        for (index, byte) in seed.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_add(step);
+        }
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        let mut private_blob = seed.to_vec();
+        private_blob.extend_from_slice(&public);
+        SshKey {
+            ktype: "ssh-ed25519".to_string(),
+            public_blob: proto::encode_public_blob("ssh-ed25519", &public).unwrap(),
+            private_blob,
+            comment: comment.to_string(),
+        }
+    }
+
+    #[test]
+    fn default_path_is_the_windows_pipe_and_env_wins() {
+        let none = resolve_agent_path(|_| None);
+        assert_eq!(none, DEFAULT_PIPE_PATH);
+        assert_eq!(none, r"\\.\pipe\openssh-ssh-agent");
+
+        let empty = resolve_agent_path(|_| Some(std::ffi::OsString::new()));
+        assert_eq!(empty, DEFAULT_PIPE_PATH);
+
+        let custom = resolve_agent_path(|name| {
+            assert_eq!(name, "SSH_AUTH_SOCK");
+            Some(std::ffi::OsString::from(r"\\.\pipe\wsecret-agent"))
+        });
+        assert_eq!(custom, r"\\.\pipe\wsecret-agent");
+    }
+
+    #[test]
+    fn connecting_to_a_missing_pipe_fails_fast_with_a_typed_error() {
+        // Exercises the real Win32 transport (and the portable fallback) without
+        // needing an agent: the name cannot exist.
+        let path = r"\\.\pipe\wsecret-definitely-not-installed-9f2c";
+        let started = Instant::now();
+        let error = PipeTransport::connect(path, Duration::from_millis(500)).unwrap_err();
+        assert!(matches!(error, Error::AgentUnavailable(_)), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "connecting to a missing pipe should not block: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn identities_are_empty_on_a_fresh_fake() {
+        let mut agent = Agent::new(FakeAgent::new());
+        assert!(agent.identities().unwrap().is_empty());
+        assert_eq!(
+            agent.transport().requests()[0],
+            vec![proto::SSH_AGENTC_REQUEST_IDENTITIES]
+        );
+    }
+
+    #[test]
+    fn add_list_remove_cycle() {
+        let mut agent = Agent::new(FakeAgent::new());
+        let key = key("wsecret-selftest-cycle");
+        agent.add_identity(&key).unwrap();
+
+        let listed = agent.identities().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].public_blob, key.public_blob);
+        assert_eq!(listed[0].comment, "wsecret-selftest-cycle");
+
+        agent.remove_identity(&key.public_blob).unwrap();
+        assert!(agent.identities().unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_identity_wire_bytes_are_exactly_the_protocol_form() {
+        let key = key("cmt");
+        let mut agent = Agent::new(FakeAgent::new());
+        agent.add_identity(&key).unwrap();
+
+        let sent = &agent.transport().requests()[0];
+        let mut expected = vec![proto::SSH2_AGENTC_ADD_IDENTITY];
+        proto::push_str(&mut expected, "ssh-ed25519").unwrap();
+        proto::push_string(&mut expected, key.public_key().unwrap()).unwrap();
+        proto::push_string(&mut expected, &key.private_blob).unwrap();
+        proto::push_str(&mut expected, "cmt").unwrap();
+        assert_eq!(sent, &expected);
+        // 1 + (4+11) + (4+32) + (4+64) + (4+3) = 127 bytes.
+        assert_eq!(sent.len(), 127);
+        assert_eq!(proto::encode_frame(sent).unwrap().len(), sent.len() + 4);
+    }
+
+    /// Deterministic byte dump a reviewer can compare against `PROTOCOL.agent`.
+    /// Run with `--nocapture` to see the full hex string.
+    #[test]
+    fn add_identity_wire_bytes_for_a_fixed_key() {
+        let mut seed = [0u8; 32];
+        for (index, byte) in seed.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        let mut private_blob = seed.to_vec();
+        private_blob.extend_from_slice(&public);
+        let key = SshKey {
+            ktype: "ssh-ed25519".to_string(),
+            public_blob: proto::encode_public_blob("ssh-ed25519", &public).unwrap(),
+            private_blob,
+            comment: "wsecret-selftest-example".to_string(),
+        };
+
+        let mut agent = Agent::new(FakeAgent::new());
+        agent.add_identity(&key).unwrap();
+        let sent = &agent.transport().requests()[0];
+        let framed = proto::encode_frame(sent).unwrap();
+
+        let hex: String = framed.iter().map(|byte| format!("{byte:02x}")).collect();
+        println!("ADD_IDENTITY framed ({} bytes): {hex}", framed.len());
+
+        // Frame header: 4-byte big-endian length of the payload.
+        assert_eq!(&framed[..4], &(sent.len() as u32).to_be_bytes());
+        assert_eq!(framed[4], proto::SSH2_AGENTC_ADD_IDENTITY);
+        // key type: string "ssh-ed25519"
+        assert_eq!(&framed[5..9], &[0, 0, 0, 11]);
+        assert_eq!(&framed[9..20], b"ssh-ed25519");
+        // public key: string of 32 bytes
+        assert_eq!(&framed[20..24], &[0, 0, 0, 32]);
+        assert_eq!(&framed[24..56], &public);
+        // private key: string of 64 bytes = seed || public key
+        assert_eq!(&framed[56..60], &[0, 0, 0, 64]);
+        assert_eq!(&framed[60..92], &seed);
+        assert_eq!(&framed[92..124], &public);
+        // comment: string
+        assert_eq!(&framed[124..128], &[0, 0, 0, 24]);
+        assert_eq!(&framed[128..152], b"wsecret-selftest-example");
+        assert_eq!(framed.len(), 152);
+    }
+
+    #[test]
+    fn adding_the_same_key_twice_is_idempotent_in_our_fake() {
+        let mut agent = Agent::new(FakeAgent::new());
+        let key = key("dupe");
+        agent.add_identity(&key).unwrap();
+        agent.add_identity(&key).unwrap();
+        assert_eq!(agent.identities().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn constrained_add_is_refused_like_the_windows_agent() {
+        let mut agent = Agent::new(FakeAgent::new());
+        let key = key("constrained");
+        let error = agent
+            .add_identity_constrained(&key, Duration::from_secs(30))
+            .unwrap_err();
+        assert!(matches!(error, Error::AgentFailure), "{error}");
+        // The request did use message type 25 and carried the lifetime tag.
+        let sent = &agent.transport().requests()[0];
+        assert_eq!(sent[0], proto::SSH2_AGENTC_ADD_ID_CONSTRAINED);
+        assert_eq!(&sent[sent.len() - 5..], &[1, 0, 0, 0, 30]);
+    }
+
+    #[test]
+    fn constrained_add_works_when_the_agent_supports_it() {
+        let mut agent = Agent::new(FakeAgent::new().with_constraints_support(true));
+        let key = key("constrained-ok");
+        agent
+            .add_identity_constrained(&key, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(agent.identities().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn constrained_lifetime_is_clamped_to_at_least_one_second() {
+        let mut agent = Agent::new(FakeAgent::new().with_constraints_support(true));
+        let key = key("clamp");
+        agent
+            .add_identity_constrained(&key, Duration::from_millis(1))
+            .unwrap();
+        let sent = &agent.transport().requests()[0];
+        assert_eq!(&sent[sent.len() - 4..], &[0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn sign_returns_the_signature_blob_and_forwards_flags() {
+        let mut agent = Agent::new(FakeAgent::new());
+        let key = key("signer");
+        agent.add_identity(&key).unwrap();
+        let signature = agent
+            .sign(
+                &key.public_blob,
+                b"challenge",
+                proto::SSH_AGENT_RSA_SHA2_512,
+            )
+            .unwrap();
+        let (algorithm, bytes) = proto::split_signature_blob(&signature).unwrap();
+        assert_eq!(algorithm, "ssh-ed25519");
+        assert_eq!(bytes.len(), 64);
+
+        // The last request is the sign request: blob, data, flags.
+        let sent = agent.transport().requests().last().unwrap();
+        assert_eq!(sent[0], proto::SSH_AGENTC_SIGN_REQUEST);
+        let mut reader = proto::Reader::new(&sent[1..]);
+        assert_eq!(reader.read_string().unwrap(), key.public_blob.as_slice());
+        assert_eq!(reader.read_string().unwrap(), b"challenge");
+        assert_eq!(reader.read_u32().unwrap(), proto::SSH_AGENT_RSA_SHA2_512);
+    }
+
+    #[test]
+    fn signing_with_an_unknown_key_fails() {
+        let mut agent = Agent::new(FakeAgent::new());
+        let key = key("absent");
+        assert!(matches!(
+            agent.sign(&key.public_blob, b"data", 0),
+            Err(Error::AgentFailure)
+        ));
+    }
+
+    #[test]
+    fn removing_an_unknown_key_fails() {
+        let mut agent = Agent::new(FakeAgent::new());
+        let key = key("unknown");
+        assert!(matches!(
+            agent.remove_identity(&key.public_blob),
+            Err(Error::AgentFailure)
+        ));
+    }
+
+    #[test]
+    fn agent_failure_is_reported_for_every_operation() {
+        let mut agent = Agent::new(FakeAgent::new());
+        let key = key("failure");
+        agent.transport_mut().inject_failure();
+        assert!(matches!(agent.identities(), Err(Error::AgentFailure)));
+        agent.transport_mut().inject_failure();
+        assert!(matches!(agent.add_identity(&key), Err(Error::AgentFailure)));
+        agent.transport_mut().inject_failure();
+        assert!(matches!(
+            agent.remove_identity(&key.public_blob),
+            Err(Error::AgentFailure)
+        ));
+        agent.transport_mut().inject_failure();
+        assert!(matches!(
+            agent.sign(&key.public_blob, b"x", 0),
+            Err(Error::AgentFailure)
+        ));
+    }
+
+    #[test]
+    fn a_success_reply_to_the_wrong_request_is_typed() {
+        let mut agent = Agent::new(ScriptedTransport::new([vec![proto::SSH_AGENT_SUCCESS]]));
+        let error = agent.identities().unwrap_err();
+        assert!(
+            matches!(error, Error::UnexpectedMessage(proto::SSH_AGENT_SUCCESS)),
+            "{error}"
+        );
+
+        let mut agent = Agent::new(ScriptedTransport::new([vec![0x7f]]));
+        let error = agent.identities().unwrap_err();
+        assert!(matches!(error, Error::UnexpectedMessage(0x7f)), "{error}");
+    }
+
+    #[test]
+    fn malformed_replies_are_typed_errors_never_panics() {
+        let replies: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![proto::SSH_AGENT_IDENTITIES_ANSWER],
+            vec![proto::SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 2, 0, 0, 0, 1],
+            vec![proto::SSH_AGENT_IDENTITIES_ANSWER, 0xff, 0xff, 0xff, 0xff],
+            vec![proto::SSH_AGENT_SIGN_RESPONSE, 0, 0, 0, 9, 1],
+            vec![proto::SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0, 0xff],
+        ];
+        for reply in replies {
+            let mut agent = Agent::new(ScriptedTransport::new([reply.clone()]));
+            let result = agent.identities();
+            assert!(result.is_err(), "accepted reply {reply:?}");
+        }
+    }
+
+    #[test]
+    fn timeout_is_forwarded_to_the_transport() {
+        let mut agent =
+            Agent::new(ScriptedTransport::new([])).with_timeout(Duration::from_millis(42));
+        assert_eq!(agent.timeout(), Duration::from_millis(42));
+        let _ = agent.identities();
+        assert_eq!(agent.transport().timeouts(), &[Duration::from_millis(42)]);
+        assert_eq!(Agent::new(FakeAgent::new()).timeout(), DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn transport_errors_are_propagated() {
+        #[derive(Debug)]
+        struct Broken;
+        impl AgentTransport for Broken {
+            fn exchange(&mut self, _request: &[u8], _timeout: Duration) -> Result<Vec<u8>> {
+                Err(Error::Timeout {
+                    operation: "reading the agent reply",
+                })
+            }
+        }
+        let mut agent = Agent::new(Broken);
+        assert!(matches!(agent.identities(), Err(Error::Timeout { .. })));
+    }
+
+    #[test]
+    fn into_transport_returns_recorded_requests() {
+        let agent = Agent::new(FakeAgent::new());
+        let mut agent = agent;
+        let _ = agent.identities();
+        let transport = agent.into_transport();
+        assert_eq!(transport.requests().len(), 1);
+    }
+}
