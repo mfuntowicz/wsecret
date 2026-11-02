@@ -64,6 +64,7 @@ extern "system" {
     fn SetClipboardData(format: u32, memory: *mut c_void) -> *mut c_void;
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -288,7 +289,66 @@ fn wipe_utf16(units: &mut [u16]) {
     }
 }
 
+/// The three clipboard formats Windows 10/11 use to opt a copy out of history,
+/// cloud sync and clipboard listeners (SECURITY-R3 R3-H-02).
+///
+/// They are not in the SDK headers as constants because they are registered by
+/// name at runtime, and a DWORD `0` in each means "do not keep this".
+const EXCLUSION_FORMATS: [&str; 3] = [
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+    "ExcludeClipboardContentFromMonitorProcessing",
+];
+
+/// Put a DWORD `0` under one registered format name.
+///
+/// Returns `false` when the format could not be registered or the block could not
+/// be allocated; the caller keeps the text copy working either way (the exclusion
+/// is a mitigation, not the copy itself).
+///
+/// # Safety
+///
+/// The caller must have the clipboard open on this thread.
+unsafe fn set_exclusion_format(name: &str) -> bool {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+    let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+    if format == 0 {
+        return false;
+    }
+    // SAFETY: four bytes is the size of the DWORD being stored.
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) };
+    if memory.is_null() {
+        return false;
+    }
+    // SAFETY: `memory` is a fresh four-byte GMEM_MOVEABLE block.
+    let destination = unsafe { GlobalLock(memory) } as *mut u32;
+    if destination.is_null() {
+        // SAFETY: the block is ours and has not been handed to anyone else.
+        unsafe { GlobalFree(memory) };
+        return false;
+    }
+    // SAFETY: `destination` addresses four writable bytes.
+    unsafe {
+        core::ptr::write_volatile(destination, 0);
+        GlobalUnlock(memory);
+    }
+    // SAFETY: the clipboard is open (the caller's contract) and `memory` is a
+    // four-byte block the system may take ownership of.
+    let stored = unsafe { !SetClipboardData(format, memory).is_null() };
+    if !stored {
+        // SAFETY: the system did not take ownership, so the block is still ours.
+        unsafe { GlobalFree(memory) };
+    }
+    stored
+}
+
 /// Replace the clipboard contents with `text` (`CF_UNICODETEXT`).
+///
+/// The three exclusion formats are written in the same open/close bracket, so a
+/// copied secret does not land in the Win+V history or in Cloud Clipboard
+/// (SECURITY-R3 R3-H-02). They are best effort: if Windows refuses them the text
+/// is still copied, and the 30-second clear still runs.
 pub fn clipboard_set_text(text: &str) -> Result<(), String> {
     let mut units: Vec<u16> = Vec::with_capacity(text.len() + 1);
     units.extend(text.encode_utf16());
@@ -315,9 +375,15 @@ pub fn clipboard_set_text(text: &str) -> Result<(), String> {
             GlobalUnlock(memory);
         }
         open_clipboard()?;
-        // SAFETY: the clipboard is open on this thread, so both calls are legal.
+        // SAFETY: the clipboard is open on this thread, so every call in this
+        // block is legal, and `set_exclusion_format` documents that requirement.
         let stored = unsafe {
             let emptied = EmptyClipboard() != 0;
+            if emptied {
+                for name in EXCLUSION_FORMATS {
+                    let _ = set_exclusion_format(name);
+                }
+            }
             let stored = emptied && !SetClipboardData(CF_UNICODETEXT, memory).is_null();
             CloseClipboard();
             stored

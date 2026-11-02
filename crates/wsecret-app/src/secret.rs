@@ -61,6 +61,21 @@ impl fmt::Debug for SecretText {
     }
 }
 
+/// A passphrase in a wrapper whose [`fmt::Debug`] never prints the value.
+///
+/// SECURITY-R3 R3-L-02 / REVIEW-R3 R3-12: `Msg` derives `Debug` and carried
+/// `PassphraseChanged(String)`, so the full passphrase would have been printed into
+/// any diagnostic log that formatted a message. The payload is still a `String`
+/// (the toolkit hands one over), but it can no longer be formatted by accident.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Redacted(pub String);
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
 /// Compare two byte strings without an early exit on the first difference.
 ///
 /// The length is compared first and is not secret-dependent in the one place this
@@ -125,6 +140,17 @@ mod tests {
         assert!(rendered.contains('a'));
         let empty = SecretText::new(Vec::new());
         assert!(empty.as_bytes().is_empty());
+    }
+
+    /// SECURITY-R3 R3-L-02: the passphrase must never appear in `Debug` output.
+    #[test]
+    fn sec_r3_l02_the_passphrase_wrapper_redacts_its_debug() {
+        let passphrase = Redacted("correct horse battery staple".to_string());
+        let text = format!("{passphrase:?}");
+        assert_eq!(text, "<redacted>");
+        assert!(!text.contains("horse"));
+        assert_eq!(passphrase.0, "correct horse battery staple");
+        assert!(Redacted::default().0.is_empty());
     }
 
     #[test]

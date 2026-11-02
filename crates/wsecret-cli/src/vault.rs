@@ -54,11 +54,28 @@ impl Vault {
         allow_prompt: bool,
     ) -> Result<Vault, Failure> {
         let path = app.store_path().to_path_buf();
-        let store = if writable {
-            Store::open_rw(&path)?
+        // The ceiling is the caller's policy (`--max-opslimit`, deviation D17), not
+        // a format rule: the parser accepts whatever upstream accepts (REVIEW-R2
+        // R2-1), and the default here is "no ceiling, warn instead".
+        let opened = if writable {
+            Store::open_rw_with_limit(&path, app.max_opslimit())
         } else {
-            Store::open(&path)?
+            Store::open_with_limit(&path, app.max_opslimit())
         };
+        let store = match opened {
+            Ok(store) => store,
+            // REVIEW-R2 R2-5: upstream prints the path it could not find, and that
+            // is the only part of the message that says *which* store was meant.
+            Err(wsecret_core::Error::StoreNotFound) => {
+                return Err(Failure::Fatal(Error::StoreNotFound {
+                    path: path.display().to_string(),
+                }))
+            }
+            Err(error) => return Err(Failure::Fatal(Error::Core(error))),
+        };
+        // Before the prompt, so the user sees why the unlock is about to take
+        // seconds — once per process, on stderr.
+        app.warn_slow_opslimit(store.opslimit())?;
         if !allow_prompt {
             // Upstream `s_exit(0)`: a caller that may not prompt and has no
             // trusted-zone key simply stops, successfully and silently.

@@ -46,6 +46,12 @@ pub const ENV_NO_CONSOLE: &str = "SECRET_NO_CONSOLE";
 /// Environment variable that forces the "stdout is a terminal" answers.
 pub const ENV_FORCE_TTY: &str = "SECRET_FORCE_TTY";
 
+/// Environment variable that sets the `opslimit` policy ceiling (deviation D17).
+pub const ENV_MAX_OPSLIMIT: &str = "WSECRET_MAX_OPSLIMIT";
+
+/// Environment variable that forbids prompts (deviation D18).
+pub const ENV_NONINTERACTIVE: &str = "WSECRET_NONINTERACTIVE";
+
 /// The two input paths and the two output streams of the CLI.
 pub trait Term: fmt::Debug {
     /// `isatty(0)`: selects `Secret: ` prompt versus a raw stdin read.
@@ -63,6 +69,13 @@ pub trait Term: fmt::Debug {
 
     /// Upstream `s_read(0, …)`: raw bytes from stdin, no trimming.
     fn read_stdin(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure>;
+
+    /// Whether [`Term::prompt`] would need a human at a keyboard.
+    ///
+    /// True when the prompt would open the console, or when it would read a
+    /// terminal's stdin (where the line is echoed). False for a pipe or a file,
+    /// which is what `--non-interactive` automation relies on (D18).
+    fn prompt_is_interactive(&self) -> bool;
 
     /// Write to stdout.
     fn out(&mut self, bytes: &[u8]) -> Result<(), Failure>;
@@ -97,6 +110,12 @@ pub fn validate_line(raw: &[u8], max: usize) -> Result<Vec<u8>, LineError> {
         Some((b'\r', body)) => body,
         _ => rest,
     };
+    // Upstream `read(fd, buf, size)` accepts at most `size - 1` characters: the
+    // newline has to fit inside the same buffer. A line of exactly `max` bytes is
+    // therefore `Input too long!` on both paths (REVIEW-R2 R2-6).
+    if line.len() >= max {
+        return Err(LineError::TooLong);
+    }
     if line.iter().any(|&byte| byte < b' ') {
         return Err(LineError::Invalid);
     }
@@ -159,7 +178,7 @@ impl RealTerm {
             drop(echo);
             return Err(error);
         }
-        let line = console.read_line(max).map_err(line_error);
+        let line = console.read_line(max + 2).map_err(line_error);
         // Restore echo before the newline, like upstream's tcsetattr-then-"\n".
         drop(echo);
         let newline = console.write("\n").map_err(console_error);
@@ -238,6 +257,13 @@ impl Term for RealTerm {
 
     fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
         if self.no_console {
+            // REVIEW-R2 R2-4: with `SECRET_NO_CONSOLE=1` the stdin path has echo
+            // on, so a passphrase typed at a terminal would land in scrollback.
+            // Automation (piped stdin) is unaffected; a terminal is a hard error
+            // rather than a silent leak.
+            if io::stdin().is_terminal() {
+                return Err(Failure::Fatal(Error::NoConsoleEcho));
+            }
             return Ok(Zeroizing::new(self.stdin_prompt(text, max)?));
         }
         match self.console_prompt(text, max) {
@@ -249,6 +275,12 @@ impl Term for RealTerm {
             Err(Failure::Fatal(Error::ConsoleBusy)) => Err(Failure::Fatal(Error::ConsoleBusy)),
             Err(other) => Err(other),
         }
+    }
+
+    fn prompt_is_interactive(&self) -> bool {
+        // The console path always needs a human; the stdin path does only when
+        // stdin is a terminal (a pipe is scripted input).
+        !self.no_console || io::stdin().is_terminal()
     }
 
     fn read_stdin(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
@@ -366,6 +398,10 @@ impl Term for FakeTerm {
         Ok(Zeroizing::new(answer))
     }
 
+    fn prompt_is_interactive(&self) -> bool {
+        self.stdin_tty
+    }
+
     fn read_stdin(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
         let take = max.min(self.stdin.len());
         let bytes: Vec<u8> = self.stdin.drain(..take).collect();
@@ -451,6 +487,10 @@ impl Term for SharedTerm {
 
     fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
         self.0.borrow_mut().prompt(text, max)
+    }
+
+    fn prompt_is_interactive(&self) -> bool {
+        self.0.borrow().prompt_is_interactive()
     }
 
     fn read_stdin(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
@@ -554,5 +594,17 @@ mod tests {
         assert!(term.no_console);
         let plain = RealTerm::new(false, false);
         assert!(!plain.no_console);
+    }
+
+    /// REVIEW-R2 R2-4 / deviation D18: "would this prompt need a human?" is what
+    /// `--non-interactive` keys on. The console path always does; the
+    /// `SECRET_NO_CONSOLE` path does only when stdin is a terminal (which is also
+    /// the case the echo guard refuses).
+    #[test]
+    fn r2_4_only_a_console_or_a_terminal_stdin_counts_as_interactive() {
+        // No `SECRET_NO_CONSOLE`: the console prompt is always interactive.
+        assert!(RealTerm::new(false, false).prompt_is_interactive());
+        // `SECRET_NO_CONSOLE` with a pipe (the automation path): not interactive.
+        assert!(!RealTerm::new(false, true).prompt_is_interactive());
     }
 }

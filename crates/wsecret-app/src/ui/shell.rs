@@ -24,7 +24,7 @@ use windows_reactor::*;
 
 use crate::cli::Options;
 use crate::clipboard::ClearOutcome;
-use crate::secret::SecretText;
+use crate::secret::{Redacted, SecretText};
 use crate::sshkeys::PublicKeyRow;
 use crate::sys;
 use crate::vault::{self, ListResult, SharedSession, TotpSnapshot};
@@ -145,10 +145,9 @@ impl SshState {
 }
 
 /// One thing the UI can ask for, or be told.
-#[derive(Debug)]
 pub enum Msg {
     // ---- lock screen -------------------------------------------------------
-    PassphraseChanged(String),
+    PassphraseChanged(Redacted),
     Unlock,
     Unlocked(Box<Result<(SharedSession, ListResult), String>>),
     SilentProbed(String),
@@ -160,13 +159,13 @@ pub enum Msg {
     Select(Option<usize>),
     Refresh,
     Refreshed(Box<Result<ListResult, String>>),
-    Ticked(Box<TickReport>),
+    Ticked(u64, Box<TickReport>),
     Copy,
-    Copied(Box<Result<vault::Copied, String>>),
+    Copied(u64, Box<Result<vault::Copied, String>>),
     ClipboardDue([u8; 20]),
     ClipboardChecked(Box<ClearOutcome>),
     Reveal,
-    Revealed(Box<Result<RevealInput, String>>),
+    Revealed(u64, Box<Result<RevealInput, String>>),
     Page(Page),
 
     // ---- ssh ---------------------------------------------------------------
@@ -180,6 +179,15 @@ pub enum Msg {
     // ---- lifecycle ---------------------------------------------------------
     WindowReady(Box<Result<WindowReady, String>>),
     SmokeClose,
+}
+
+impl std::fmt::Debug for Msg {
+    /// SECURITY-R3 R3-L-02: `Msg` carries the passphrase (`PassphraseChanged`), so
+    /// the derived `Debug` would print it into any diagnostic log that formatted a
+    /// message. Nothing is printed but the type, which is all a log needs.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Msg(..)")
+    }
 }
 
 /// One TOTP reading, tied to the entry it was computed for.
@@ -217,6 +225,13 @@ pub(super) struct Shell {
 
     started: Instant,
     window_ready: Option<WindowReady>,
+
+    /// Bumped by every lock. A background task that started before the bump must
+    /// not deliver a secret afterwards (REVIEW-R3 R3-6).
+    epoch: u64,
+    /// Which TOTP tick chain is current, so `Select`/`Refresh` cannot multiply
+    /// chains (REVIEW-R3 R3-10).
+    tick_serial: u64,
 
     // lock screen
     pub(super) passphrase: wsecret_core::Zeroizing<String>,
@@ -272,7 +287,12 @@ impl Shell {
     }
 
     /// Spawn the one-second TOTP tick, but only while a TOTP entry is selected.
-    fn schedule_tick(&self, context: &ComponentContext<Self>) {
+    ///
+    /// REVIEW-R3 R3-10: every `Select`/`Refresh` used to spawn another chain while
+    /// the old one was still sleeping, so clicking the same row N times left N
+    /// concurrent one-second chains (N decrypts per second). Each chain now carries
+    /// the serial it was spawned with, and only the current one re-arms.
+    fn schedule_tick(&mut self, context: &ComponentContext<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -282,6 +302,8 @@ impl Shell {
         if !vault::is_totp_name(&name) {
             return;
         }
+        self.tick_serial = self.tick_serial.wrapping_add(1);
+        let serial = self.tick_serial;
         let _ = context.spawn_background(move |token| {
             if !token.is_cancelled() {
                 // Align to the next wall-clock second so the countdown changes with
@@ -293,7 +315,7 @@ impl Shell {
                 std::thread::sleep(wait);
             }
             let result = vault::totp(&session, &name);
-            Msg::Ticked(Box::new(TickReport { name, result }))
+            Msg::Ticked(serial, Box::new(TickReport { name, result }))
         });
     }
 
@@ -308,6 +330,14 @@ impl Shell {
 
     fn start_unlock(&mut self, context: &ComponentContext<Self>) {
         if self.unlocking {
+            return;
+        }
+        // REVIEW-R3 R3-5 / SECURITY-R3 R3-M-02: this window shows TOTP codes and
+        // revealed secrets, so it may only unlock once `WDA_EXCLUDEFROMCAPTURE` is
+        // confirmed by a read-back. A silent fail-open is the wrong default for the
+        // one window that draws secrets.
+        if let Err(reason) = capture_gate(self.input.smoke, self.window_ready.as_ref()) {
+            self.unlock_error = Some(reason);
             return;
         }
         if self.passphrase.is_empty() {
@@ -447,15 +477,24 @@ impl Shell {
             self.status = "select an entry first".to_string();
             return;
         };
-        let _ = context
-            .spawn_background(move |_token| Msg::Copied(Box::new(vault::copy(&session, &name))));
+        let epoch = self.epoch;
+        let _ = context.spawn_background(move |_token| {
+            Msg::Copied(epoch, Box::new(vault::copy(&session, &name)))
+        });
     }
 
     fn finish_copy(
         &mut self,
+        epoch: u64,
         outcome: Result<vault::Copied, String>,
         context: &ComponentContext<Self>,
     ) {
+        // REVIEW-R3 R3-6: the vault was locked while this copy was in flight, so
+        // the secret must not reach the clipboard after the lock.
+        if !still_current(epoch, self.epoch, self.session.is_some()) {
+            self.status = "the vault was locked before the copy finished".to_string();
+            return;
+        }
         match outcome {
             Ok(copied) => {
                 self.clipboard_stamp = Some(copied.fingerprint);
@@ -467,6 +506,9 @@ impl Shell {
                 self.clipboard_note = Some(note.clone());
                 self.status = note;
                 let stamp = copied.fingerprint;
+                // REVIEW-R3 R3-11: remember it process-wide so the teardown can
+                // still clear it if the window closes before the timer fires.
+                crate::clipboard::remember_pending(stamp);
                 let _ = context.spawn_background(move |_token| {
                     std::thread::sleep(CLIPBOARD_LIFETIME);
                     Msg::ClipboardDue(stamp)
@@ -492,21 +534,29 @@ impl Shell {
             return;
         };
         let report = self.input.smoke;
+        let epoch = self.epoch;
         let _ = context.spawn_background(move |_token| {
             let result = vault::secret_for(&session, &name).map(|secret| RevealInput {
                 name,
                 secret,
                 report,
             });
-            Msg::Revealed(Box::new(result))
+            Msg::Revealed(epoch, Box::new(result))
         });
     }
 
     fn finish_reveal(
         &mut self,
+        epoch: u64,
         outcome: Result<RevealInput, String>,
         context: &ComponentContext<Self>,
     ) {
+        // REVIEW-R3 R3-6: "Lock vault" was clicked while the decrypt was running.
+        // Opening the reveal window now would show a secret from a locked vault.
+        if !still_current(epoch, self.epoch, self.session.is_some()) {
+            self.status = "the vault was locked before the reveal finished".to_string();
+            return;
+        }
         match outcome {
             Ok(input) => {
                 let root = View::component::<RevealView>(input);
@@ -536,6 +586,10 @@ impl Shell {
 
     fn finish_lock(&mut self, evicted: vault::Evicted) {
         self.locking = false;
+        // REVIEW-R3 R3-6: anything already in flight belongs to the old epoch and
+        // must be dropped instead of delivering a secret after the lock.
+        self.epoch = self.epoch.wrapping_add(1);
+        self.tick_serial = self.tick_serial.wrapping_add(1);
         // Lock locally whatever the agent said: a failed eviction must not keep the
         // vault open (fail closed).
         self.session = None;
@@ -593,7 +647,12 @@ impl Shell {
         });
     }
 
-    fn apply_tick(&mut self, report: TickReport, context: &ComponentContext<Self>) {
+    fn apply_tick(&mut self, serial: u64, report: TickReport, context: &ComponentContext<Self>) {
+        if serial != self.tick_serial {
+            // REVIEW-R3 R3-10: a superseded chain (another Select/Refresh happened)
+            // must not re-arm, or the chains multiply.
+            return;
+        }
         if self.selected_name().as_deref() != Some(report.name.as_str()) {
             // The selection moved on while the tick was in flight.
             return;
@@ -636,6 +695,8 @@ impl Component for Shell {
             silent: silent_unlock_note(),
             started,
             window_ready: None,
+            epoch: 0,
+            tick_serial: 0,
             passphrase: wsecret_core::Zeroizing::new(
                 input
                     .smoke_passphrase
@@ -665,7 +726,7 @@ impl Component for Shell {
     fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
         match message {
             Msg::PassphraseChanged(value) => {
-                self.passphrase = wsecret_core::Zeroizing::new(value);
+                self.passphrase = wsecret_core::Zeroizing::new(value.0);
                 self.unlock_error = None;
             }
             Msg::Unlock => self.start_unlock(context),
@@ -695,6 +756,10 @@ impl Component for Shell {
                 });
             }
             Msg::Refreshed(outcome) => match *outcome {
+                // REVIEW-R3 R3-18: an in-flight refresh must not repopulate the
+                // list after a lock (the names are not secrets, but "lock drops the
+                // vault" should be true of the state too).
+                _ if self.session.is_none() => {}
                 Ok(list) => {
                     self.status = format!("{} entries", list.names.len());
                     self.names = list.names;
@@ -712,16 +777,17 @@ impl Component for Shell {
                 }
                 Err(error) => self.status = error,
             },
-            Msg::Ticked(report) => self.apply_tick(*report, context),
+            Msg::Ticked(serial, report) => self.apply_tick(serial, *report, context),
 
             Msg::Copy => self.start_copy(context),
-            Msg::Copied(outcome) => self.finish_copy(*outcome, context),
+            Msg::Copied(epoch, outcome) => self.finish_copy(epoch, *outcome, context),
             Msg::ClipboardDue(stamp) => {
                 let _ = context.spawn_background(move |_token| {
                     Msg::ClipboardChecked(Box::new(vault::clear_clipboard(&stamp)))
                 });
             }
             Msg::ClipboardChecked(outcome) => {
+                crate::clipboard::forget_pending();
                 self.clipboard_stamp = None;
                 let message = outcome.message();
                 self.clipboard_note = Some(message.clone());
@@ -729,7 +795,7 @@ impl Component for Shell {
             }
 
             Msg::Reveal => self.start_reveal(context),
-            Msg::Revealed(outcome) => self.finish_reveal(*outcome, context),
+            Msg::Revealed(epoch, outcome) => self.finish_reveal(epoch, *outcome, context),
 
             Msg::Page(page) => {
                 self.page = page;
@@ -841,6 +907,49 @@ fn probe_silent_unlock() -> String {
     )
 }
 
+/// Whether a background result still belongs to the current vault generation.
+///
+/// REVIEW-R3 R3-6: `Copy`/`Reveal` spawn a task that decrypts off the UI thread. If
+/// "Lock vault" is clicked while it runs, the result arrives after `session` was
+/// dropped — and it used to be delivered anyway, so a secret could reach the
+/// clipboard or the reveal window while the app said "locked". `finish_lock` bumps
+/// `epoch`, and every result carries the epoch it was spawned with.
+fn still_current(epoch: u64, current: u64, session_open: bool) -> bool {
+    epoch == current && session_open
+}
+
+/// Whether secrets may be shown in the main window (REVIEW-R3 R3-5).
+///
+/// The main window draws TOTP codes and the revealed secret, so it is only allowed
+/// to unlock once `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` has been
+/// applied **and read back**. The smoke path is the documented exception: it runs
+/// against a throwaway store so automation can photograph the window
+/// (`docs/APP-UX.md` §5.2).
+///
+/// A failure here is deliberately loud and blocking: a status-bar note would be
+/// read *after* the secret was already on screen.
+fn capture_gate(smoke: bool, ready: Option<&WindowReady>) -> Result<(), String> {
+    if smoke {
+        return Ok(());
+    }
+    let Some(ready) = ready else {
+        return Err(
+            "screenshot protection has not been confirmed for this window yet; try again in a \
+             moment"
+                .to_string(),
+        );
+    };
+    if ready.capture_excluded {
+        return Ok(());
+    }
+    Err(
+        "screenshot protection (WDA_EXCLUDEFROMCAPTURE) could not be applied to this window, so \
+         the vault will not show secrets. Use `wsecret show`/`wsecret dump` from a terminal, or \
+         update Windows (the API needs Windows 10 2004 or later)"
+            .to_string(),
+    )
+}
+
 /// Find the main window, protect it, and report how long the start took.
 fn probe_window(started: Instant, smoke: bool) -> Result<WindowReady, String> {
     let deadline = started + Duration::from_secs(10);
@@ -885,7 +994,17 @@ pub fn run(options: &Options) -> Result<u8, String> {
             None
         },
     };
-    match App::run_component::<Shell>(input) {
+    let smoke = options.smoke;
+    let outcome = App::run_component::<Shell>(input);
+    // REVIEW-R3 R3-11: the 30-second clear is a sleeping task, so closing the
+    // window first would leave the secret on the clipboard for good. Run the same
+    // verified clear once, on the way out.
+    if let Some(outcome) = crate::clipboard::clear_pending() {
+        if smoke {
+            println!("SMOKE clipboard_cleared_at_exit={}", outcome.message());
+        }
+    }
+    match outcome {
         Ok(()) => Ok(SMOKE_FAILED.load(Ordering::Relaxed)),
         Err(error) => Err(format!(
             "WinUI 3 could not start (0x{:08X}): {} — the Windows App Runtime 2.4+ package is \
@@ -893,5 +1012,50 @@ pub fn run(options: &Options) -> Result<u8, String> {
             error.code().0 as u32,
             error.message()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn ready(capture_excluded: bool) -> WindowReady {
+        WindowReady {
+            paint: Duration::from_millis(1),
+            capture_excluded,
+        }
+    }
+
+    /// REVIEW-R3 R3-5 / SECURITY-R3 R3-M-02: the main window shows TOTP codes and
+    /// revealed secrets, so it must not unlock unless the capture exclusion was
+    /// applied and read back. A silent fail-open is the wrong default.
+    #[test]
+    fn r3_5_the_vault_refuses_to_unlock_without_capture_exclusion() {
+        // Interactive: protected is required.
+        assert!(capture_gate(false, Some(&ready(true))).is_ok());
+        let refused = capture_gate(false, Some(&ready(false))).unwrap_err();
+        assert!(refused.contains("WDA_EXCLUDEFROMCAPTURE"), "{refused}");
+        assert!(refused.contains("will not show secrets"), "{refused}");
+        // Not probed yet: also refused (fail closed, with a retry hint).
+        let pending = capture_gate(false, None).unwrap_err();
+        assert!(pending.contains("has not been confirmed"), "{pending}");
+        // The smoke path is the documented exception: it runs against a throwaway
+        // store so automation can photograph the window.
+        assert!(capture_gate(true, Some(&ready(false))).is_ok());
+        assert!(capture_gate(true, None).is_ok());
+    }
+
+    /// REVIEW-R3 R3-6: a result that arrives after "Lock vault" belongs to the old
+    /// generation and must be dropped, whatever it contains.
+    #[test]
+    fn r3_6_a_result_from_before_the_lock_is_dropped() {
+        // Same generation, vault open: delivered.
+        assert!(still_current(4, 4, true));
+        // The lock bumped the epoch: dropped.
+        assert!(!still_current(4, 5, true));
+        // No session at all: dropped even if the epochs happen to match.
+        assert!(!still_current(4, 4, false));
     }
 }

@@ -6,12 +6,14 @@
 //!
 //! Deliberate differences, all of them mandated by `PROJECT.md` §3.7: a fatal
 //! message never contains a key name. Upstream prints `Secret %s not found`; here
-//! it is `Fatal: secret not found`.
+//! it is `Fatal: Secret not found`. Everything else about the wording is upstream's,
+//! typos included (`Unkown version`, `Special characaters`), because F1 asks for the
+//! same output bytes (REVIEW-R2 R2-5).
 
 use wsecret_core::{format, password, totp, Store, Zeroizing};
 
 use crate::argz::{self, Command, U64Opt};
-use crate::error::{Failure, Outcome};
+use crate::error::{Error, Failure, Outcome};
 use crate::term::SECRET_MAX;
 use crate::vault::{Vault, PROMPT_SECRET};
 use crate::App;
@@ -191,6 +193,18 @@ fn cmd_init(app: &mut App, argv: &[String]) -> Outcome {
         return Ok(i32::try_from(argc - index).unwrap_or(0));
     }
 
+    // REVIEW-R2 R2-1: upstream's `argz_ull opslimit` has no `.max`, so any value
+    // `>= 100` is a legitimate store and is created here too. Two things still
+    // happen: an explicit policy ceiling (`--max-opslimit`) refuses, and a value
+    // slow enough to matter warns on stderr.
+    if let Some(max) = app.max_opslimit() {
+        if opslimit.value > max {
+            return Err(Failure::Fatal(Error::Core(
+                wsecret_core::Error::OpslimitTooBig(max),
+            )));
+        }
+    }
+    app.warn_slow_opslimit(opslimit.value)?;
     Store::create(app.store_path(), opslimit.value)?;
     Ok(0)
 }
@@ -262,18 +276,31 @@ fn show_impl(app: &mut App, argv: &[String], dump: bool) -> Outcome {
     let entry = vault.get(app, Some(wanted.as_bytes()), false)?;
     if let Some(entry) = entry {
         let secret = entry.secret();
-        let code = if dump {
+        // Upstream `s_show` (REVIEW-R2 R2-2) is a three-way branch, and the middle
+        // case is *not* "print the secret":
+        //
+        //   if (!dump && strstr(name, "totp32")) s_totp32(secret, len);
+        //   else if (!dump && strstr(name, "totp")) s_totp(secret, len);
+        //   else s_write(1, secret, len);
+        //
+        // `s_totp`/`s_totp32` return *without printing* when the secret length is
+        // one upstream refuses (0, or > 64 after base32 decoding), so a TOTP name
+        // with an unprintable secret produces no output at all — never the raw
+        // secret. Only a name that is not a TOTP name prints the secret.
+        let kind = if dump {
             None
         } else {
-            // Upstream picks `totp32` before `totp`, by substring of the *name*.
-            totp::code_for_key(wanted.as_bytes(), secret, totp::unix_now())?
+            totp::kind_for_name(wanted.as_bytes())
         };
-        match code {
-            Some(code) => {
-                let digits = totp::format_code(code);
-                app.out(digits.as_bytes())?;
-            }
+        match kind {
             None => app.out(secret)?,
+            Some(_) => {
+                if let Some(code) = totp::code_for_key(wanted.as_bytes(), secret, totp::unix_now())?
+                {
+                    let digits = totp::format_code(code);
+                    app.out(digits.as_bytes())?;
+                }
+            }
         }
         if app.term.stdout_is_terminal() {
             app.out(b"\n")?;
@@ -311,6 +338,13 @@ fn do_impl(app: &mut App, argv: &[String], op: Op) -> Outcome {
             let extra = if op.any() { "" } else { "NEWKEY" };
             let line = format!("Usage: {name} KEY {extra}\n");
             app.out(line.as_bytes())?;
+        } else if argc == 2 && !op.create {
+            // REVIEW-R2 R2-3: upstream's `s_do` usage branch ends in
+            // `s_print_keys(NULL, 0)`, which reaches `s_exit(0)` when no passphrase
+            // can be obtained without a tty. So `renew help` / `update help` with a
+            // piped stdout exit **0** (unlike `set help` / `new help`, which are
+            // `create` and exit 255). Same pattern as `show_impl`.
+            Vault::open(app, false, false)?;
         }
         return Ok(-1);
     }
@@ -330,7 +364,7 @@ fn do_impl(app: &mut App, argv: &[String], op: Op) -> Outcome {
         }
     } else {
         secret = if app.term.stdin_is_terminal() {
-            app.term.prompt(PROMPT_SECRET, SECRET_MAX)?
+            app.prompt(PROMPT_SECRET, SECRET_MAX)?
         } else {
             app.term.read_stdin(SECRET_MAX)?
         };

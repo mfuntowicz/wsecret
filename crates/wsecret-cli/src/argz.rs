@@ -98,14 +98,26 @@ pub enum NumberError {
 /// Base auto-detection follows C: `0x`/`0X` is hexadecimal, a leading `0` is
 /// octal, everything else is decimal. A leading `-` wraps like `strtoull` does.
 pub fn parse_ull(text: &str) -> Result<u64, NumberError> {
-    let trimmed = text.trim_start();
+    // C's `strtoull` skips `isspace()` in the C locale, which is ASCII only.
+    // `str::trim_start` would also eat U+00A0 and friends, so an NBSP-prefixed
+    // value would parse here and be "not a valid number" upstream (REVIEW-R2 R2-8).
+    let trimmed = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (negative, rest) = match trimmed.as_bytes().first() {
         Some(b'-') => (true, &trimmed[1..]),
         Some(b'+') => (false, &trimmed[1..]),
         _ => (false, trimmed),
     };
 
-    let (radix, digits) = if rest.len() > 2 && (rest.starts_with("0x") || rest.starts_with("0X")) {
+    let hex_digits = rest.len() > 2
+        && (rest.starts_with("0x") || rest.starts_with("0X"))
+        // `strtoull("0x_1", 0)` finds no hex digit after the prefix, backs up to
+        // the leading `0` and reports a suffix error - it does not report "not a
+        // number" (REVIEW-R2 R2-8).
+        && rest
+            .as_bytes()
+            .get(2)
+            .is_some_and(|byte| (*byte as char).is_ascii_hexdigit());
+    let (radix, digits) = if hex_digits {
         (16u32, &rest[2..])
     } else if rest.starts_with('0') {
         (8u32, rest)
@@ -336,6 +348,21 @@ mod tests {
             Err(NumberError::OutOfRange)
         );
         assert_eq!(parse_ull("18446744073709551615"), Ok(u64::MAX));
+    }
+
+    /// REVIEW-R2 R2-8: two `strtoull` edges, both of which only change the message.
+    #[test]
+    fn r2_8_parse_edges_match_strtoull() {
+        // ASCII whitespace only: a NBSP is not skipped by C's `isspace`.
+        assert_eq!(parse_ull("\u{a0}42"), Err(NumberError::NotANumber));
+        assert_eq!(parse_ull("\t42"), Ok(42));
+        assert_eq!(parse_ull("\r\n42"), Ok(42));
+        // `0x` with no hex digit after it backs up to the `0` and stops at `x`.
+        assert_eq!(parse_ull("0x_1"), Err(NumberError::BadSuffix));
+        assert_eq!(parse_ull("0x"), Err(NumberError::BadSuffix));
+        // …while a real hexadecimal value still parses.
+        assert_eq!(parse_ull("0x1f"), Ok(31));
+        assert_eq!(parse_ull("0X1F"), Ok(31));
     }
 
     #[test]

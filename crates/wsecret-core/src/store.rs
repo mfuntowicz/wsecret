@@ -92,12 +92,10 @@ impl Store {
         if opslimit < format::MIN_OPSLIMIT {
             return Err(Error::OpslimitTooSmall(format::MIN_OPSLIMIT));
         }
-        // Refuse a count we would not be willing to derive with later: a store
-        // that cannot be opened is worse than an `init` that says why
-        // (SECURITY-R1 H-01 bounds the same value on the read path).
-        if opslimit > format::MAX_OPSLIMIT {
-            return Err(Error::OpslimitTooBig(format::MAX_OPSLIMIT));
-        }
+        // No ceiling: upstream's `argz_ull opslimit` has no `.max`, so
+        // `secret init opslimit 50000000` must produce the same store here
+        // (REVIEW-R2 R2-1). The caller warns above `format::WARN_OPSLIMIT`; an
+        // unattended caller is the one that applies a policy ceiling.
         let path = path.as_ref().to_path_buf();
         let header = Header::generate(opslimit);
         let block = header.to_block();
@@ -117,15 +115,29 @@ impl Store {
 
     /// Open an existing store read-only.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path.as_ref(), false)
+        Self::open_with(path.as_ref(), false, None)
     }
 
     /// Open an existing store for writing (exclusive: no sharing).
     pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path.as_ref(), true)
+        Self::open_with(path.as_ref(), true, None)
     }
 
-    fn open_with(path: &Path, writable: bool) -> Result<Self> {
+    /// Open read-only and refuse a header above `max` (a policy ceiling).
+    ///
+    /// The parser itself has no ceiling — parity with upstream, REVIEW-R2 R2-1 —
+    /// so this is how an unattended caller (the logon helper) refuses a store that
+    /// would keep it deriving for hours. `None` means "no ceiling".
+    pub fn open_with_limit(path: impl AsRef<Path>, max: Option<u64>) -> Result<Self> {
+        Self::open_with(path.as_ref(), false, max)
+    }
+
+    /// [`Store::open_rw`] with a policy ceiling on `opslimit`.
+    pub fn open_rw_with_limit(path: impl AsRef<Path>, max: Option<u64>) -> Result<Self> {
+        Self::open_with(path.as_ref(), true, max)
+    }
+
+    fn open_with(path: &Path, writable: bool, max_opslimit: Option<u64>) -> Result<Self> {
         crate::init();
         let opened = if writable {
             sys::open_rw(path)
@@ -137,6 +149,7 @@ impl Store {
             Err(e) => return Err(map_open_error(e)),
         };
         let header = read_header(&mut file)?;
+        header.check_ceiling(max_opslimit)?;
         Ok(Store {
             file,
             path: path.to_path_buf(),
@@ -589,25 +602,37 @@ mod tests {
         assert!(Store::create(&path, 100).is_ok());
     }
 
-    /// SECURITY-R1 H-01, write side: a count we would refuse to derive with must
-    /// not be baked into a store we then cannot open.
+    /// SECURITY-R1 H-01 / REVIEW-R2 R2-1, write side: `init` has upstream's floor
+    /// and **no** ceiling, so every `secret init opslimit N` with `N >= 100`
+    /// produces a store here too. The validator is asserted; no huge KDF is run.
     #[test]
-    fn sec_r1_h01_create_rejects_an_opslimit_above_the_limit() {
+    fn r2_1_create_accepts_every_upstream_legal_opslimit() {
         let dir = TestDir::new("create-opslimit-max");
-        let path = dir.file("store");
-        for too_big in [format::MAX_OPSLIMIT + 1, u64::MAX] {
-            assert!(matches!(
-                Store::create(&path, too_big),
-                Err(Error::OpslimitTooBig(format::MAX_OPSLIMIT))
-            ));
-            assert!(!path.exists(), "nothing may be created");
+        for ok in [
+            format::MIN_OPSLIMIT,
+            format::DEFAULT_OPSLIMIT,
+            format::WARN_OPSLIMIT,
+            50_000_000,
+            u64::MAX,
+        ] {
+            let path = dir.file(&format!("store-{ok}"));
+            let store = Store::create(&path, ok).expect("upstream accepts this value");
+            assert_eq!(store.opslimit(), ok);
+            drop(store);
+            // …and the header it wrote parses back with the same value.
+            let raw = std::fs::read(&path).unwrap();
+            assert_eq!(
+                Header::parse(&raw).unwrap().opslimit(),
+                ok,
+                "a store we create must be one we can open"
+            );
         }
-        assert!(Store::create(&path, format::MAX_OPSLIMIT).is_ok());
     }
 
     /// SECURITY-R1 H-01, read side: a swapped store whose header claims
-    /// `opslimit = 2^64-1` used to hang every unlock for ~10^11 years; it must be
-    /// a typed error instead, and the process must come back immediately.
+    /// `opslimit = 2^64-1` used to hang every unlock for ~10^11 years. The
+    /// *parser* now accepts it (parity), so the guard is the caller's policy
+    /// ceiling — which must be a typed error, immediately.
     #[test]
     fn sec_r1_h01_open_rejects_a_hostile_opslimit_instead_of_hanging() {
         let dir = TestDir::new("hostile-opslimit");
@@ -615,7 +640,7 @@ mod tests {
             ("max", u64::MAX),
             ("zero", 0u64),
             ("one", 1u64),
-            ("above", format::MAX_OPSLIMIT + 1),
+            ("above", format::DEFAULT_MAX_OPSLIMIT + 1),
         ] {
             let path = dir.file(tag);
             let mut block = Header::new(master_00_1f(), format::DEFAULT_OPSLIMIT).to_block();
@@ -624,7 +649,8 @@ mod tests {
             std::fs::write(&path, &block[..]).unwrap();
 
             let started = Instant::now();
-            let error = Store::open(&path).unwrap_err();
+            let error =
+                Store::open_with_limit(&path, Some(format::DEFAULT_MAX_OPSLIMIT)).unwrap_err();
             assert!(
                 matches!(error, Error::OpslimitTooBig(_) | Error::OpslimitTooSmall(_)),
                 "opslimit {opslimit}: got {error:?}"
@@ -639,6 +665,17 @@ mod tests {
         let block = Header::new(master_00_1f(), format::DEFAULT_OPSLIMIT).to_block();
         std::fs::write(&path, &block[..]).unwrap();
         assert_eq!(Store::open(&path).unwrap().opslimit(), 10_000);
+
+        // REVIEW-R2 R2-1: an upstream store above the *warn* threshold opens with
+        // no ceiling at all — the parity case this finding is about.
+        let big = dir.file("upstream-big");
+        let mut block = Header::new(master_00_1f(), 50_000_000).to_block();
+        block[format::HEADER_OPSLIMIT_OFFSET..format::HEADER_USED]
+            .copy_from_slice(&50_000_000u64.to_le_bytes());
+        std::fs::write(&big, &block[..]).unwrap();
+        assert_eq!(Store::open(&big).unwrap().opslimit(), 50_000_000);
+        assert!(Store::open_with_limit(&big, Some(format::DEFAULT_MAX_OPSLIMIT)).is_err());
+        assert!(Store::open_with_limit(&big, None).is_ok());
     }
 
     #[test]

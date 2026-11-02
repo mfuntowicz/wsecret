@@ -261,6 +261,27 @@ operational.
    process that holds key material (`PROJECT.md` §2.1). The tray shows counts and state only;
    it never displays a secret, so `SetWindowDisplayAffinity` is not needed here (it is on the
    app's secret-revealing surfaces).
+10. **Session notifications are not authenticated (MEDIUM, platform — SECURITY-R3 R3-H-01).**
+    Any process running as you can `PostMessage` a `WM_WTSSESSION_CHANGE` to this helper's
+    window; Win32 offers no way to tell a forgery from a real notification. Three checks
+    shrink it: a notification must name *your* session, an **unlock** is only acted on when
+    `WTSQuerySessionInformation(WTSSessionInfoEx)` says the session really is unlocked, and an
+    unlock additionally needs a lock to have been observed first. So the useful attack — "get
+    the keys pushed while the workstation is really locked" — no longer works, and a forged
+    `Lock` only costs you an eviction (the safe direction). What remains: a same-user process
+    can still force evictions (denial of service) and can pop the tray menu under your cursor.
+    Such a process could already call `CryptUnprotectData` on an enrolled blob, which is why
+    the DPAPI tier is described as a convenience tier (§7.4).
+11. **A blocked prompt used to freeze the watchdog (MEDIUM — SECURITY-R3 M-01).** The
+    passphrase prompt runs on the message-loop thread, so while it waits, a real lock/logoff
+    notification waits behind it. The resident helper therefore only prompts for its *startup*
+    unlock; afterwards an unlock that would need a prompt fails with an actionable error
+    instead of wedging the eviction path. Enrol DPAPI (§5) if you want re-unlocks to work
+    unattended.
+12. **A squatted mutex looks like success (LOW — SECURITY-R3 R3-L-04).** Any same-user process
+    can create `Local\wsecret-session` first. The helper now checks for its own tray window
+    when the mutex already exists: with the window it exits 0 ("already running"), without it
+    it exits 1 and says the mutex was taken.
 
 ---
 

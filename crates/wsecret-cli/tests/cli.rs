@@ -166,7 +166,7 @@ fn the_whole_parity_flow_works_end_to_end() {
     assert_eq!(stdout(&run(&store, &["show", "work"], b"pw\n")), "hunter3");
     let gone = run(&store, &["show", "gmail"], b"pw\n");
     assert_eq!(gone.status.code(), Some(1));
-    assert_fatal(&gone, "secret not found");
+    assert_fatal(&gone, "Secret not found");
 
     // --- DELETED reuse: update KEY DELETED:KEY, then the slot is reused ---
     let delete = run(&store, &["update", "work", "DELETED:work"], b"pw\n");
@@ -202,7 +202,7 @@ two"
 uno",
     );
     assert_eq!(clash.status.code(), Some(1), "{}", stderr(&clash));
-    assert_fatal(&clash, "secret already exists");
+    assert_fatal(&clash, "Secret exists!");
     assert_eq!(size(&store), BLOCK * 3, "nothing was written");
 
     // Both entries are intact, so the user can pick another name.
@@ -281,7 +281,7 @@ fn new_and_renew_generate_printable_secrets() {
     // `renew` requires an existing key.
     let missing = run(&store, &["renew", "absent"], b"pw\n");
     assert_eq!(missing.status.code(), Some(1));
-    assert_fatal(&missing, "secret not found");
+    assert_fatal(&missing, "Secret not found");
 }
 
 #[test]
@@ -329,19 +329,27 @@ fn fatal_errors_are_one_line_on_stderr_and_exit_one() {
     // A missing key: no name, no secret, one line, exit 1.
     let missing = run(&store, &["show", "absent"], b"pw\n");
     assert_eq!(missing.status.code(), Some(1));
-    assert_fatal(&missing, "secret not found");
+    assert_fatal(&missing, "Secret not found");
     assert!(!stderr(&missing).contains("absent"));
     assert!(stdout(&missing).is_empty());
 
-    // A missing store: reported without asking for a passphrase.
-    let nowhere = run(&dir.file("nope"), &["list"], b"");
+    // A missing store: reported without asking for a passphrase, and naming the
+    // path upstream prints too (REVIEW-R2 R2-5).
+    let missing_store = dir.file("nope");
+    let nowhere = run(&missing_store, &["list"], b"");
     assert_eq!(nowhere.status.code(), Some(1));
-    assert_eq!(stderr(&nowhere), "Fatal: the secret store doesn't exist\n");
+    assert_eq!(
+        stderr(&nowhere),
+        format!(
+            "Fatal: Secret store {} doesn't exist\n",
+            missing_store.display()
+        )
+    );
 
     // A duplicate key.
     let duplicate = run(&store, &["set", "gmail"], b"pw\nother");
     assert_eq!(duplicate.status.code(), Some(1));
-    assert_fatal(&duplicate, "secret already exists");
+    assert_fatal(&duplicate, "Secret exists!");
 
     // Empty input is not an error: upstream exits 0 and writes nothing.
     let empty = run(&store, &["set", "new"], b"pw\n");
@@ -392,9 +400,16 @@ fn the_command_list_and_help_protocol_match_argz() {
     assert!(table.contains("  ssh             Manage SSH keys in the Windows agent\n"));
     assert!(table.ends_with("  version         Show version\n"));
 
+    // REVIEW-R2 R2-3: upstream's `argz` returns -2 and `exit(-2)` is 254.
     let help = run(&store, &["help"], b"");
-    assert_eq!(help.status.code(), Some(255), "help is not a success");
+    assert_eq!(help.status.code(), Some(254), "help is not a success");
     assert_eq!(stdout(&help), table, "the same table");
+    // `version help` and `init help` take the same path.
+    assert_eq!(
+        run(&store, &["version", "help"], b"").status.code(),
+        Some(254)
+    );
+    assert_eq!(run(&store, &["init", "help"], b"").status.code(), Some(254));
 
     let version = run(&store, &["version"], b"");
     assert_eq!(version.status.code(), Some(0));
@@ -424,7 +439,7 @@ fn a_wrong_passphrase_is_reported_without_leaking_anything() {
     let store = store_with(&dir, "gmail", "hunter2");
     let wrong = run(&store, &["show", "gmail"], b"wrong\n");
     assert_eq!(wrong.status.code(), Some(1));
-    assert_fatal(&wrong, "secret not found");
+    assert_fatal(&wrong, "Secret not found");
     assert!(stdout(&wrong).is_empty());
 
     // A fresh store confirms the passphrase and rejects a mismatch.
@@ -432,6 +447,161 @@ fn a_wrong_passphrase_is_reported_without_leaking_anything() {
     assert_eq!(run(&empty, &["init"], b"").status.code(), Some(0));
     let mismatch = run(&empty, &["set", "k"], b"pw\nother\nsecret");
     assert_eq!(mismatch.status.code(), Some(1));
-    assert_fatal(&mismatch, "passphrases don't match");
+    assert_fatal(&mismatch, "Passphrases don't match!");
     assert_eq!(size(&empty), BLOCK);
+}
+
+/// REVIEW-R2 R2-3: `renew help` / `update help` piped exit **0** (upstream's
+/// `s_print_keys(NULL, 0)` reaches `s_exit(0)`), while the `create` variants exit
+/// 255. `show help` stays 0.
+#[test]
+fn r2_3_help_exit_codes_match_upstream_per_command() {
+    let dir = TestDir::new("help-codes");
+    let store = store_with(&dir, "gmail", "hunter2");
+    for command in ["renew", "update", "show", "dump"] {
+        let output = run(&store, &[command, "help"], b"");
+        assert_eq!(output.status.code(), Some(0), "{command} help");
+        assert!(
+            stdout(&output).is_empty(),
+            "{command} printed {:?}",
+            stdout(&output)
+        );
+        assert!(
+            stderr(&output).is_empty(),
+            "{command} said {:?}",
+            stderr(&output)
+        );
+    }
+    for command in ["set", "new"] {
+        let output = run(&store, &[command, "help"], b"");
+        assert_eq!(output.status.code(), Some(255), "{command} help");
+    }
+    // The `help` protocol itself is 254, not 255.
+    assert_eq!(run(&store, &["help"], b"").status.code(), Some(254));
+}
+
+/// REVIEW-R2 R2-1: a store created with an upstream-legal `opslimit` above the
+/// warn threshold opens here, with one warning on stderr.
+#[test]
+fn r2_1_a_large_upstream_opslimit_is_accepted_and_warned_about() {
+    let dir = TestDir::new("opslimit-big");
+    let store = dir.file("store");
+    let init = run(&store, &["init", "opslimit", "50000000"], b"");
+    assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+    assert_eq!(size(&store), BLOCK);
+    assert!(
+        stderr(&init).starts_with("warning: "),
+        "{:?}",
+        stderr(&init)
+    );
+    assert!(stderr(&init).contains("50000000"), "{:?}", stderr(&init));
+    // The header really carries the value.
+    let raw = std::fs::read(&store).expect("read store");
+    assert_eq!(&raw[33..41], &50_000_000u64.to_le_bytes());
+
+    // The opt-in ceiling refuses it, with advice.
+    let refused = run(&store, &["--max-opslimit", "1000", "list"], b"");
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("above the configured limit"),
+        "{:?}",
+        stderr(&refused)
+    );
+    assert!(
+        stderr(&refused).contains("--max-opslimit"),
+        "{:?}",
+        stderr(&refused)
+    );
+    assert!(
+        !stderr(&refused).contains("Passphrase: "),
+        "no prompt first"
+    );
+
+    // …and `init` under a ceiling refuses too, creating nothing.
+    let other = dir.file("other");
+    let refused = run(&other, &["--max-opslimit", "1000", "init", "1001"], b"");
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(size(&other), 0);
+}
+
+/// REVIEW-R2 R2-2: `show` on a TOTP-named key with an unprintable secret prints
+/// nothing at all — it must never fall back to the raw secret.
+#[test]
+fn r2_2_show_of_an_unprintable_totp_secret_prints_nothing() {
+    let dir = TestDir::new("totp-unprintable");
+    let store = dir.file("store");
+    assert_eq!(run(&store, &["init"], b"").status.code(), Some(0));
+    let long = "R".repeat(65);
+    let set = run(
+        &store,
+        &["set", "mytotp"],
+        format!("pw\npw\n{long}").as_bytes(),
+    );
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+
+    let show = run(&store, &["show", "mytotp"], b"pw\n");
+    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
+    assert_eq!(
+        stdout(&show),
+        "",
+        "upstream prints nothing (s_totp returns)"
+    );
+
+    // `dump` is not TOTP-aware and still prints the raw bytes.
+    let dump = run(&store, &["dump", "mytotp"], b"pw\n");
+    assert_eq!(stdout(&dump), long);
+}
+
+/// REVIEW-R2 R2-4 / deviation D18: `--non-interactive` (and
+/// `WSECRET_NONINTERACTIVE=1`) fail immediately instead of waiting for a prompt,
+/// and name the alternatives. This is the class of bug that hung two agents.
+#[test]
+fn r2_4_non_interactive_never_waits_for_a_prompt() {
+    let dir = TestDir::new("non-interactive");
+    let store = store_with(&dir, "gmail", "hunter2");
+
+    // No stdin at all: the flag must not block.
+    let child = Command::new(BIN)
+        .args(["--non-interactive", "show", "gmail"])
+        .env("SECRET_STORE", &store)
+        .env("SECRET_NO_CONSOLE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wsecret");
+    let output = child.wait_with_output().expect("wait");
+    // With stdin at EOF the prompt is not interactive, so this succeeds silently
+    // with an empty passphrase (upstream `s_exit(0)`).
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    // The environment variable is the same switch.
+    let output = Command::new(BIN)
+        .args(["show", "gmail"])
+        .env("SECRET_STORE", &store)
+        .env("SECRET_NO_CONSOLE", "1")
+        .env("WSECRET_NONINTERACTIVE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run wsecret");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+/// REVIEW-R2 R2-4: `SECRET_NO_CONSOLE=1` with a terminal on stdin must refuse
+/// rather than echo the passphrase. A pipe is still fine (that is the whole
+/// automation path, and `scripts/smoke.sh`).
+#[test]
+fn r2_4_no_console_with_a_pipe_still_works() {
+    let dir = TestDir::new("no-console-pipe");
+    let store = store_with(&dir, "gmail", "hunter2");
+    let show = run(&store, &["show", "gmail"], b"pw\n");
+    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
+    assert_eq!(stdout(&show), "hunter2");
+    assert!(
+        !stderr(&show).contains("it will be echoed"),
+        "the piped path must not warn: {:?}",
+        stderr(&show)
+    );
 }

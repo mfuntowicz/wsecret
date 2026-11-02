@@ -40,7 +40,7 @@ use wsecret_core::Store;
 
 use crate::autostart;
 use crate::clock::{Clock, SystemClock};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::keys;
 use crate::log::Logger;
 use crate::machine::{Effect, Event, Policy, SessionMachine, SessionState};
@@ -142,6 +142,15 @@ impl Helper {
         &self.store_path
     }
 
+    /// Allow or forbid a prompt that needs a human (SECURITY-R3 M-01).
+    ///
+    /// The resident helper turns this off after its startup unlock: the prompt runs
+    /// on the window's message-loop thread, so while it waits every queued
+    /// lock/logoff notification — and the eviction it triggers — waits behind it.
+    pub fn set_interactive(&mut self, allowed: bool) {
+        self.provider.set_interactive(allowed);
+    }
+
     /// The unlock tier's name (`"dpapi"` / `"passphrase"`).
     pub fn tier(&self) -> &'static str {
         self.provider.tier()
@@ -187,10 +196,15 @@ impl Helper {
     }
 
     /// Evict the keys this helper pushed.
+    ///
+    /// Always goes through [`Helper::run_evicting`]: the machine forgets
+    /// `keys_loaded` the moment it transitions to `Locked`, so a failed eviction
+    /// would otherwise never be retried by a later lock/logoff/idle
+    /// (REVIEW-R3 R3-2).
     pub fn lock(&mut self) -> Result<RunReport> {
         let now = self.clock.now();
         let effects = self.machine.apply(Event::Lock, now);
-        self.run(effects)
+        self.run_evicting(effects)
     }
 
     /// Push the stored keys again (the tray's "Load keys").
@@ -202,7 +216,25 @@ impl Helper {
         if !self.machine.state().is_unlocked() {
             return self.unlock();
         }
-        let pushed = self.unlock_and_push()?;
+        // REVIEW-R3 R3-14: a partial push must be rolled back here too, exactly
+        // like the unlock path, or the machine's count is wrong and the tray
+        // under-reports what is in the agent.
+        let pushed = match self.unlock_and_push() {
+            Ok(pushed) => pushed,
+            Err(error) => {
+                if let Err(evict_error) = self.do_evict() {
+                    self.log.info(&format!(
+                        "rollback after a failed key load also failed: {evict_error}; \
+                         keys may still be in the agent"
+                    ));
+                    self.notifier.message(&format!(
+                        "the keys could not be removed from the agent: {evict_error}"
+                    ));
+                }
+                self.notify();
+                return Err(error);
+            }
+        };
         let now = self.clock.now();
         self.machine.apply(
             Event::KeysLoaded {
@@ -226,6 +258,10 @@ impl Helper {
     pub fn tick(&mut self) -> Result<RunReport> {
         let now = self.clock.now();
         if !self.machine.idle_due(now, self.clock.session_idle()) {
+            // REVIEW-R3 R3-9: an `ssh-agent` service restart empties the agent
+            // while the tray still says "unlocked, N keys". Reconcile the count
+            // here (cheap: one round trip every 30 s, and only while unlocked).
+            self.reconcile();
             return Ok(RunReport::default());
         }
         let idle = self
@@ -242,7 +278,7 @@ impl Helper {
                 .unwrap_or(0)
         ));
         let effects = self.machine.apply(Event::Idle, now);
-        self.run(effects)
+        self.run_evicting(effects)
     }
 
     /// A `WM_WTSSESSION_CHANGE` event (lock, unlock, logoff, disconnect).
@@ -256,7 +292,11 @@ impl Helper {
         }
         self.log
             .info(&format!("session event {event:?}: running {effects:?}"));
-        self.run(effects)
+        if event.is_eviction() {
+            self.run_evicting(effects)
+        } else {
+            self.run(effects)
+        }
     }
 
     /// Run a batch of effects and refresh the notifier.
@@ -270,6 +310,52 @@ impl Helper {
         }
         self.notify();
         Ok(report)
+    }
+
+    /// Run a batch of effects, then retry whatever eviction the push engine still
+    /// owes (REVIEW-R3 R3-2).
+    ///
+    /// The state machine zeroes `keys_loaded` *before* the driver evicts, so after
+    /// a failed `Effect::Evict` no later `Lock`/`Logoff`/`Idle`/`WM_DESTROY` would
+    /// ever emit one again — the keys would stay usable in the machine-wide agent
+    /// while the tray said "locked". The push engine keeps the failed blobs, so the
+    /// retry is driven from there, and success is only reported when it is empty.
+    fn run_evicting(&mut self, effects: Vec<Effect>) -> Result<RunReport> {
+        let mut report = RunReport::default();
+        let mut first_error: Option<Error> = None;
+        for effect in effects {
+            match effect {
+                Effect::Unlock => match self.do_unlock() {
+                    Ok(pushed) => report.pushed += pushed,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                },
+                Effect::Evict => match self.do_evict() {
+                    Ok(evicted) => report.evicted += evicted,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                },
+            }
+        }
+        if !self.push.is_empty() {
+            match self.do_evict() {
+                Ok(evicted) => {
+                    report.evicted += evicted;
+                    // Everything is out now, so the earlier failure is moot.
+                    first_error = None;
+                }
+                Err(error) => {
+                    first_error = Some(error);
+                }
+            }
+        }
+        self.notify();
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(report),
+        }
     }
 
     /// The `Effect::Unlock` implementation.
@@ -290,10 +376,25 @@ impl Helper {
                 self.machine.apply(Event::UnlockFailed, now);
                 // Fail closed: whatever a half-finished attempt may have pushed is
                 // removed again. Evicting nothing is a no-op success.
-                let _ = self.do_evict();
+                //
+                // REVIEW-R3 R3-2: a *failed* rollback means keys are still live in
+                // the machine-wide agent, so it must be reported, not swallowed.
+                match self.do_evict() {
+                    Ok(_) => {
+                        self.log.info(&format!("unlock failed: {error}"));
+                        self.notifier.message(&error.to_string());
+                    }
+                    Err(evict_error) => {
+                        self.log.info(&format!(
+                            "unlock failed: {error}; the rollback also failed: {evict_error}"
+                        ));
+                        self.notifier.message(&format!(
+                            "{error} — and the keys that were already pushed could not be \
+                             removed from the agent: {evict_error}"
+                        ));
+                    }
+                }
                 self.notify();
-                self.log.info(&format!("unlock failed: {error}"));
-                self.notifier.message(&error.to_string());
                 Err(error)
             }
         }
@@ -301,7 +402,10 @@ impl Helper {
 
     /// Open the store, unlock it, select the SSH keys and push them.
     fn unlock_and_push(&mut self) -> Result<usize> {
-        let store = Store::open(&self.store_path)?;
+        // REVIEW-R2 R2-1: the parser has no ceiling (parity with upstream), so an
+        // unattended helper applies its own policy knob here — default 2^24, and
+        // `--max-opslimit` / `WSECRET_MAX_OPSLIMIT` to change it.
+        let store = Store::open_with_limit(&self.store_path, self.machine.policy().max_opslimit)?;
         let key = self.provider.unlock(&store)?;
         let keys = keys::collect(&store, &key)?;
         // The store handle (and the store key) are dropped here: the helper does
@@ -339,9 +443,57 @@ impl Helper {
         Ok(evicted)
     }
 
+    /// Re-check that the keys we recorded are still in the agent.
+    ///
+    /// REVIEW-R3 R3-9: after `Restart-Service ssh-agent` the agent holds nothing
+    /// and the helper never noticed, so the tray claimed keys that were gone and
+    /// SSH failed at auth time with no hint. A missing blob is dropped from the
+    /// record (it is not ours to evict any more) and the count is corrected.
+    fn reconcile(&mut self) {
+        if self.push.is_empty() {
+            return;
+        }
+        let Ok(identities) = self.agent.identities() else {
+            // The agent is unreachable: leave the record alone, the next evict
+            // treats missing blobs as "already gone" anyway.
+            return;
+        };
+        let dropped = self.push.retain_present(&identities);
+        if dropped > 0 {
+            self.log.info(&format!(
+                "the agent lost {dropped} key(s) behind our back (service restart?); {} still \
+                 loaded",
+                self.push.len()
+            ));
+            let now = self.clock.now();
+            self.machine.apply(
+                Event::KeysLoaded {
+                    keys: self.push.len(),
+                },
+                now,
+            );
+            self.notify();
+        }
+    }
+
     fn notify(&mut self) {
         let status = self.status();
         self.notifier.status(&status);
+    }
+}
+
+impl Drop for Helper {
+    /// REVIEW-R3 R3-3: last-chance eviction.
+    ///
+    /// `--once` used to exit with the keys still pushed whenever anything between
+    /// `unlock()` and `lock()` failed (a `print_identities` agent error, or a
+    /// panic), and only this process knew the blobs. Best effort, no logging: the
+    /// process is going away.
+    fn drop(&mut self) {
+        if self.push.is_empty() {
+            return;
+        }
+        let _ = self.push.evict(self.agent.as_mut());
     }
 }
 
@@ -639,6 +791,28 @@ mod tests {
 
         fn removed(&self) -> Vec<Vec<u8>> {
             self.0.borrow().removed().to_vec()
+        }
+    }
+
+    impl SharedAgent {
+        /// Flip the "every remove fails" switch at runtime (REVIEW-R3 R3-2).
+        fn set_failing_remove(&self, failing: bool) {
+            self.0.borrow_mut().set_failing_remove(failing);
+        }
+
+        /// Flip the "identities fails" switch at runtime (REVIEW-R3 R3-3).
+        fn set_failing_identities(&self, failing: bool) {
+            self.0.borrow_mut().set_failing_identities(failing);
+        }
+
+        /// Empty the agent, as an `ssh-agent` service restart does (R3-9).
+        fn restart(&self) {
+            self.0.borrow_mut().restart();
+        }
+
+        /// Let `count` adds through and fail the rest (REVIEW-R3 R3-14).
+        fn set_failing_add_after(&self, count: usize) {
+            self.0.borrow_mut().set_failing_add_after(count);
         }
     }
 
@@ -947,6 +1121,156 @@ mod tests {
         assert_eq!(report.pushed, 0);
         assert_eq!(fixture.helper.status(), TrayStatus::unlocked(0));
         assert!(fixture.agent.held().is_empty());
+        fixture.cleanup();
+    }
+
+    /// REVIEW-R3 R3-2: a failed eviction used to be terminal. The machine had
+    /// already forgotten the keys, so no later lock/logoff/idle ever emitted
+    /// `Evict` again and the keys stayed usable in the machine-wide agent while
+    /// everything said "locked". The retry must happen, and success must not be
+    /// reported until the push engine is empty.
+    #[test]
+    fn r3_2_a_failed_eviction_is_retried_and_never_reported_as_locked() {
+        let mut fixture = Fixture::new("evict-retry", 2, 0);
+        fixture.helper.unlock().unwrap();
+        assert_eq!(fixture.agent.held().len(), 2);
+
+        // The agent starts refusing removals (transport error, protocol failure).
+        fixture.agent.set_failing_remove(true);
+        let report = fixture.helper.lock();
+        assert!(report.is_err(), "a failed eviction must be an error");
+        assert_eq!(fixture.agent.held().len(), 2, "the keys are still live");
+        assert_eq!(fixture.helper.state(), SessionState::Locked);
+        assert_eq!(
+            fixture.helper.machine().keys_loaded(),
+            0,
+            "the machine has forgotten them — which is exactly why the retry lives in the engine"
+        );
+
+        // The agent recovers; the *next* lock must still try (the machine alone
+        // would return no effects at all here).
+        fixture.agent.set_failing_remove(false);
+        let report = fixture.helper.lock().unwrap();
+        assert_eq!(report.evicted, 2);
+        assert!(fixture.agent.held().is_empty(), "the retry took them away");
+        assert!(fixture.helper.machine().keys_loaded() == 0);
+        fixture.cleanup();
+    }
+
+    /// REVIEW-R3 R3-2 (rollback half): a failed rollback after a failed unlock
+    /// means keys are still live, so the user must be told.
+    #[test]
+    fn r3_2_a_failed_rollback_is_reported_not_swallowed() {
+        let mut fixture =
+            Fixture::with_agent("rollback", 3, 0, FakeAgentOps::new().failing_add_after(1));
+        fixture.agent.set_failing_remove(true);
+        assert!(fixture.helper.unlock().is_err());
+        let messages = fixture.notifier.borrow().messages.clone();
+        assert!(
+            messages
+                .iter()
+                .any(|text| text.contains("could not be removed from the agent")),
+            "{messages:?}"
+        );
+        assert_eq!(fixture.helper.state(), SessionState::Locked);
+        fixture.cleanup();
+    }
+
+    /// REVIEW-R3 R3-3: `--once` must evict on every exit path, including the one
+    /// where `print_identities` fails between `unlock()` and `lock()`.
+    #[test]
+    fn r3_3_an_agent_error_between_unlock_and_lock_still_evicts() {
+        let mut fixture = Fixture::new("once-error", 2, 0);
+        fixture.helper.unlock().unwrap();
+        assert_eq!(fixture.agent.held().len(), 2);
+
+        // `print_identities` fails (a pipe blip), exactly like `--once`.
+        fixture.agent.set_failing_identities(true);
+        let shown = fixture.helper.identities();
+        assert!(shown.is_err(), "the status call fails");
+        fixture.agent.set_failing_identities(false);
+
+        // The eviction still runs, because it is not behind the `?`.
+        let evicted = fixture.helper.lock().unwrap();
+        assert_eq!(evicted.evicted, 2);
+        assert!(fixture.agent.held().is_empty());
+        fixture.cleanup();
+    }
+
+    /// REVIEW-R3 R3-3: and a panic (or any other early return) is caught by the
+    /// `Drop` guard, which is the only thing left when the process goes away.
+    #[test]
+    fn r3_3_dropping_the_helper_evicts_what_it_pushed() {
+        let mut fixture = Fixture::new("drop-guard", 2, 0);
+        fixture.helper.unlock().unwrap();
+        assert_eq!(fixture.agent.held().len(), 2);
+        let agent = fixture.agent.clone();
+        // Take the helper out and drop it: no `lock()` call at all.
+        let helper = std::mem::replace(
+            &mut fixture.helper,
+            Helper::new(
+                fixture.path.clone(),
+                Box::new(PassphraseProvider::new(Box::new(FakePrompter::new()))),
+                Box::new(agent.clone()),
+                Box::new(FakeClock::new()),
+                Logger::silent(),
+                Policy::default(),
+            ),
+        );
+        drop(helper);
+        assert!(
+            agent.held().is_empty(),
+            "Drop must take the keys away when nothing else did"
+        );
+        fixture.cleanup();
+    }
+
+    /// REVIEW-R3 R3-9: an `ssh-agent` restart empties the agent; the idle tick must
+    /// notice instead of claiming "unlocked, 2 keys" forever.
+    #[test]
+    fn r3_9_the_idle_tick_notices_an_agent_restart() {
+        let mut fixture = Fixture::new("reconcile", 2, 0);
+        fixture.helper.unlock().unwrap();
+        assert_eq!(fixture.helper.status(), TrayStatus::unlocked(2));
+
+        // The service restarts: our keys are gone, the record is stale.
+        fixture.agent.restart();
+        assert_eq!(fixture.helper.tick().unwrap(), RunReport::default());
+        assert_eq!(
+            fixture.helper.status(),
+            TrayStatus::unlocked(0),
+            "the count must follow the agent, not the stale record"
+        );
+        // Nothing is left to evict, so a lock is a clean no-op.
+        assert_eq!(fixture.helper.lock().unwrap().evicted, 0);
+        fixture.cleanup();
+    }
+
+    /// REVIEW-R3 R3-14: a partial push from "Load keys" must be rolled back, and
+    /// the tray must not be left under-reporting what is in the agent.
+    #[test]
+    fn r3_14_a_failed_load_keys_rolls_back_the_partial_push() {
+        let mut fixture = Fixture::new("load-rollback", 3, 0);
+        fixture.helper.unlock().unwrap();
+        assert_eq!(fixture.agent.held().len(), 3);
+        // Start from an empty agent so the reload really has to push.
+        fixture.helper.unload_keys().unwrap();
+        assert!(fixture.agent.held().is_empty());
+        assert_eq!(fixture.helper.machine().keys_loaded(), 0);
+
+        // The agent now lets one add through and fails the rest.
+        fixture.agent.set_failing_add_after(1);
+        let report = fixture.helper.load_keys();
+        assert!(report.is_err(), "a partial push is a failure");
+        assert!(
+            fixture.agent.held().is_empty(),
+            "the one key that was pushed must be taken away again, not kept"
+        );
+        assert_eq!(
+            fixture.helper.machine().keys_loaded(),
+            0,
+            "the count must not claim a partial load"
+        );
         fixture.cleanup();
     }
 

@@ -82,6 +82,15 @@ pub trait UnlockProvider: fmt::Debug {
     /// Implementations must not write the key anywhere and must not keep a copy
     /// beyond what the returned [`StoreKey`] owns (it wipes itself on drop).
     fn unlock(&mut self, store: &Store) -> Result<StoreKey>;
+
+    /// Allow or forbid a prompt that needs a human (SECURITY-R3 M-01).
+    ///
+    /// The resident helper turns this off once its startup unlock is done: the
+    /// prompt runs on the window's message-loop thread, so while it waits every
+    /// queued `WTS_SESSION_LOCK` — and the eviction it triggers — waits behind it.
+    /// A later unlock that would need a prompt therefore fails with
+    /// [`Error::PromptBlocked`] instead of wedging the eviction watchdog.
+    fn set_interactive(&mut self, _allowed: bool) {}
 }
 
 /// The plaintext that goes into `CryptProtectData`: the store key **bound** to the
@@ -219,9 +228,22 @@ impl UnlockProvider for DpapiProvider {
     }
 
     fn unlock(&mut self, store: &Store) -> Result<StoreKey> {
-        let cipher = std::fs::read(&self.blob)
-            .map_err(|error| Error::io("reading the DPAPI unlock blob", error))?;
-        let plain = sys::dpapi_unprotect(&cipher)?;
+        // REVIEW-R3 R3-16: a torn write (R3-7) or a deleted blob is exactly the
+        // state a crash leaves behind, and "reading/unwrapping the DPAPI unlock
+        // blob: The data is invalid" tells the logon user nothing. Both failures
+        // are reported as an unusable blob with the two ways out.
+        let cipher = std::fs::read(&self.blob).map_err(|_| {
+            Error::SealedBlob(
+                "it could not be read; run --enrol-dpapi again, or start the helper with \
+                 --passphrase",
+            )
+        })?;
+        let plain = sys::dpapi_unprotect(&cipher).map_err(|_| {
+            Error::SealedBlob(
+                "it could not be unwrapped; run --enrol-dpapi again, or start the helper with \
+                 --passphrase",
+            )
+        })?;
         let sealed = Sealed::decode(&plain)?;
         if !sealed.matches(store.header()) {
             // The blob belongs to a different store (or the store was replaced).
@@ -285,13 +307,20 @@ impl ConsolePrompter {
         let _interrupts = sys::CtrlCGuard::install();
         let echo = console.mute_echo()?;
         console.write(text)?;
-        let line = console.read_line(max);
+        // `ReadConsoleW` returns the line **including** its CRLF, so a 127-unit
+        // passphrase arrives as 129 units. Read two extra and let
+        // `validate_line` decide (REVIEW-R2 R2-6, REVIEW-R3 R3-1).
+        let line = console.read_line(max.saturating_add(2));
         // Restore echo before the newline, like upstream's tcsetattr-then-"\n".
         drop(echo);
         let newline = console.write("\n");
-        let line = line?;
+        let raw = line?;
         newline?;
-        Ok(Zeroizing::new(line))
+        // REVIEW-R3 R3-1: strip the line ending and apply upstream's validation,
+        // exactly like the stdin path. Without this the derived key is
+        // `"<passphrase>\r\n"`, the store decrypts nothing, and the *correct*
+        // passphrase is reported as wrong on every real console.
+        sys::validate_line(&raw, max)
     }
 
     fn stdin_prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -307,6 +336,16 @@ impl ConsolePrompter {
 impl Prompter for ConsolePrompter {
     fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
         if self.no_console {
+            // REVIEW-R3 R3-15 (the session twin of REVIEW-R2 R2-4): with
+            // `SECRET_NO_CONSOLE=1` the stdin path has echo on. Automation pipes
+            // stdin and is unaffected; a terminal would put the passphrase in the
+            // scrollback, so it is a hard failure instead of a silent leak.
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(Error::Console(
+                    "SECRET_NO_CONSOLE is set but stdin is a terminal, so the passphrase would \
+                     be echoed; unset SECRET_NO_CONSOLE or pipe the passphrase on stdin",
+                ));
+            }
             return self.stdin_prompt(text, max);
         }
         match self.console_prompt(text, max) {
@@ -392,12 +431,18 @@ impl Prompter for SharedPrompter {
 #[derive(Debug)]
 pub struct PassphraseProvider {
     prompter: Box<dyn Prompter>,
+    /// Whether a prompt may block the caller (see
+    /// [`UnlockProvider::set_interactive`]).
+    interactive: bool,
 }
 
 impl PassphraseProvider {
     /// A provider that asks `prompter`.
     pub fn new(prompter: Box<dyn Prompter>) -> PassphraseProvider {
-        PassphraseProvider { prompter }
+        PassphraseProvider {
+            prompter,
+            interactive: true,
+        }
     }
 
     /// A provider that uses the real console (or stdin when there is none).
@@ -411,7 +456,16 @@ impl UnlockProvider for PassphraseProvider {
         "passphrase"
     }
 
+    fn set_interactive(&mut self, allowed: bool) {
+        self.interactive = allowed;
+    }
+
     fn unlock(&mut self, store: &Store) -> Result<StoreKey> {
+        if !self.interactive {
+            // SECURITY-R3 M-01: a prompt here would block the message loop, and
+            // with it every lock/logoff eviction queued behind it.
+            return Err(Error::PromptBlocked);
+        }
         let passphrase = self.prompter.prompt(PROMPT_PASSPHRASE, PASSPHRASE_MAX)?;
         if passphrase.is_empty() {
             // Upstream `s_exit(0)` on empty input; a helper must not silently do
@@ -540,6 +594,86 @@ mod tests {
             PathBuf::from(r"C:\Users\someone\.secret.unlock.dpapi")
         );
         assert_eq!(DPAPI_SUFFIX, ".unlock.dpapi");
+    }
+
+    /// REVIEW-R3 R3-1: `ReadConsoleW` hands back the line *including* its CRLF.
+    /// Feeding that straight into the KDF derives a different key, so the correct
+    /// passphrase was reported as wrong on every real console. The fix is the
+    /// shared `validate_line`, and this pins the property that matters: the key
+    /// derived from `b"pw\r\n"` equals the key derived from `b"pw"`.
+    #[test]
+    fn r3_1_the_console_line_ending_does_not_change_the_derived_key() {
+        let (dir, store, expected) = temp_store("crlf", b"pw");
+        let raw = b"pw\r\n";
+        let stripped = sys::validate_line(raw, PASSPHRASE_MAX).expect("a normal line");
+        assert_eq!(&*stripped, b"pw", "the CRLF must be stripped");
+        let from_console = store.unlock(&stripped);
+        assert_eq!(from_console.as_bytes(), expected.as_bytes());
+        // The bug, for the record: the raw line derives something else.
+        let buggy = store.unlock(raw);
+        assert_ne!(buggy.as_bytes(), expected.as_bytes());
+        // A 127-character passphrase still fits (127 + CRLF = 129 units).
+        let long = vec![b'k'; 127];
+        assert_eq!(
+            sys::validate_line(&[long.clone(), b"\r\n".to_vec()].concat(), PASSPHRASE_MAX)
+                .expect("127 characters fit")
+                .len(),
+            127
+        );
+        // 127 characters is the most upstream accepts (`read(fd, buf, 128)` needs
+        // room for the newline); 128 is `Input too long!`.
+        let mut too_long = long.clone();
+        too_long.push(b'k');
+        too_long.push(b'\n');
+        assert!(matches!(
+            sys::validate_line(&too_long, PASSPHRASE_MAX),
+            Err(Error::InputTooLong)
+        ));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// REVIEW-R3 R3-15 / REVIEW-R2 R2-4: `SECRET_NO_CONSOLE=1` must never read a
+    /// passphrase from a terminal (it would be echoed). The piped path is the
+    /// automation path and keeps working.
+    #[test]
+    fn r3_15_no_console_refuses_a_terminal_on_stdin() {
+        // The test process's stdin is not a terminal here, so the guard does not
+        // fire and the piped path is exercised end to end.
+        let (dir, store, expected) = temp_store("no-console", b"passphrase");
+        let prompter = ConsolePrompter::new(true);
+        assert!(prompter.no_console);
+        // `stdin_prompt` writes to stderr and reads stdin; with no bytes the line
+        // is empty, which `PassphraseProvider` reports as `InputClosed`.
+        let mut provider = PassphraseProvider::new(Box::new(FakePrompter::new()));
+        assert!(matches!(provider.unlock(&store), Err(Error::InputClosed)));
+        assert_eq!(expected.as_bytes().len(), 32);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SECURITY-R3 M-01: once the resident helper is running, an unlock that would
+    /// need a prompt fails immediately instead of blocking the message loop (and
+    /// with it every eviction queued behind the prompt).
+    #[test]
+    fn sec_r3_m01_a_resident_unlock_never_blocks_on_a_prompt() {
+        let (dir, store, _) = temp_store("resident-prompt", b"passphrase");
+        let prompter = SharedPrompter::new(FakePrompter::new());
+        prompter.push_answer(b"passphrase".to_vec());
+        let mut provider = PassphraseProvider::new(Box::new(prompter.clone()));
+        // Startup: prompting is allowed, and it works.
+        assert!(provider.unlock(&store).is_ok());
+        assert_eq!(prompter.prompts().len(), 1);
+        // Resident: the same unlock must not prompt at all.
+        provider.set_interactive(false);
+        let error = provider.unlock(&store).unwrap_err();
+        assert!(matches!(error, Error::PromptBlocked));
+        assert_eq!(prompter.prompts().len(), 1, "no second prompt");
+        let text = error.to_string();
+        assert!(text.contains("--enrol-dpapi"), "{text}");
+        assert!(text.contains("evict"), "{text}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

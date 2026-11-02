@@ -47,6 +47,7 @@ Usage: wsecret-session [OPTIONS]
   --store PATH             the secret store (default: $SECRET_STORE or %USERPROFILE%\\.secret)
   --passphrase             ask for the passphrase even if a DPAPI unlock blob exists
   --idle-timeout SECS      evict after SECS without keyboard/mouse input (default 900, 0 disables)
+  --max-opslimit N         refuse a store whose opslimit is above N (default 16777216, 0 = no ceiling)
   --enrol-dpapi            seal the store key with DPAPI so logon unlocks silently
   --install-autostart      add the HKCU\\...\\Run value (no elevation needed)
   --uninstall-autostart    remove it
@@ -82,6 +83,7 @@ struct Options {
     store: PathBuf,
     force_passphrase: bool,
     idle_timeout: Option<Duration>,
+    max_opslimit: Option<u64>,
     install_autostart: bool,
     uninstall_autostart: bool,
     autostart_status: bool,
@@ -98,6 +100,7 @@ impl Options {
             store: PathBuf::new(),
             force_passphrase: false,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            max_opslimit: Some(wsecret_core::format::DEFAULT_MAX_OPSLIMIT),
             install_autostart: false,
             uninstall_autostart: false,
             autostart_status: false,
@@ -122,6 +125,12 @@ impl Options {
                         return Err(Error::Usage("--idle-timeout needs a number".to_string()));
                     };
                     options.idle_timeout = parse_idle_timeout(&value.to_string_lossy())?;
+                }
+                "--max-opslimit" => {
+                    let Some(value) = args.next() else {
+                        return Err(Error::Usage("--max-opslimit needs a number".to_string()));
+                    };
+                    options.max_opslimit = parse_max_opslimit(&value.to_string_lossy())?;
                 }
                 "--install-autostart" => options.install_autostart = true,
                 "--uninstall-autostart" => options.uninstall_autostart = true,
@@ -148,9 +157,31 @@ impl Options {
     fn policy(&self) -> Policy {
         Policy {
             idle_timeout: self.idle_timeout,
+            max_opslimit: self.max_opslimit,
             ..Policy::default()
         }
     }
+}
+
+/// `--max-opslimit 0` means "no ceiling".
+///
+/// REVIEW-R2 R2-1: the header parser has no ceiling (upstream has none either), so
+/// the *policy* ceiling is what keeps an unattended helper from deriving for hours
+/// on a hostile header. Default 2^24 (~3 s).
+fn parse_max_opslimit(text: &str) -> Result<Option<u64>> {
+    let value: u64 = text
+        .parse()
+        .map_err(|_| Error::Usage(format!("--max-opslimit {text}: not a number")))?;
+    if value == 0 {
+        return Ok(None);
+    }
+    if value < wsecret_core::format::MIN_OPSLIMIT {
+        return Err(Error::Usage(format!(
+            "--max-opslimit {text}: below the upstream minimum of {}",
+            wsecret_core::format::MIN_OPSLIMIT
+        )));
+    }
+    Ok(Some(value))
 }
 
 /// `0` means "no idle timeout"; anything else is a number of seconds.
@@ -259,8 +290,14 @@ fn once(options: &Options, log: Logger) -> Result<u8> {
         report.pushed,
         if report.pushed == 1 { "key" } else { "keys" }
     ));
-    print_identities(&mut helper)?;
-    let evicted = helper.lock()?;
+    // REVIEW-R3 R3-3: the status print must not sit between the push and the
+    // eviction. An agent error here used to exit the process with the keys still
+    // in the agent, and only this process knew the blobs. `Helper::drop` is the
+    // second line of defence (it also covers a panic).
+    let shown = print_identities(&mut helper);
+    let evicted = helper.lock();
+    shown?;
+    let evicted = evicted?;
     out(&format!(
         "evicted {} {}",
         evicted.evicted,
@@ -314,7 +351,20 @@ fn resident(options: &Options, log: Logger) -> Result<u8> {
     let instance = match sys::SingleInstance::acquire(MUTEX_NAME) {
         Ok(instance) => instance,
         Err(Error::AlreadyRunning) => {
-            log.info("another wsecret-session is already running in this session; nothing to do");
+            // SECURITY-R3 R3-L-04: any same-user process can create the mutex
+            // first, and a helper that then exits 0 looks like success while no
+            // keys are ever loaded. A tray window means a real helper; no window
+            // means either a headless (`--no-tray`) helper or a squatter, and the
+            // two cannot be told apart from here — so this stays a success (a
+            // logon script must not start failing) with a diagnostic that names
+            // both possibilities.
+            if sys::tray_window_exists() {
+                log.info(
+                    "another wsecret-session is already running in this session; nothing to do",
+                );
+            } else {
+                log.info(&format!("warning: {}", Error::MutexSquatted));
+            }
             return Ok(0);
         }
         Err(error) => return Err(error),
@@ -329,7 +379,12 @@ fn resident(options: &Options, log: Logger) -> Result<u8> {
         options.store.display(),
         provider.tier()
     ));
-    let helper = Helper::for_process(options.store.clone(), provider, log, options.policy());
+    let mut helper = Helper::for_process(options.store.clone(), provider, log, options.policy());
+    // SECURITY-R3 M-01: after the startup unlock, a prompt would run inside the
+    // window procedure and block every queued lock/logoff notification (and the
+    // eviction they trigger) for as long as nobody types. From here on an unlock
+    // that would need a prompt fails with an actionable error instead.
+    helper.set_interactive(false);
     let app = TrayApp::new(helper);
     // `run_window` owns the event sink until the message loop ends; the mutex is
     // held for the whole time, so a second helper exits cleanly.
@@ -395,6 +450,33 @@ mod tests {
                 .uninstall_autostart
         );
         assert!(parse(&["--autostart-status"]).unwrap().autostart_status);
+    }
+
+    /// REVIEW-R2 R2-1: the unattended helper refuses an absurd `opslimit` by
+    /// default; `--max-opslimit` moves the ceiling and `0` removes it.
+    #[test]
+    fn r2_1_the_max_opslimit_knob_defaults_and_parses() {
+        let options = parse(&["--store", "x"]).unwrap();
+        assert_eq!(
+            options.policy().max_opslimit,
+            Some(wsecret_core::format::DEFAULT_MAX_OPSLIMIT)
+        );
+        assert_eq!(options.policy().max_opslimit, Some(16_777_216));
+        assert_eq!(
+            parse(&["--max-opslimit", "1000"]).unwrap().max_opslimit,
+            Some(1000)
+        );
+        // 0 means "no ceiling", which is what an interactive user may want.
+        assert_eq!(parse(&["--max-opslimit", "0"]).unwrap().max_opslimit, None);
+        assert!(matches!(
+            parse(&["--max-opslimit", "99"]),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["--max-opslimit", "soon"]),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(parse(&["--max-opslimit"]), Err(Error::Usage(_))));
     }
 
     #[test]

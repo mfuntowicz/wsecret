@@ -30,7 +30,14 @@
 //! |---|---|
 //! | `0` | success, and also empty interactive input (upstream `s_exit(0)`) |
 //! | `1` | a fatal error: exactly one `Fatal: <message>` line on stderr |
-//! | `255` | an `argz` usage error, and the `help` protocol |
+//! | `254` | the `help` protocol (upstream `argz` returns `-2`, and `exit(-2)` is 254) |
+//! | `255` | any other `argz` usage error |
+//!
+//! `help` is 254, not 255: upstream's `argz` returns `-2` for the help path and
+//! `main` hands it straight to the C runtime, which truncates it to 254. A
+//! `renew help` / `update help` with a piped stdout exits **0** instead, because
+//! upstream's `s_print_keys(NULL, 0)` reaches `s_exit(0)` when it cannot obtain a
+//! passphrase (REVIEW-R2 R2-3).
 //!
 //! `argz` errors keep upstream's wording and go to stderr (`Option x is
 //! unknown`, `Option x is not compatible with y`, `Option opslimit must be a
@@ -70,6 +77,8 @@
 //! | `SECRET_NO_CONSOLE` | never open `CONIN$`/`CONOUT$`; prompts read stdin (CI, tests) |
 //! | `SECRET_FORCE_TTY` | treat stdout as a terminal (`docs/WINDOWS-MAPPING.md` §3.5) |
 //! | `WSECRET_SSH_AUTH_SOCK` | explicit agent endpoint override; `SSH_AUTH_SOCK` is ignored (D16) |
+//! | `WSECRET_MAX_OPSLIMIT` | refuse a store whose `opslimit` is above this (deviation D17) |
+//! | `WSECRET_NONINTERACTIVE` | never prompt: fail with exit 1 instead (deviation D18) |
 //!
 //! # Testability
 //!
@@ -116,6 +125,12 @@ pub struct App {
     /// The terminal. Commands read it directly; tests inject a scripted one.
     pub(crate) term: Box<dyn Term>,
     connect: Connector,
+    /// Policy ceiling on the store's `opslimit` (`--max-opslimit`, D17).
+    max_opslimit: Option<u64>,
+    /// `--non-interactive`: a prompt that would need a human fails instead (D18).
+    non_interactive: bool,
+    /// Whether the slow-`opslimit` warning was already printed (once per process).
+    warned_opslimit: bool,
 }
 
 impl fmt::Debug for App {
@@ -123,18 +138,73 @@ impl fmt::Debug for App {
         f.debug_struct("App")
             .field("store_path", &self.store_path)
             .field("term", &self.term)
+            .field("max_opslimit", &self.max_opslimit)
+            .field("non_interactive", &self.non_interactive)
             .finish_non_exhaustive()
     }
 }
 
 impl App {
     /// Build an `App` around an explicit store path, terminal and agent connector.
+    ///
+    /// Defaults are the parity ones: no `opslimit` ceiling (warn instead) and
+    /// prompts allowed.
     pub fn new(store_path: impl Into<PathBuf>, term: Box<dyn Term>, connect: Connector) -> App {
         App {
             store_path: store_path.into(),
             term,
             connect,
+            max_opslimit: None,
+            non_interactive: false,
+            warned_opslimit: false,
         }
+    }
+
+    /// Set the policy ceiling on the store's `opslimit` (`--max-opslimit`, D17).
+    #[must_use]
+    pub fn with_max_opslimit(mut self, max: Option<u64>) -> App {
+        self.max_opslimit = max;
+        self
+    }
+
+    /// Forbid prompts: anything that would need one fails with exit 1 (D18).
+    #[must_use]
+    pub fn with_non_interactive(mut self, non_interactive: bool) -> App {
+        self.non_interactive = non_interactive;
+        self
+    }
+
+    /// The policy ceiling currently in force (`None` = no ceiling).
+    pub fn max_opslimit(&self) -> Option<u64> {
+        self.max_opslimit
+    }
+
+    /// Whether prompts are forbidden.
+    pub fn is_non_interactive(&self) -> bool {
+        self.non_interactive
+    }
+
+    /// Print the "this opslimit is slow" warning once, on stderr.
+    pub(crate) fn warn_slow_opslimit(&mut self, opslimit: u64) -> Result<(), Failure> {
+        if self.warned_opslimit {
+            return Ok(());
+        }
+        let Some(warning) = wsecret_core::format::opslimit_warning(opslimit) else {
+            return Ok(());
+        };
+        self.warned_opslimit = true;
+        let mut line = warning;
+        line.push('\n');
+        self.err(line.as_bytes())
+    }
+
+    /// Ask for input, refusing when `--non-interactive` is set and the prompt
+    /// would need a human (REVIEW-R2 R2-4).
+    pub(crate) fn prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+        if self.non_interactive && self.term.prompt_is_interactive() {
+            return Err(Failure::Fatal(Error::NonInteractive));
+        }
+        self.term.prompt(text, max)
     }
 
     /// The store file this invocation works on.
@@ -159,7 +229,7 @@ impl App {
 
     /// Ask for a passphrase; empty input aborts with exit code 0.
     pub(crate) fn ask_passphrase(&mut self, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
-        let input = self.term.prompt(prompt, PASSPHRASE_MAX)?;
+        let input = self.prompt(prompt, PASSPHRASE_MAX)?;
         if input.is_empty() {
             return Err(Failure::Abort);
         }
@@ -174,23 +244,73 @@ impl App {
     /// Parse and run one command line (`argv[0]` is the program name).
     ///
     /// This is upstream `main`: no arguments prints the table and succeeds, then
-    /// `argz_main` decides.
+    /// `argz_main` decides. The two wsecret-only global options (`--max-opslimit`,
+    /// `--non-interactive`) are removed from `argv` first, so the `argz` port keeps
+    /// seeing exactly the upstream shape (deviations D17/D18).
     pub fn dispatch(&mut self, argv: &[String]) -> Outcome {
+        let argv = match self.take_global_options(argv) {
+            Ok(argv) => argv,
+            Err(code) => return Ok(code),
+        };
         if argv.len() <= 1 {
             argz::print_table(self, commands::TOP_TABLE)?;
             return Ok(0);
         }
-        argz::argz_main(self, argv, commands::TOP_TABLE)
+        argz::argz_main(self, &argv, commands::TOP_TABLE)
+    }
+
+    /// Strip the wsecret-only global options out of `argv`.
+    ///
+    /// Returns the remaining argument vector, or the `argz` code to use when the
+    /// option itself was malformed (-1, i.e. exit 255).
+    fn take_global_options(&mut self, argv: &[String]) -> Result<Vec<String>, i32> {
+        let mut kept: Vec<String> = Vec::with_capacity(argv.len());
+        let mut index = 0usize;
+        while index < argv.len() {
+            let token = argv.get(index).map(String::as_str).unwrap_or_default();
+            let value = if token == "--max-opslimit" {
+                argv.get(index + 1).cloned()
+            } else {
+                token.strip_prefix("--max-opslimit=").map(str::to_string)
+            };
+            match (token, value) {
+                ("--non-interactive", _) => {
+                    self.non_interactive = true;
+                    index += 1;
+                }
+                (_, Some(value)) => match argz::parse_ull(&value) {
+                    Ok(parsed) => {
+                        self.max_opslimit = Some(parsed);
+                        index += if token == "--max-opslimit" { 2 } else { 1 };
+                    }
+                    Err(_) => {
+                        let _ = self.err(b"Option --max-opslimit is not a valid number\n");
+                        return Err(-1);
+                    }
+                },
+                ("--max-opslimit", None) => {
+                    let _ = self.err(b"Option --max-opslimit requires a number\n");
+                    return Err(-1);
+                }
+                _ => {
+                    kept.push(argv.get(index).cloned().unwrap_or_default());
+                    index += 1;
+                }
+            }
+        }
+        Ok(kept)
     }
 
     /// Run a command line and return the process exit code.
     ///
-    /// Negative `argz` results become 255 (`docs/WINDOWS-MAPPING.md` §4.4),
+    /// Negative `argz` results keep upstream's C semantics: `-2` (the `help`
+    /// protocol) becomes **254** because upstream returns it from `main` and the C
+    /// runtime truncates it to 8 bits, and every other negative becomes 255.
     /// [`Failure::Abort`] becomes 0, and a fatal error is printed here — and only
     /// here — as `Fatal: <message>`.
     pub fn run(&mut self, argv: &[String]) -> i32 {
         match self.dispatch(argv) {
-            Ok(code) if code < 0 => 255,
+            Ok(code) if code < 0 => 256 + code,
             Ok(code) => code,
             Err(Failure::Abort) => 0,
             Err(Failure::Fatal(error)) => {
@@ -233,6 +353,25 @@ pub fn run_env(args: impl IntoIterator<Item = OsString>) -> i32 {
         Box::new(RealTerm::from_env()),
         Box::new(transport::connect_default),
     );
+    // The two wsecret-only knobs are also settable from the environment, so a
+    // wrapper script or a CI job can set them once (deviations D17/D18).
+    if let Some(value) = std::env::var_os(term::ENV_MAX_OPSLIMIT) {
+        let value = value.to_string_lossy();
+        match argz::parse_ull(&value) {
+            Ok(parsed) => app = app.with_max_opslimit(Some(parsed)),
+            Err(_) => {
+                let line = format!(
+                    "Fatal: {} must be a number, not {value:?}\n",
+                    term::ENV_MAX_OPSLIMIT
+                );
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+                return 1;
+            }
+        }
+    }
+    let non_interactive =
+        std::env::var_os(term::ENV_NONINTERACTIVE).is_some_and(|value| !value.is_empty());
+    app = app.with_non_interactive(non_interactive);
     app.run(&argv)
 }
 
@@ -387,16 +526,18 @@ mod tests {
         assert!(harness.stderr().is_empty());
     }
 
+    /// REVIEW-R2 R2-3: upstream's `argz` returns `-2` for the `help` protocol and
+    /// `main` hands that straight to the C runtime, which truncates it to **254**.
     #[test]
-    fn a_help_token_prints_the_table_and_exits_255() {
+    fn r2_3_a_help_token_prints_the_table_and_exits_254() {
         let mut harness = Harness::new("help");
-        assert_eq!(harness.run(&["help"]), 255);
+        assert_eq!(harness.run(&["help"]), 254);
         assert!(harness.stdout().contains("  list            "));
         assert!(harness.stderr().is_empty());
 
         // `init help` also prints the option table, like upstream's nested argz.
         let mut harness = Harness::new("help-init");
-        assert_eq!(harness.run(&["init", "help"]), 255);
+        assert_eq!(harness.run(&["init", "help"]), 254);
         let out = harness.stdout();
         assert!(
             out.contains("  opslimit        Number of iterations"),
@@ -472,28 +613,217 @@ mod tests {
         assert_eq!(harness.size(), 0);
     }
 
-    /// SECURITY-R1 H-01 (deviation D13): a count this build would refuse to derive
-    /// with must be refused at `init`, not baked into a store nobody can open.
+    /// REVIEW-R2 R2-1 (revision of deviation D13): upstream's `argz_ull opslimit`
+    /// has `.min = 100` and **no** `.max`, so `secret init opslimit 50000000`
+    /// creates a legitimate store. `init` must accept it here too (and warn); only
+    /// the opt-in ceiling may refuse.
     #[test]
-    fn sec_r1_h01_init_refuses_an_opslimit_above_the_limit() {
-        let mut harness = Harness::new("opslimit-max");
-        let started = std::time::Instant::now();
-        assert_eq!(harness.run(&["init", "16777217"]), 1);
+    fn r2_1_init_accepts_an_upstream_opslimit_above_the_warn_threshold() {
+        let mut harness = Harness::new("opslimit-big");
+        assert_eq!(
+            harness.run(&["init", "50000000"]),
+            0,
+            "{}",
+            harness.stderr()
+        );
+        assert_eq!(harness.size(), BLOCK as u64);
+        let raw = std::fs::read(&harness.store).unwrap();
+        assert_eq!(&raw[33..41], &50_000_000u64.to_le_bytes());
+        let warning = harness.stderr();
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(warning.contains("50000000"), "{warning}");
+
+        // A value at the threshold is silent.
+        let mut harness = Harness::new("opslimit-warn-ok");
+        assert_eq!(harness.run(&["init", "16777216"]), 0);
+        assert!(harness.stderr().is_empty(), "{}", harness.stderr());
+    }
+
+    /// REVIEW-R2 R2-1: `--max-opslimit` is the explicit opt-in ceiling, so an
+    /// unattended caller can refuse absurd values without losing parity.
+    #[test]
+    fn r2_1_max_opslimit_refuses_while_the_default_only_warns() {
+        let mut harness = Harness::new("max-opslimit-init");
+        // The default is "no ceiling": a big value is created and warned about.
+        assert_eq!(
+            harness.run(&["init", "50000000"]),
+            0,
+            "{}",
+            harness.stderr()
+        );
+        assert!(harness.stderr().starts_with("warning: "));
+
+        // With a ceiling, `init` refuses and writes nothing.
+        let mut harness = Harness::new("max-opslimit-refuse");
+        harness.max_opslimit(Some(1000));
+        assert_eq!(harness.run(&["init", "1001"]), 1);
         assert!(
-            harness.stderr().contains("above this build's limit"),
+            harness
+                .stderr()
+                .contains("above the configured limit of 1000"),
             "{}",
             harness.stderr()
         );
         assert_eq!(harness.size(), 0, "nothing may be created");
+        assert_eq!(harness.run(&["init", "1000"]), 0, "{}", harness.stderr());
+
+        // Opening a store above the ceiling is refused before any prompt.
+        let mut harness = Harness::new("max-opslimit-open");
+        assert_eq!(harness.run(&["init", "50000000"]), 0);
+        harness.max_opslimit(Some(1000));
+        assert_eq!(harness.run(&["list"]), 1);
+        let fatal = harness.stderr();
+        assert!(fatal.contains("above the configured limit"), "{fatal}");
+        assert!(fatal.contains("--max-opslimit"), "{fatal}");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "the rejection must not derive anything"
+            harness.term.prompts().is_empty(),
+            "the refusal must happen before the prompt"
         );
 
-        // The largest accepted value is created (and stays openable).
-        let mut harness = Harness::new("opslimit-max-ok");
-        assert_eq!(harness.run(&["init", "16777216"]), 0);
-        assert_eq!(harness.size(), BLOCK as u64);
+        // …and the same store opens again once the ceiling is raised.
+        harness.max_opslimit(Some(50_000_000));
+        harness.answer("pw");
+        assert_eq!(harness.run(&["list"]), 0, "{}", harness.stderr());
+    }
+
+    /// REVIEW-R2 R2-2: `show` on a TOTP-named key whose secret cannot produce a
+    /// code prints **nothing** (upstream `s_totp` returns before printing), while a
+    /// non-TOTP name still prints the secret.
+    #[test]
+    fn r2_2_show_prints_nothing_for_an_unprintable_totp_secret() {
+        let mut harness = Harness::new("totp-unprintable");
+        assert_eq!(harness.run(&["init"]), 0);
+        harness.answer("pw");
+        harness.answer("pw");
+        // 65 raw bytes: upstream's `s_totp` refuses `len > 64`.
+        let long = "R".repeat(65);
+        harness.stdin(&long);
+        assert_eq!(harness.run(&["set", "mytotp"]), 0, "{}", harness.stderr());
+
+        harness.answer("pw");
+        assert_eq!(harness.run(&["show", "mytotp"]), 0);
+        assert_eq!(harness.stdout(), "", "upstream prints nothing at all");
+
+        // On a terminal it is still only the newline upstream writes.
+        harness.term.set_stdout_tty(true);
+        harness.answer("pw");
+        assert_eq!(harness.run(&["show", "mytotp"]), 0);
+        assert_eq!(harness.stdout(), "\n");
+
+        // `dump` is not TOTP-aware, so it still prints the raw secret.
+        harness.term.set_stdout_tty(false);
+        harness.answer("pw");
+        assert_eq!(harness.run(&["dump", "mytotp"]), 0);
+        assert_eq!(harness.stdout(), long);
+
+        // A base32 TOTP name whose secret decodes to zero bytes prints nothing.
+        harness.answer("pw");
+        harness.stdin("=");
+        assert_eq!(harness.run(&["set", "x/totp32"]), 0, "{}", harness.stderr());
+        harness.answer("pw");
+        assert_eq!(harness.run(&["show", "x/totp32"]), 0);
+        assert_eq!(harness.stdout(), "");
+
+        // A name that is not a TOTP name still prints the secret, as upstream does
+        // (note: `nototp` would match `totp`, so the name must avoid the substring).
+        harness.answer("pw");
+        harness.stdin("plain");
+        assert_eq!(harness.run(&["set", "plain"]), 0, "{}", harness.stderr());
+        harness.answer("pw");
+        assert_eq!(harness.run(&["show", "plain"]), 0);
+        assert_eq!(harness.stdout(), "plain");
+    }
+
+    /// REVIEW-R2 R2-3: `renew help` / `update help` with a piped stdout reach
+    /// upstream's `s_print_keys(NULL, 0)` -> `s_exit(0)`, so they exit **0**; the
+    /// `create` variants (`set help`, `new help`) exit 255.
+    #[test]
+    fn r2_3_renew_and_update_help_exit_zero_when_piped() {
+        let mut harness = Harness::new("help-renew");
+        harness.init_and_set("k", "v");
+        for command in ["renew", "update"] {
+            assert_eq!(harness.run(&[command, "help"]), 0, "{command} help");
+            assert!(harness.stdout().is_empty(), "{command} prints nothing");
+            assert!(harness.stderr().is_empty(), "{command} says nothing");
+        }
+        for command in ["set", "new"] {
+            assert_eq!(harness.run(&[command, "help"]), 255, "{command} help");
+        }
+        // On a terminal all four print the usage line and exit 255.
+        harness.term.set_stdout_tty(true);
+        for command in ["renew", "update", "set", "new"] {
+            assert_eq!(harness.run(&[command, "help"]), 255, "{command} help");
+            assert!(
+                harness
+                    .stdout()
+                    .starts_with(&format!("Usage: {command} KEY")),
+                "{}",
+                harness.stdout()
+            );
+        }
+    }
+
+    /// REVIEW-R2 R2-4 / deviation D18: `--non-interactive` fails immediately
+    /// instead of waiting for a prompt nobody will answer.
+    #[test]
+    fn r2_4_non_interactive_refuses_to_prompt() {
+        let mut harness = Harness::new("non-interactive");
+        harness.init_and_set("k", "v");
+        harness.term.set_stdin_tty(true);
+        harness.non_interactive(true);
+        let before = harness.term.prompts().len();
+        assert_eq!(harness.run(&["show", "k"]), 1);
+        let fatal = harness.stderr();
+        assert!(fatal.contains("--non-interactive"), "{fatal}");
+        assert!(fatal.contains("SECRET_NO_CONSOLE"), "{fatal}");
+        assert_eq!(
+            harness.term.prompts().len(),
+            before,
+            "no prompt may be attempted"
+        );
+
+        // With a piped stdin the prompt is not interactive, so it still works.
+        harness.term.set_stdin_tty(false);
+        harness.answer("pw");
+        assert_eq!(harness.run(&["show", "k"]), 0, "{}", harness.stderr());
+        assert_eq!(harness.stdout(), "v");
+    }
+
+    /// REVIEW-R2 R2-6: a line of exactly `max` characters is `Input too long!`,
+    /// because upstream's `read(fd, buf, size)` needs room for the newline too.
+    #[test]
+    fn r2_6_a_full_length_line_is_input_too_long() {
+        use crate::sys::LineError;
+        use crate::term::validate_line;
+        let mut full = vec![b'a'; 128];
+        full.push(b'\n');
+        assert!(matches!(validate_line(&full, 128), Err(LineError::TooLong)));
+        // 127 + CRLF (what a Windows console returns) is accepted.
+        let mut console = vec![b'a'; 127];
+        console.extend_from_slice(b"\r\n");
+        assert_eq!(validate_line(&console, 128).unwrap().len(), 127);
+    }
+
+    /// REVIEW-R2 R2-9: `argz_help` scans every token, so `ssh gen help` is a help
+    /// request, not `Option help is unknown`.
+    #[test]
+    fn r2_9_ssh_help_is_recognised_in_any_position() {
+        let mut harness = Harness::new("ssh-help-token");
+        harness.term.set_stdout_tty(true);
+        assert_eq!(harness.run(&["ssh", "gen", "help"]), 255);
+        assert!(
+            harness
+                .stdout()
+                .contains("  gen             Generate an ed25519 key"),
+            "{}",
+            harness.stdout()
+        );
+        assert!(harness.stderr().is_empty(), "{}", harness.stderr());
+        // Piped with more than one argument: nothing at all, like `agent x help`.
+        harness.term.set_stdout_tty(false);
+        assert_eq!(harness.run(&["ssh", "gen", "help"]), 255);
+        assert!(harness.stdout().is_empty());
+        assert!(harness.stderr().is_empty());
     }
 
     #[test]
@@ -501,7 +831,7 @@ mod tests {
         let mut harness = Harness::new("init-twice");
         assert_eq!(harness.run(&["init"]), 0);
         assert_eq!(harness.run(&["init"]), 1);
-        assert_eq!(harness.stderr(), "Fatal: the secret store already exists\n");
+        assert_eq!(harness.stderr(), "Fatal: Secret store already exists\n");
         assert!(harness.term.prompts().is_empty(), "no passphrase asked");
     }
 
@@ -577,7 +907,7 @@ mod tests {
         harness.init_and_set("gmail", "hunter2");
         harness.answer("pw");
         assert_eq!(harness.run(&["show", "absent"]), 1);
-        assert_eq!(harness.stderr(), "Fatal: secret not found\n");
+        assert_eq!(harness.stderr(), "Fatal: Secret not found\n");
         assert!(!harness.stderr().contains("absent"));
         assert!(harness.stdout().is_empty());
     }
@@ -597,7 +927,7 @@ mod tests {
         assert_eq!(harness.run(&["update", "a", "b"]), 1);
         assert_eq!(
             harness.stderr(),
-            "Fatal: secret already exists
+            "Fatal: Secret exists!
 "
         );
         assert_eq!(harness.blocks(), 3, "nothing was written");
@@ -618,7 +948,7 @@ mod tests {
         harness.answer("pw");
         harness.stdin("other");
         assert_eq!(harness.run(&["set", "gmail"]), 1);
-        assert_eq!(harness.stderr(), "Fatal: secret already exists\n");
+        assert_eq!(harness.stderr(), "Fatal: Secret exists!\n");
         assert_eq!(harness.blocks(), 2, "nothing written");
     }
 
@@ -645,7 +975,7 @@ mod tests {
         harness.answer("not-pw");
         harness.stdin("secret");
         assert_eq!(harness.run(&["set", "k"]), 1);
-        assert_eq!(harness.stderr(), "Fatal: passphrases don't match\n");
+        assert_eq!(harness.stderr(), "Fatal: Passphrases don't match!\n");
         assert_eq!(harness.blocks(), 1);
     }
 
@@ -655,7 +985,7 @@ mod tests {
         harness.init_and_set("gmail", "hunter2");
         harness.answer("nope");
         assert_eq!(harness.run(&["show", "gmail"]), 1);
-        assert_eq!(harness.stderr(), "Fatal: secret not found\n");
+        assert_eq!(harness.stderr(), "Fatal: Secret not found\n");
     }
 
     #[test]
@@ -843,7 +1173,7 @@ DELETED:b
         assert_eq!(harness.stdout().len(), 25);
         harness.answer("pw");
         assert_eq!(harness.run(&["new", "k"]), 1);
-        assert_eq!(harness.stderr(), "Fatal: secret already exists\n");
+        assert_eq!(harness.stderr(), "Fatal: Secret exists!\n");
     }
 
     #[test]
@@ -990,7 +1320,7 @@ DELETED:b
 
         harness.answer("pw");
         assert_eq!(harness.run(&["ssh", "import", "legacy", &path_text]), 1);
-        assert_eq!(harness.stderr(), "Fatal: secret already exists\n");
+        assert_eq!(harness.stderr(), "Fatal: Secret exists!\n");
     }
 
     #[test]
@@ -1055,11 +1385,41 @@ DELETED:b
         harness.term.set_stdout_tty(true);
         assert_eq!(harness.run(&["ssh", "gen"]), 255);
         assert_eq!(harness.stdout(), "Usage: ssh gen NAME\n");
+        // `argz_help` scans every token (REVIEW-R2 R2-9), so this prints the
+        // sub-command table rather than `Usage: ssh gen NAME`.
         assert_eq!(harness.run(&["ssh", "gen", "help"]), 255);
-        assert_eq!(harness.stdout(), "Usage: ssh gen NAME\n");
+        assert!(
+            harness
+                .stdout()
+                .contains("  gen             Generate an ed25519 key"),
+            "{}",
+            harness.stdout()
+        );
     }
 
     impl Harness {
+        /// Rebuild the app with an `opslimit` policy ceiling (REVIEW-R2 R2-1).
+        fn max_opslimit(&mut self, max: Option<u64>) {
+            let probe = self.agent.clone();
+            self.app = App::new(
+                self.store.clone(),
+                Box::new(self.term.clone()),
+                Box::new(move || Ok(Agent::new(Transport::Fake(probe.clone())))),
+            )
+            .with_max_opslimit(max);
+        }
+
+        /// Rebuild the app with `--non-interactive` (deviation D18).
+        fn non_interactive(&mut self, value: bool) {
+            let probe = self.agent.clone();
+            self.app = App::new(
+                self.store.clone(),
+                Box::new(self.term.clone()),
+                Box::new(move || Ok(Agent::new(Transport::Fake(probe.clone())))),
+            )
+            .with_non_interactive(value);
+        }
+
         /// Preload an unrelated identity, as if another tool had loaded a key.
         fn agent_push_other(&mut self) {
             let blob = wsecret_ssh::proto::encode_public_blob("ssh-ed25519", &[9u8; 32]).unwrap();

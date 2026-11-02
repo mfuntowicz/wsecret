@@ -152,6 +152,11 @@ nothing. This is recorded as API gap 4 in §6 and must be re-tested on the next
 * The main window is excluded from capture (`SetWindowDisplayAffinity` with
   `WDA_EXCLUDEFROMCAPTURE`) as soon as its `HWND` is known, which is *before*
   the first frame that could contain a secret.
+* That guard is **fail-closed** (REVIEW-R3 R3-5, SECURITY-R3 R3-M-02): if the
+  affinity call or its read-back fails, the vault refuses to unlock — with an
+  error that says so — instead of showing TOTP codes and revealed secrets in a
+  capturable window. `--smoke` is the documented exception, because it runs
+  against a throwaway store so automation can photograph the window (§5).
 * The reveal window goes further: it opens showing a **placeholder**, applies the
   affinity, **reads it back**, and only a successful read-back switches the view
   to the secret. If the read-back fails, the window closes and the secret is
@@ -188,6 +193,18 @@ If the user copied something else in the meantime, the clipboard is left alone �
 clearing a stranger's clipboard is a bug, not a security feature. The status bar
 says which happened: `clipboard cleared (30 s)`, `clipboard was already empty`, or
 `clipboard kept: it no longer held the copied secret`.
+
+The copy also writes the three Windows 10/11 exclusion formats
+(`CanIncludeInClipboardHistory`, `CanUploadToCloudClipboard`,
+`ExcludeClipboardContentFromMonitorProcessing`, each a DWORD `0`) in the same
+open/close bracket, so the secret does not land in the Win+V history or in Cloud
+Clipboard — the 30 s clear can only empty the *live* clipboard (SECURITY-R3
+R3-H-02). They are best effort: if Windows refuses a format the copy still works.
+
+If the window closes before the 30 s timer fires, the pending fingerprint is
+remembered process-wide and the same verified clear runs once during teardown, so
+a secret copied five seconds before exit does not outlive the app (REVIEW-R3
+R3-11).
 
 This is a mitigation, not a guarantee: a process that reads the clipboard during
 those 30 s gets the secret. The real fix is the Windows Hello gate that is not in

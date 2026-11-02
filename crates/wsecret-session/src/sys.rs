@@ -69,7 +69,7 @@ mod imp {
     use super::{Duration, Event, Path, Result, TrayStatus, WindowEvents, Zeroizing};
     use crate::error::Error;
     use crate::machine::{
-        WTS_SESSION_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+        self, WTS_SESSION_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
     };
     use crate::notifier::Notifier;
     use crate::tray::{
@@ -95,6 +95,10 @@ mod imp {
     const OPEN_EXISTING: u32 = 3;
     const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    /// `MOVEFILE_REPLACE_EXISTING`: `MoveFileExW` overwrites the destination.
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    /// `MOVEFILE_WRITE_THROUGH`: the move does not return until it is on disk.
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
 
@@ -115,6 +119,14 @@ mod imp {
 
     const GWLP_USERDATA: i32 = -21;
     const HWND_MESSAGE: Handle = -3isize as Handle;
+
+    /// `WTS_CURRENT_SESSION`.
+    const WTS_CURRENT_SESSION: u32 = 0xFFFF_FFFF;
+    /// `WTSSessionInfoEx` (`WTS_INFO_CLASS`).
+    const WTS_SESSION_INFO_EX: u32 = 25;
+    /// `WTS_SESSIONSTATE_LOCK` / `WTS_SESSIONSTATE_UNLOCK` (`SessionFlags`).
+    const WTS_SESSIONSTATE_LOCK: i32 = 0;
+    const WTS_SESSIONSTATE_UNLOCK: i32 = 1;
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
@@ -238,6 +250,16 @@ mod imp {
         fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
     }
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowExW(
+            parent: Handle,
+            after: Handle,
+            class: *const u16,
+            title: *const u16,
+        ) -> Handle;
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[link(name = "user32")]
     extern "system" {
@@ -351,11 +373,22 @@ mod imp {
     extern "system" {
         fn WTSRegisterSessionNotification(hwnd: Handle, flags: u32) -> i32;
         fn WTSUnRegisterSessionNotification(hwnd: Handle) -> i32;
+        fn WTSQuerySessionInformationW(
+            server: Handle,
+            session: u32,
+            info_class: u32,
+            buffer: *mut *mut u16,
+            bytes: *mut u32,
+        ) -> i32;
+        fn WTSFreeMemory(memory: *mut c_void);
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+        fn ProcessIdToSessionId(process: u32, session: *mut u32) -> i32;
+        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
     }
 
     // ---- structures --------------------------------------------------------
@@ -579,6 +612,16 @@ mod imp {
                     std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec(),
                 )
             };
+            // REVIEW-R3 R3-4 / SECURITY-R3 R3-L-01: the plaintext contains the
+            // 32-byte store key. Wiping the `Zeroizing` copy is not enough — DPAPI's
+            // own allocation is about to be freed with the key still in it, and it
+            // stays in the heap until the allocator reuses the block (pagefile and
+            // hibernation exposure). Zero it first, through a volatile write.
+            if !output.pb_data.is_null() {
+                for offset in 0..output.cb_data as usize {
+                    core::ptr::write_volatile(output.pb_data.add(offset), 0);
+                }
+            }
             LocalFree(output.pb_data.cast());
             if !description.is_null() {
                 LocalFree(description.cast());
@@ -592,15 +635,20 @@ mod imp {
 
     /// Create `path` with the owner-only DACL and write `bytes` into it.
     ///
-    /// The file is removed first so `CREATE_NEW` really creates it: a security
-    /// descriptor passed to `CreateFileW` is only applied when the file is created,
-    /// so an existing file could otherwise keep a looser DACL.
+    /// The file is created next to the target and moved into place
+    /// (`MoveFileExW(.., MOVEFILE_REPLACE_EXISTING)`), so a crash can never leave a
+    /// truncated blob at the final path and a re-enrol can never destroy the
+    /// previous enrolment before the new one exists (REVIEW-R3 R3-7).
+    ///
+    /// The temp file is created with `CREATE_NEW` so the owner-only DACL really
+    /// applies: a security descriptor passed to `CreateFileW` is only used when the
+    /// file is created, so an existing file could keep a looser DACL.
     pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-        if path.exists() {
-            std::fs::remove_file(path)
-                .map_err(|error| Error::io("replacing the DPAPI unlock blob", error))?;
-        }
-        let name = wide(&path.to_string_lossy());
+        let mut temp_name = path.as_os_str().to_os_string();
+        temp_name.push(".tmp");
+        let temp = std::path::PathBuf::from(temp_name);
+        let _ = std::fs::remove_file(&temp);
+        let name = wide(&temp.to_string_lossy());
         let sddl = wide(PRIVATE_SDDL);
         let mut descriptor: *mut c_void = ptr::null_mut();
         let mut size = 0u32;
@@ -648,10 +696,33 @@ mod imp {
         // its sole owner, so it is closed exactly once when `file` drops.
         let mut file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
         use std::io::Write;
-        file.write_all(bytes)
-            .map_err(|error| Error::io("writing the DPAPI unlock blob", error))?;
-        file.sync_all()
-            .map_err(|error| Error::io("flushing the DPAPI unlock blob", error))
+        let written = file
+            .write_all(bytes)
+            .map_err(|error| Error::io("writing the DPAPI unlock blob", error))
+            .and_then(|()| {
+                file.sync_all()
+                    .map_err(|error| Error::io("flushing the DPAPI unlock blob", error))
+            });
+        drop(file);
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        // SAFETY: both names are NUL-terminated and outlive the call; the flag is
+        // the documented "replace an existing file" one.
+        let moved = unsafe {
+            MoveFileExW(
+                wide(&temp.to_string_lossy()).as_ptr(),
+                wide(&path.to_string_lossy()).as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let error = last_error("moving the DPAPI unlock blob into place");
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// The DACL of `path` as SDDL.
@@ -1015,6 +1086,12 @@ mod imp {
     struct WindowContext {
         events: Box<dyn WindowEvents>,
         with_tray: bool,
+        /// Whether a real lock/logoff/disconnect was observed
+        /// (SECURITY-R3 R3-H-01: a re-unlock needs a lock before it).
+        saw_lock: bool,
+        /// Whether the forged-notification warning was already logged, so a
+        /// message flood cannot turn into a balloon-notification flood.
+        warned_forgery: bool,
     }
 
     // SAFETY: this is the `WNDPROC` registered for `WINDOW_CLASS` on this thread.
@@ -1044,8 +1121,44 @@ mod imp {
         let context = unsafe { &mut *context };
         match msg {
             WM_WTSSESSION_CHANGE => {
+                // SECURITY-R3 R3-H-01: Win32 has no message authentication, so any
+                // same-user process can post this message and a forged
+                // `WTS_SESSION_UNLOCK` used to push the keys with no user gesture.
+                // Two cheap checks shrink that a lot:
+                //
+                //   1. the notification must name *our* session (`lParam`), and
+                //   2. an unlock is only acted on when the OS says the session is
+                //      really unlocked, and a lock was observed first.
+                //
+                // Evictions are always accepted: removing keys is the safe
+                // direction, and refusing a real lock would be the worse failure.
                 if let Some(event) = Event::from_wts(wparam as u32) {
-                    context.events.on_session_event(event);
+                    let message_session = lparam as u32;
+                    let own_session = own_session_id().unwrap_or(0);
+                    let locked_now = if event == Event::SessionUnlocked {
+                        session_is_locked()
+                    } else {
+                        None
+                    };
+                    if machine::accept_session_notification(
+                        event,
+                        message_session,
+                        own_session,
+                        locked_now,
+                        context.saw_lock,
+                    ) {
+                        if event.is_eviction() {
+                            context.saw_lock = true;
+                        }
+                        context.events.on_session_event(event);
+                    } else if !context.warned_forgery {
+                        context.warned_forgery = true;
+                        context.events.on_warning(
+                            "ignored a session notification that does not match this session's \
+                             real state (another process can post window messages; see \
+                             docs/RUNBOOK.md §7)",
+                        );
+                    }
                 }
                 0
             }
@@ -1068,13 +1181,34 @@ mod imp {
                             context.events.on_command(command);
                         }
                     }
-                    WM_LBUTTONDBLCLK => context.events.on_command(crate::tray::MENU_OPEN_APP),
+                    // SECURITY-R3 R3-L-05: a double-click used to launch
+                    // `wsecret-app.exe` directly, which any same-user process could
+                    // trigger with one `PostMessage`. The menu already offers
+                    // "Open app", so the shortcut is not worth the remote control.
+                    WM_LBUTTONDBLCLK => {
+                        let command = show_menu(hwnd, context);
+                        if command != 0 {
+                            context.events.on_command(command);
+                        }
+                    }
                     _ => {}
                 }
                 0
             }
             WM_DESTROY => {
                 context.events.on_destroy();
+                // REVIEW-R3 R3-17: delete the icon *before* the window handle
+                // dies. `NIM_DELETE` is keyed on the (hwnd, id) pair, so doing it
+                // after `DestroyWindow` relies on Explorer's own cleanup.
+                if context.with_tray {
+                    let mut data = NotifyIconDataW::new(hwnd);
+                    data.flags = 0;
+                    // SAFETY: `data` names the icon that was added for this
+                    // (hwnd, id) and the handle is still live here.
+                    unsafe {
+                        Shell_NotifyIconW(NIM_DELETE, &data);
+                    }
+                }
                 // SAFETY: no arguments; ends the message loop started by
                 // `run_window`.
                 unsafe {
@@ -1171,7 +1305,12 @@ mod imp {
     /// Create the (message-only) window, optionally add the tray icon, register for
     /// session notifications and run the message loop until `WM_QUIT`.
     pub fn run_window(events: Box<dyn WindowEvents>, with_tray: bool) -> Result<()> {
-        let context = Box::into_raw(Box::new(WindowContext { events, with_tray }));
+        let context = Box::into_raw(Box::new(WindowContext {
+            events,
+            with_tray,
+            saw_lock: false,
+            warned_forgery: false,
+        }));
         let instance_name = wide(WINDOW_CLASS);
         // SAFETY: no arguments; a NULL module name returns this process's module.
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
@@ -1311,6 +1450,87 @@ mod imp {
         // and the message loop has ended, so this is the only owner.
         drop(unsafe { Box::from_raw(context) });
         Ok(())
+    }
+
+    /// The session id this process runs in, or `None` when it cannot be read.
+    pub fn own_session_id() -> Option<u32> {
+        let mut session = 0u32;
+        // SAFETY: `session` is a valid out-parameter and the process id comes from
+        // the kernel.
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+        if ok == 0 {
+            return None;
+        }
+        Some(session)
+    }
+
+    /// Whether the OS says this session is locked, or `None` when it cannot tell.
+    ///
+    /// `WTSSessionInfoEx` returns `WTSINFOEXW`: a `DWORD Level` followed by an
+    /// 8-byte-aligned union. For `Level == 1` the union is `WTSINFOEX_LEVEL1_W`,
+    /// whose first three `DWORD`s are `SessionId`, `SessionState` and
+    /// `SessionFlags` — so `SessionFlags` sits at offset 16. The layout is checked
+    /// (`Level == 1`, `SessionId` == ours, flag in {0, 1}) and anything unexpected
+    /// answers `None`, which the caller treats as "cannot verify" (fail closed for
+    /// an unlock, irrelevant for an eviction).
+    pub fn session_is_locked() -> Option<bool> {
+        let mut buffer: *mut u16 = ptr::null_mut();
+        let mut bytes = 0u32;
+        // SAFETY: a NULL server means the local machine, the session id is this
+        // process's, and both out-parameters are valid. WTS allocates the buffer
+        // with WTSAllocMemory; it is released with WTSFreeMemory below.
+        let ok = unsafe {
+            WTSQuerySessionInformationW(
+                NULL,
+                WTS_CURRENT_SESSION,
+                WTS_SESSION_INFO_EX,
+                &mut buffer,
+                &mut bytes,
+            )
+        };
+        if ok == 0 || buffer.is_null() || bytes < 20 {
+            if !buffer.is_null() {
+                // SAFETY: `buffer` came from the call above and is not used again.
+                unsafe { WTSFreeMemory(buffer.cast()) };
+            }
+            return None;
+        }
+        // SAFETY: `buffer` holds at least 20 bytes (checked above), so the three
+        // `u32`/`i32` reads below are in bounds.
+        let (level, session_id, flags) = unsafe {
+            let base = buffer as *const u8;
+            (
+                core::ptr::read_unaligned(base as *const u32),
+                core::ptr::read_unaligned(base.add(8) as *const i32),
+                core::ptr::read_unaligned(base.add(16) as *const i32),
+            )
+        };
+        // SAFETY: `buffer` came from the call above and is not used again.
+        unsafe { WTSFreeMemory(buffer.cast()) };
+        if level != 1 {
+            return None;
+        }
+        if own_session_id().is_some_and(|own| own != session_id as u32) {
+            return None;
+        }
+        match flags {
+            WTS_SESSIONSTATE_LOCK => Some(true),
+            WTS_SESSIONSTATE_UNLOCK => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Whether a `wsecret-session-tray` window exists in this session.
+    ///
+    /// Used to tell "a second helper is already running" (fine, exit 0) from
+    /// "somebody squatted the single-instance mutex" (SECURITY-R3 R3-L-04: a
+    /// silent availability kill that looks like success).
+    pub fn tray_window_exists() -> bool {
+        let class = wide(WINDOW_CLASS);
+        // SAFETY: `class` is a NUL-terminated UTF-16 string that outlives the call;
+        // a message-only window is searched with HWND_MESSAGE as the parent.
+        let hwnd = unsafe { FindWindowExW(HWND_MESSAGE, NULL, class.as_ptr(), ptr::null()) };
+        hwnd != NULL
     }
 
     fn add_tray_icon(hwnd: Handle, context: &WindowContext) -> bool {
@@ -1654,7 +1874,7 @@ mod imp {
     //! error instead of a compile error. The pure modules (state machine, push
     //! engine, tray model, autostart command line) stay fully testable.
 
-    use super::{Duration, Event, Path, Result, TrayStatus, WindowEvents, Zeroizing};
+    use super::{Duration, Path, Result, TrayStatus, WindowEvents, Zeroizing};
     use crate::error::Error;
     use crate::notifier::Notifier;
 
@@ -1796,6 +2016,21 @@ mod imp {
         None
     }
 
+    /// No Windows session id off Windows.
+    pub fn own_session_id() -> Option<u32> {
+        None
+    }
+
+    /// No `WTSSessionInfoEx` off Windows, so the caller cannot verify anything.
+    pub fn session_is_locked() -> Option<bool> {
+        None
+    }
+
+    /// No tray window off Windows.
+    pub fn tray_window_exists() -> bool {
+        false
+    }
+
     /// No WTS notifications off Windows.
     pub const WTS_CODES: [u32; 4] = [0; 4];
 }
@@ -1826,6 +2061,12 @@ pub fn validate_line(raw: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
         Some((b'\r', body)) => body,
         _ => rest,
     };
+    // Upstream `read(fd, buf, size)` accepts at most `size - 1` characters: the
+    // newline has to fit inside the same buffer. A line of exactly `max` bytes is
+    // therefore `Input too long!` on both paths (REVIEW-R2 R2-6 / R3-1).
+    if line.len() >= max {
+        return Err(crate::error::Error::InputTooLong);
+    }
     if line.iter().any(|&byte| byte < b' ') {
         return Err(crate::error::Error::InvalidInput);
     }

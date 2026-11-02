@@ -14,6 +14,14 @@
 //!      └────────────────────────────────────────┴─────────────────────────────┘
 //! ```
 //!
+//! There is deliberately **no `Unlocking` variant** in [`SessionState`]
+//! (REVIEW-R3 R3-19). The `(unlocking)` box above is a note on the diagram, not a
+//! state: every effect runs synchronously on the caller's thread (the window's
+//! message loop, or the single thread of `--once`), so a second
+//! `UnlockRequested` cannot arrive while an unlock is in flight. If this crate ever
+//! grows a worker thread, that has to become a real third state — the comment is
+//! here so the invariant is not rediscovered the hard way.
+//!
 //! The two properties that matter most, and are both tested:
 //!
 //! * **Idempotence** — unlocking twice pushes once; locking twice evicts once and
@@ -120,6 +128,48 @@ impl Event {
     }
 }
 
+/// Whether a `WM_WTSSESSION_CHANGE` notification may be acted on
+/// (SECURITY-R3 R3-H-01).
+///
+/// Win32 has no message authentication: any process running as this user can
+/// `PostMessage` a `WM_WTSSESSION_CHANGE` to the helper's window, and the window
+/// procedure cannot tell a real `WTSRegisterSessionNotification` delivery from a
+/// forgery. A forged unlock used to push the keys into the agent with no user
+/// gesture — even while the workstation was really locked — which voids the
+/// helper's core claim ("the keys exist only while the session is unlocked").
+///
+/// There is no complete fix, but two cheap checks remove the useful attack:
+///
+/// * the notification must name **our** session (`lParam`), and
+/// * an **unlock** is only acted on when the OS says the session is really
+///   unlocked (`locked_now == Some(false)`) *and* a lock was observed first
+///   (`saw_lock`), so a single posted message can no longer conjure the keys.
+///
+/// Evictions are always accepted: removing keys is the safe direction, and
+/// ignoring a real lock would be the worse failure.
+///
+/// The residue (a same-user process that can post a *lock* and then an *unlock*
+/// while the session really is unlocked) is documented in `docs/RUNBOOK.md` §7:
+/// such a process could already call `CryptUnprotectData` on the DPAPI blob.
+pub fn accept_session_notification(
+    event: Event,
+    message_session: u32,
+    own_session: u32,
+    locked_now: Option<bool>,
+    saw_lock: bool,
+) -> bool {
+    if message_session != own_session {
+        return false;
+    }
+    match event {
+        Event::SessionUnlocked => locked_now == Some(false) && saw_lock,
+        // Evicting is always safe, and a real lock must never be ignored.
+        Event::Lock | Event::Logoff | Event::Disconnect | Event::Idle => true,
+        // Not a session notification at all.
+        _ => false,
+    }
+}
+
 /// What the driver must do after an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -141,6 +191,15 @@ pub struct Policy {
     /// point of the tier. With the passphrase tier it means one prompt per
     /// unlock, which the user asked for by choosing that tier.
     pub reunlock_on_session_unlock: bool,
+    /// Refuse a store whose `opslimit` is above this (REVIEW-R2 R2-1).
+    ///
+    /// The header parser has no ceiling — upstream has none either, so
+    /// `secret init opslimit 50000000` is a legitimate store — but this helper
+    /// unlocks *unattended*: a hostile or accidental header must not keep it
+    /// deriving for hours with nobody watching. Defaults to
+    /// [`wsecret_core::format::DEFAULT_MAX_OPSLIMIT`] (2^24, ~3 s); `None` means
+    /// "no ceiling", and `--max-opslimit` sets it.
+    pub max_opslimit: Option<u64>,
 }
 
 impl Default for Policy {
@@ -148,6 +207,7 @@ impl Default for Policy {
         Policy {
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             reunlock_on_session_unlock: true,
+            max_opslimit: Some(wsecret_core::format::DEFAULT_MAX_OPSLIMIT),
         }
     }
 }
@@ -329,6 +389,106 @@ mod tests {
         assert!(machine.apply(Event::Unlocked { keys }, now).is_empty());
         assert_eq!(machine.state(), SessionState::Unlocked);
         assert_eq!(machine.keys_loaded(), keys);
+    }
+
+    /// SECURITY-R3 R3-H-01: the tray window is a remote control unless the
+    /// notification is checked against reality. Evictions always pass (the safe
+    /// direction); an unlock needs our session, a verified unlocked state and a
+    /// lock seen first.
+    #[test]
+    fn sec_r3_h01_a_forged_unlock_is_refused_but_a_lock_is_never_ignored() {
+        let own = 7u32;
+        // A real lock→unlock pair in our own session, with the OS agreeing.
+        assert!(accept_session_notification(
+            Event::Lock,
+            own,
+            own,
+            None,
+            false
+        ));
+        assert!(accept_session_notification(
+            Event::SessionUnlocked,
+            own,
+            own,
+            Some(false),
+            true
+        ));
+        // A forged unlock with no lock before it: refused.
+        assert!(!accept_session_notification(
+            Event::SessionUnlocked,
+            own,
+            own,
+            Some(false),
+            false
+        ));
+        // A forged unlock while the workstation is really locked: refused — this
+        // is the attack that pushed the keys with no user gesture.
+        assert!(!accept_session_notification(
+            Event::SessionUnlocked,
+            own,
+            own,
+            Some(true),
+            true
+        ));
+        // The OS cannot tell: fail closed for the unlock direction.
+        assert!(!accept_session_notification(
+            Event::SessionUnlocked,
+            own,
+            own,
+            None,
+            true
+        ));
+        // A notification for another session: refused, in both directions.
+        assert!(!accept_session_notification(
+            Event::SessionUnlocked,
+            own + 1,
+            own,
+            Some(false),
+            true
+        ));
+        assert!(!accept_session_notification(
+            Event::Lock,
+            own + 1,
+            own,
+            None,
+            false
+        ));
+        // Evictions are accepted even when the state cannot be verified: a real
+        // lock must never be dropped because the query failed.
+        for event in [Event::Lock, Event::Logoff, Event::Disconnect, Event::Idle] {
+            assert!(accept_session_notification(event, own, own, None, false));
+        }
+        // Anything that is not a session notification is not accepted here.
+        assert!(!accept_session_notification(
+            Event::UnlockRequested,
+            own,
+            own,
+            Some(false),
+            true
+        ));
+    }
+
+    /// REVIEW-R2 R2-1: the unattended helper refuses an absurd `opslimit` by
+    /// default, and a configured value accepts it.
+    #[test]
+    fn r2_1_the_policy_ceiling_defaults_to_the_documented_value() {
+        let policy = Policy::default();
+        assert_eq!(
+            policy.max_opslimit,
+            Some(wsecret_core::format::DEFAULT_MAX_OPSLIMIT)
+        );
+        assert_eq!(policy.max_opslimit, Some(1 << 24));
+        // The default refuses an upstream store above it…
+        let big = wsecret_core::Header::new([0u8; 32], 50_000_000);
+        assert!(big.check_ceiling(policy.max_opslimit).is_err());
+        // …and a configured value accepts it.
+        let configured = Policy {
+            max_opslimit: Some(50_000_000),
+            ..Policy::default()
+        };
+        assert!(big.check_ceiling(configured.max_opslimit).is_ok());
+        // `None` is "no ceiling", which is what an interactive caller uses.
+        assert!(big.check_ceiling(None).is_ok());
     }
 
     #[test]

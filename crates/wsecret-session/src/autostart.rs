@@ -58,7 +58,19 @@ pub fn install(exe: &Path, store: &Path) -> Result<()> {
 
 /// Install an autostart value under an explicit name (tests use their own name so
 /// they can never clobber the user's real entry).
+///
+/// REVIEW-R3 R3-8: a value that already exists with *different* data is refused
+/// instead of being overwritten. It may be another installation, a hand-written
+/// entry, or a foreign program that happens to use the same name — and the old
+/// code recorded nothing about it, so `--uninstall-autostart` then deleted it.
 pub fn install_as(value_name: &str, command: &str) -> Result<()> {
+    if let Some(existing) = sys::registry_get_string(RUN_KEY, value_name)? {
+        if existing != command {
+            return Err(Error::AutostartConflict {
+                name: value_name.to_string(),
+            });
+        }
+    }
     sys::registry_set_string(RUN_KEY, value_name, command)
 }
 
@@ -70,6 +82,18 @@ pub fn uninstall() -> Result<bool> {
 /// Remove an explicitly named autostart value; `Ok(true)` when it existed.
 pub fn uninstall_value(value_name: &str) -> Result<bool> {
     sys::registry_delete_value(RUN_KEY, value_name)
+}
+
+/// Remove the value only if it is *ours* (REVIEW-R3 R3-8 / SECURITY-R3 R3-L-03).
+///
+/// `ours` is the command line this build would write. A value that exists with
+/// different data is left alone and reported as `Ok(false)`, so uninstalling can
+/// never destroy a foreign `Run` entry that happens to share the name.
+pub fn uninstall_if_ours(value_name: &str, ours: &str) -> Result<bool> {
+    match sys::registry_get_string(RUN_KEY, value_name)? {
+        Some(existing) if existing == ours => sys::registry_delete_value(RUN_KEY, value_name),
+        _ => Ok(false),
+    }
 }
 
 /// The command line currently registered, or `None`.
@@ -123,6 +147,44 @@ mod tests {
         assert_eq!(VALUE_NAME, "wsecret-session");
         // No elevation: the per-user hive only.
         assert!(!RUN_KEY.contains("HKEY_LOCAL_MACHINE"));
+    }
+
+    /// REVIEW-R3 R3-8 / SECURITY-R3 R3-L-03: install must not clobber a foreign
+    /// value, and uninstall must not delete one. Both are decided by comparing the
+    /// stored data with the command line this build would write.
+    #[test]
+    fn r3_8_a_foreign_run_value_is_neither_overwritten_nor_deleted() {
+        let name = format!("wsecret-session-selftest-{}", std::process::id());
+        let foreign = r#""C:\somewhere\else.exe" --keep-me"#;
+        let ours = command_line(Path::new(r"C:\ours\wsecret-session.exe"), None);
+        // Clean slate (a previous failed run may have left the value behind).
+        let _ = sys::registry_delete_value(RUN_KEY, &name);
+
+        // A foreign value is planted under our name.
+        if sys::registry_set_string(RUN_KEY, &name, foreign).is_err() {
+            println!("skipping: the registry is unavailable in this session");
+            return;
+        }
+        // Install refuses…
+        assert!(matches!(
+            install_as(&name, &ours),
+            Err(Error::AutostartConflict { .. })
+        ));
+        assert_eq!(
+            status_of(&name).unwrap().as_deref(),
+            Some(foreign),
+            "the foreign value must be untouched"
+        );
+        // …and uninstall leaves it alone.
+        assert!(!uninstall_if_ours(&name, &ours).unwrap());
+        assert_eq!(status_of(&name).unwrap().as_deref(), Some(foreign));
+
+        // With the foreign value gone, ours installs and is removed by uninstall.
+        assert!(sys::registry_delete_value(RUN_KEY, &name).unwrap());
+        assert!(install_as(&name, &ours).is_ok());
+        assert_eq!(status_of(&name).unwrap().as_deref(), Some(ours.as_str()));
+        assert!(uninstall_if_ours(&name, &ours).unwrap());
+        assert_eq!(status_of(&name).unwrap(), None);
     }
 
     #[test]

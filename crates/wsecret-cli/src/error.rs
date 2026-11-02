@@ -95,12 +95,26 @@ pub enum Error {
     InvalidInput,
     /// The command line itself was unusable (never echoes a key name).
     Arguments(&'static str),
+    /// The store file does not exist. Upstream prints the path
+    /// (`Secret store %s doesn't exist`), and so do we: a path is not a key name,
+    /// and without it the message does not say *which* store was expected
+    /// (REVIEW-R2 R2-5).
+    StoreNotFound {
+        /// The path that was tried.
+        path: String,
+    },
     /// A stored SSH key entry does not decode to the agent wire form.
     StoredKey(&'static str),
     /// The named secret exists but is not an SSH key.
     NotAnSshKey,
     /// `--shred` was not confirmed; nothing was imported and nothing deleted.
     ShredNotConfirmed,
+    /// `--non-interactive` (or `WSECRET_NONINTERACTIVE=1`) and this command
+    /// would have needed a prompt (deviation D18).
+    NonInteractive,
+    /// `SECRET_NO_CONSOLE=1` with a terminal on stdin: the line would be echoed,
+    /// so the prompt is refused instead (REVIEW-R2 R2-4).
+    NoConsoleEcho,
     /// Some of the requested keys could not be loaded or unloaded.
     PartialFailure {
         /// How many keys failed.
@@ -129,10 +143,17 @@ impl fmt::Display for Error {
             Error::InputTooLong => f.write_str("Input too long!"),
             Error::InvalidInput => f.write_str("Invalid input!"),
             Error::Arguments(why) => f.write_str(why),
+            Error::StoreNotFound { path } => write!(f, "Secret store {path} doesn't exist"),
             Error::StoredKey(why) => write!(f, "the stored SSH key is unusable: {why}"),
             Error::NotAnSshKey => {
                 f.write_str("that secret is not an SSH key created by 'ssh gen' or 'ssh import'")
             }
+            Error::NonInteractive => f.write_str(
+                "this command needs a prompt and --non-interactive is set; unset it, or set                  SECRET_NO_CONSOLE=1 and pipe the passphrase on stdin (e.g. `printf '%s\n'                  \"$PW\" | wsecret show KEY`), or use `wsecret-session` with a DPAPI enrolment for                  unattended unlocks",
+            ),
+            Error::NoConsoleEcho => f.write_str(
+                "SECRET_NO_CONSOLE is set but stdin is a terminal, so the passphrase would be                  echoed; unset SECRET_NO_CONSOLE to type it with echo off, or pipe it on stdin                  (e.g. `printf '%s\n' \"$PW\" | wsecret show KEY`)",
+            ),
             Error::ShredNotConfirmed => {
                 f.write_str("shredding was not confirmed; nothing was imported or deleted")
             }
@@ -176,7 +197,7 @@ mod tests {
     #[test]
     fn core_errors_are_forwarded_and_leak_nothing() {
         let error = Error::Core(wsecret_core::Error::SecretNotFound);
-        assert_eq!(error.to_string(), "secret not found");
+        assert_eq!(error.to_string(), "Secret not found");
         assert!(!error.to_string().contains("gmail"));
         assert!(std::error::Error::source(&error).is_some());
     }
@@ -203,6 +224,43 @@ mod tests {
         assert!(text.contains("another wsecret process"), "{text}");
         assert!(text.contains("retry"), "{text}");
         assert!(!text.contains("hunter2"));
+    }
+
+    /// REVIEW-R2 R2-4 / deviation D18: both refusals must name the alternatives,
+    /// because the whole point is that an agent must not sit and wait for a
+    /// prompt that nobody will answer.
+    #[test]
+    fn r2_4_prompt_refusals_are_actionable() {
+        let non_interactive = Error::NonInteractive.to_string();
+        assert!(
+            non_interactive.contains("--non-interactive"),
+            "{non_interactive}"
+        );
+        assert!(
+            non_interactive.contains("SECRET_NO_CONSOLE"),
+            "{non_interactive}"
+        );
+        assert!(non_interactive.contains("stdin"), "{non_interactive}");
+        let echo = Error::NoConsoleEcho.to_string();
+        assert!(echo.contains("SECRET_NO_CONSOLE"), "{echo}");
+        assert!(echo.contains("pipe it on stdin"), "{echo}");
+        // Neither refuses without saying what to do instead.
+        for text in [non_interactive, echo] {
+            assert!(
+                text.contains("unset") || text.contains("unset it"),
+                "{text}"
+            );
+        }
+    }
+
+    /// REVIEW-R2 R2-5: upstream's `Secret store %s doesn't exist`, with the path.
+    #[test]
+    fn r2_5_a_missing_store_names_the_path() {
+        let text = Error::StoreNotFound {
+            path: r"C:\Users\me\.secret".to_string(),
+        }
+        .to_string();
+        assert_eq!(text, r"Secret store C:\Users\me\.secret doesn't exist");
     }
 
     #[test]

@@ -72,18 +72,50 @@ pub const PWD_LEN: usize = 25;
 pub const DEFAULT_OPSLIMIT: u64 = 10_000;
 
 /// Minimum iteration count accepted by `init` (upstream `argz_ull.min`).
+///
+/// This is exactly upstream's floor (`argz_ull opslimit.min = 100`), so no store
+/// upstream can create is refused here. There is deliberately **no** floor-free
+/// path: `0`/`1` would silently downgrade the KDF to microseconds per passphrase
+/// guess (SECURITY-R1 H-01).
+///
+/// Note the residual, which is parity-forced and cannot be fixed without breaking
+/// interop: because the floor is 100, an attacker who can swap the store file can
+/// still pick `opslimit = 100` (100× cheaper than the default 10 000). The floor
+/// blocks the *downgrade to nothing*, not every downgrade.
 pub const MIN_OPSLIMIT: u64 = 100;
 
-/// Largest iteration count this build will derive with.
+/// Iteration count above which the KDF is slow enough to be worth a warning.
 ///
-/// `opslimit` lives in the **plaintext** header of a shareable file, so an
-/// attacker who can write the file chooses it. libhydrogen runs `opslimit`
-/// Gimli permutations (~0.17 µs each here), so `2^64-1` hangs every unlock
-/// forever, and `0`/`1` silently downgrades the KDF to microseconds per
-/// passphrase guess (SECURITY-R1 H-01). 2^24 is ~3 s on this machine — far above
-/// any legitimate `init` value (default 10 000) and low enough that a hostile
-/// header is rejected instead of freezing the process.
-pub const MAX_OPSLIMIT: u64 = 1 << 24;
+/// ~2.8 s on the reference machine. Upstream accepts any `u64 >= 100` with no
+/// ceiling (`argz_ull` has no `.max`), so a store created by
+/// `secret init opslimit 50000000` is legitimate and **must** open here
+/// (REVIEW-R2 R2-1). It is also the shared upstream denial of service, so a value
+/// above this threshold prints one warning instead of being refused.
+pub const WARN_OPSLIMIT: u64 = 1 << 24;
+
+/// The ceiling an **unattended** caller applies unless it is configured otherwise
+/// (the session helper's `max_opslimit` policy knob, REVIEW-R2 R2-1).
+///
+/// The header parser itself has no ceiling — parity with upstream — so this is a
+/// policy value, not a format rule. 2^24 is ~3 s here: enough for any realistic
+/// `init` argument, small enough that a hostile header cannot wedge a logon
+/// helper that nobody is watching.
+pub const DEFAULT_MAX_OPSLIMIT: u64 = WARN_OPSLIMIT;
+
+/// The one-line warning printed when a store's `opslimit` is above
+/// [`WARN_OPSLIMIT`], or `None` when it is not.
+///
+/// Returned as a string so every front end (CLI stderr, session log) can print the
+/// same words once, without this crate knowing about terminals.
+pub fn opslimit_warning(opslimit: u64) -> Option<String> {
+    if opslimit <= WARN_OPSLIMIT {
+        return None;
+    }
+    Some(format!(
+        "warning: this store's opslimit is {opslimit}, above {WARN_OPSLIMIT}; every unlock will \
+         take a long time (that is the store's own setting, and upstream accepts it too)"
+    ))
+}
 
 /// Secretbox message id; upstream always passes 0.
 pub const SECRETBOX_MSG_ID: u64 = 0;
@@ -150,21 +182,41 @@ impl Header {
             .try_into()
             .map_err(|_| Error::StoreTruncated)?;
         let opslimit = u64::from_le_bytes(opslimit_bytes);
-        // The header is attacker-writable (SECURITY-R1 H-01): an unbounded
-        // `opslimit` is a permanent hang and a tiny one is a KDF downgrade.
-        // Upstream has the same hole; rejecting it breaks no legitimate store,
-        // because every store was created with `opslimit >= MIN_OPSLIMIT`.
+        // The header is attacker-writable (SECURITY-R1 H-01), so the *floor* is
+        // enforced here: `0`/`1` would turn the KDF into a microsecond-per-guess
+        // downgrade. The floor is exactly upstream's, so no upstream store is
+        // refused.
+        //
+        // There is deliberately **no ceiling**: upstream's `argz_ull opslimit` has
+        // no `.max`, so `secret init opslimit 50000000` produces a legitimate store
+        // that must open here (REVIEW-R2 R2-1). An unattended caller applies its
+        // own ceiling with [`Header::check_ceiling`]; an interactive one warns
+        // ([`opslimit_warning`]).
         if opslimit < MIN_OPSLIMIT {
             return Err(Error::OpslimitTooSmall(MIN_OPSLIMIT));
-        }
-        if opslimit > MAX_OPSLIMIT {
-            return Err(Error::OpslimitTooBig(MAX_OPSLIMIT));
         }
         Ok(Header {
             version,
             master,
             opslimit,
         })
+    }
+
+    /// Refuse a header whose `opslimit` is above `max` (a policy ceiling, not a
+    /// format rule — see [`DEFAULT_MAX_OPSLIMIT`]).
+    ///
+    /// `None` means "no ceiling", which is what an interactive front end uses:
+    /// the value is the store owner's own choice and upstream accepts it.
+    pub fn check_ceiling(&self, max: Option<u64>) -> Result<()> {
+        match max {
+            Some(max) if self.opslimit > max => Err(Error::OpslimitTooBig(max)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The warning to print for this header, if its `opslimit` is slow.
+    pub fn warning(&self) -> Option<String> {
+        opslimit_warning(self.opslimit)
     }
 
     /// Serialise to the 512-byte block 0, with `[HEADER_USED..]` zeroed.
@@ -241,8 +293,9 @@ mod tests {
         assert_eq!(PWHASH_KEYBYTES, hydrogen_sys::SECRETBOX_KEYBYTES);
         assert_eq!(DEFAULT_OPSLIMIT, 10_000);
         assert_eq!(MIN_OPSLIMIT, 100);
-        assert_eq!(MAX_OPSLIMIT, 16_777_216);
-        const { assert!(MAX_OPSLIMIT > DEFAULT_OPSLIMIT) };
+        assert_eq!(WARN_OPSLIMIT, 16_777_216);
+        assert_eq!(DEFAULT_MAX_OPSLIMIT, WARN_OPSLIMIT);
+        const { assert!(DEFAULT_MAX_OPSLIMIT > DEFAULT_OPSLIMIT) };
         assert_eq!(SECRETBOX_MSG_ID, 0);
     }
 
@@ -306,23 +359,11 @@ mod tests {
     }
 
     /// SECURITY-R1 H-01: the `opslimit` in a swapped store file must not be able
-    /// to hang the unlock (2^64-1) or downgrade the KDF to microseconds (0/1).
+    /// to downgrade the KDF to microseconds (0/1).
     #[test]
     fn sec_r1_h01_rejects_a_hostile_opslimit() {
         let mut block = [0u8; BLOCK];
         block[HEADER_MASTER_OFFSET..HEADER_OPSLIMIT_OFFSET].copy_from_slice(&master_00_1f());
-
-        block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(matches!(
-            Header::parse(&block),
-            Err(Error::OpslimitTooBig(MAX_OPSLIMIT))
-        ));
-        block[HEADER_OPSLIMIT_OFFSET..HEADER_USED]
-            .copy_from_slice(&(MAX_OPSLIMIT + 1).to_le_bytes());
-        assert!(matches!(
-            Header::parse(&block),
-            Err(Error::OpslimitTooBig(MAX_OPSLIMIT))
-        ));
 
         for tiny in [0u64, 1, 2, MIN_OPSLIMIT - 1] {
             block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&tiny.to_le_bytes());
@@ -333,10 +374,68 @@ mod tests {
         }
 
         // Every legitimate value still parses, including both bounds.
-        for ok in [MIN_OPSLIMIT, DEFAULT_OPSLIMIT, MAX_OPSLIMIT] {
+        for ok in [MIN_OPSLIMIT, DEFAULT_OPSLIMIT, WARN_OPSLIMIT] {
             block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&ok.to_le_bytes());
             assert_eq!(Header::parse(&block).unwrap().opslimit(), ok);
         }
+    }
+
+    /// REVIEW-R2 R2-1: upstream's `argz_ull opslimit` has `.min = 100` and no
+    /// `.max`, so `secret init opslimit 50000000` creates a *legitimate* store.
+    /// The header parser must accept it (the validator is asserted here; a 5e7
+    /// derivation is never run).
+    #[test]
+    fn r2_1_the_header_parser_accepts_an_upstream_opslimit_above_the_warn_threshold() {
+        let mut block = [0u8; BLOCK];
+        block[HEADER_MASTER_OFFSET..HEADER_OPSLIMIT_OFFSET].copy_from_slice(&master_00_1f());
+        for ok in [
+            50_000_000u64,
+            WARN_OPSLIMIT + 1,
+            u32::MAX as u64,
+            u64::MAX, // the 2^64-1 hang is now the *policy* ceiling's job
+        ] {
+            block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&ok.to_le_bytes());
+            let parsed = Header::parse(&block).expect("no ceiling in the parser");
+            assert_eq!(parsed.opslimit(), ok);
+        }
+    }
+
+    /// REVIEW-R2 R2-1: the warning fires above the threshold and nowhere else, so
+    /// the shared upstream DoS is loud instead of silent.
+    #[test]
+    fn r2_1_a_slow_opslimit_produces_a_warning_above_the_threshold() {
+        assert!(opslimit_warning(MIN_OPSLIMIT).is_none());
+        assert!(opslimit_warning(DEFAULT_OPSLIMIT).is_none());
+        assert!(opslimit_warning(WARN_OPSLIMIT).is_none());
+        let warning = opslimit_warning(WARN_OPSLIMIT + 1).expect("above the threshold");
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(warning.contains("16777217"), "{warning}");
+        let big = opslimit_warning(50_000_000).expect("the upstream case");
+        assert!(big.contains("50000000"), "{big}");
+        // The header carries the same answer, so callers do not re-derive it.
+        let slow = Header::new(master_00_1f(), 50_000_000);
+        assert!(slow.warning().is_some());
+        assert!(Header::new(master_00_1f(), DEFAULT_OPSLIMIT)
+            .warning()
+            .is_none());
+    }
+
+    /// REVIEW-R2 R2-1: the opt-in ceiling is a *policy* knob, so a configured
+    /// value accepts what the default refuses.
+    #[test]
+    fn r2_1_the_policy_ceiling_is_opt_in_and_configurable() {
+        let header = Header::new(master_00_1f(), 50_000_000);
+        assert!(header.check_ceiling(None).is_ok(), "no ceiling by default");
+        assert!(matches!(
+            header.check_ceiling(Some(1_000)),
+            Err(Error::OpslimitTooBig(1_000))
+        ));
+        assert!(header.check_ceiling(Some(DEFAULT_MAX_OPSLIMIT)).is_err());
+        assert!(header.check_ceiling(Some(50_000_000)).is_ok());
+        // A default-value store passes the default ceiling.
+        assert!(Header::new(master_00_1f(), DEFAULT_OPSLIMIT)
+            .check_ceiling(Some(DEFAULT_MAX_OPSLIMIT))
+            .is_ok());
     }
 
     #[test]

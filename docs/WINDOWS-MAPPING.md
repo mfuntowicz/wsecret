@@ -127,7 +127,7 @@ for libhydrogen, and because "depends only on libhydrogen" *is* the upstream pri
 | 4.1 | `argv` = UTF-8 bytes | keys compared as bytes | Win32 gives UTF-16 → convert to UTF-8 (`args_os` + `to_str`, error out on invalid). Keys stay UTF-8 on the wire, so stores stay interchangeable | **A** |
 | 4.2 | `argz` dispatch: first token names a command; `help` anywhere prints the group; `argc==1` prints the list | CLI surface | mechanical port (~150 LOC) | **P** |
 | 4.3 | `argz_print` columns `"  %-14s  %s\n"` | help layout | identical `format!` | **P** |
-| 4.4 | `exit(argz_main(...))`, negatives → 255; empty input → `exit(0)` | exit codes | `std::process::exit(code as i32)`; negative → 255 on Windows too | **P** |
+| 4.4 | `exit(argz_main(...))`, negatives truncated to 8 bits; empty input → `exit(0)` | exit codes | `argz` returns `-2` for the `help` protocol, so `help` exits **254**; every other negative is 255 (REVIEW-R2 R2-3) | **P** |
 | 4.5 | `strcasestr` for `list NEEDLE` | case-insensitive substring | ASCII-only folding (locale-independent). Non-ASCII needles differ from glibc → documented deviation | **A** |
 
 ## 5. Commands
@@ -183,7 +183,7 @@ default because it introduces a background process, contrary to "no daemon, one 
 | prompt lock | two concurrent `show` calls serialise; second waits, no interleaved output — **not achieved:** `CreateFileW(CONIN$, share 0)` does not exclude a second open on Win11 28000 (CLI report, decision 8) |
 | entry lock | **deviation D10:** the store is opened with `dwShareMode = 0` for writes, so a second writer (or a reader) gets `Fatal: the secret store is open in another wsecret process; wait for it to finish and retry` instead of upstream's per-block `fcntl` serialisation. Two concurrent `set`s on *distinct* keys do **not** both persist |
 | `help` protocol | `secret help`, `secret show help` (piped) output identical to upstream |
-| exit codes | 0 / 1 / 255 cases match `argz_main` |
+| exit codes | 0 / 1 / 254 (`help`) / 255 cases match `argz_main` (REVIEW-R2 R2-3) |
 | binary secrets | 32 random bytes through `set` → `dump` → `cmp` is byte-identical (pipe path) |
 | console hygiene | after Ctrl-C mid-prompt, `ENABLE_ECHO_INPUT` is restored (Drop guard) |
 | agent | key reachable in shell, in a child, and in a grandchild; not in an unrelated process |

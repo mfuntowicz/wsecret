@@ -15,6 +15,38 @@ use wsecret_core::Zeroizing;
 use crate::secret::{constant_time_eq, fingerprint};
 use crate::sys;
 
+/// The fingerprint of the copy that is still waiting for its 30-second clear.
+///
+/// REVIEW-R3 R3-11: the timer is a sleeping background task, so closing the window
+/// before it fires used to leave the secret on the clipboard until something else
+/// overwrote it. The pending stamp lives here (process-wide) so the teardown can
+/// run the same verified clear once, on the way out.
+static PENDING: std::sync::Mutex<Option<[u8; 20]>> = std::sync::Mutex::new(None);
+
+/// Remember that a copy is on the clipboard and owes a clear.
+pub fn remember_pending(stamp: [u8; 20]) {
+    if let Ok(mut slot) = PENDING.lock() {
+        *slot = Some(stamp);
+    }
+}
+
+/// Forget the pending copy (it was cleared, or it is no longer ours).
+pub fn forget_pending() {
+    if let Ok(mut slot) = PENDING.lock() {
+        *slot = None;
+    }
+}
+
+/// Run the verified clear for a pending copy, if there is one.
+///
+/// Called from the teardown path, so a secret copied five seconds before the window
+/// closed does not outlive the process (REVIEW-R3 R3-11). Returns `None` when there
+/// was nothing pending.
+pub fn clear_pending() -> Option<ClearOutcome> {
+    let stamp = PENDING.lock().ok().and_then(|mut slot| slot.take())?;
+    Some(clear_if_unchanged(&stamp))
+}
+
 /// What the 30-second check decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClearOutcome {
@@ -78,6 +110,35 @@ mod tests {
         crate::sys::CLIPBOARD_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// REVIEW-R3 R3-11: a copy that is still pending when the app exits is cleared
+    /// on the way out instead of living on the clipboard forever.
+    #[test]
+    fn r3_11_a_pending_copy_is_cleared_at_teardown() {
+        let _guard = lock();
+        if sys::clipboard_set_text("a secret copied just before exit").is_err() {
+            println!("skipping: clipboard unavailable in this session");
+            return;
+        }
+        let stamp = fingerprint(b"a secret copied just before exit");
+        remember_pending(stamp);
+        let outcome = clear_pending().expect("there was a pending copy");
+        assert_eq!(outcome, ClearOutcome::Cleared);
+        // Nothing is pending any more, so a second call is a no-op.
+        assert!(clear_pending().is_none());
+        // And a copy that is no longer ours is left alone.
+        if sys::clipboard_set_text("the user copied this").is_err() {
+            return;
+        }
+        remember_pending(fingerprint(b"the secret we copied"));
+        assert_eq!(
+            clear_pending(),
+            Some(ClearOutcome::LeftAlone),
+            "a foreign clipboard must never be cleared"
+        );
+        forget_pending();
+        let _ = sys::clipboard_clear();
     }
 
     #[test]

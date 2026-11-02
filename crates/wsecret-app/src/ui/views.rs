@@ -8,6 +8,7 @@
 use windows_reactor::*;
 
 use super::shell::{Msg, Page, Shell, SshAction};
+use crate::secret::Redacted;
 use crate::vault;
 
 /// The one-line residual risk every screen carries (`docs/SECURITY-R1.md` §4.1).
@@ -61,7 +62,11 @@ impl Shell {
                 .placeholder_text("Passphrase")
                 .password_reveal_mode(PasswordRevealMode::Hidden)
                 .password(self.passphrase.to_string())
-                .on_password_changed(context.callback(Msg::PassphraseChanged)),
+                // SECURITY-R3 R3-L-02: the passphrase travels in a wrapper whose
+                // `Debug` is redacted, so it cannot end up in a diagnostic log.
+                .on_password_changed(
+                    context.callback(|value: String| Msg::PassphraseChanged(Redacted(value))),
+                ),
         ));
         items.push(KeyedView::new(
             "unlock",

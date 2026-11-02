@@ -54,10 +54,12 @@ pub enum Error {
     NoPassArgs,
     /// The iteration count is below the upstream minimum of 100.
     OpslimitTooSmall(u64),
-    /// The iteration count is above [`format::MAX_OPSLIMIT`](crate::format::MAX_OPSLIMIT).
+    /// The iteration count is above the ceiling the caller configured.
     ///
-    /// A header is attacker-writable, so an unbounded count is refused instead of
-    /// turning every unlock into a multi-year computation (SECURITY-R1 H-01).
+    /// Not a format rule: the header parser has no ceiling (upstream has none
+    /// either, REVIEW-R2 R2-1). This is what an unattended caller's policy knob
+    /// returns (`format::DEFAULT_MAX_OPSLIMIT` by default) so a hostile header
+    /// cannot wedge a logon helper that nobody is watching.
     OpslimitTooBig(u64),
     /// The default store path could not be determined from the environment.
     NoStorePath,
@@ -72,33 +74,34 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "i/o error: {e}"),
             Error::Unsupported(what) => write!(f, "{what} is not supported on this platform"),
-            Error::StoreExists => f.write_str("the secret store already exists"),
-            Error::StoreNotFound => f.write_str("the secret store doesn't exist"),
+            Error::StoreExists => f.write_str("Secret store already exists"),
+            Error::StoreNotFound => f.write_str("Secret store doesn't exist"),
             Error::StoreTruncated => f.write_str("the secret store is truncated or unreadable"),
-            Error::UnknownVersion(v) => write!(f, "unknown store version {v}"),
+            Error::UnknownVersion(v) => write!(f, "Unkown version {v}"),
             Error::ReadOnlyStore => f.write_str("the secret store was opened read-only"),
             Error::StoreLocked => f.write_str("the secret store is locked by another process"),
-            Error::EmptyKey => f.write_str("empty keys are not allowed"),
-            Error::KeyTooLong => write!(f, "keys are limited to {} bytes", crate::format::KEY_MAX),
-            Error::KeySpecialChars => f.write_str("special characters are not allowed in keys"),
-            Error::EntryTooBig => f.write_str("entry too big"),
+            Error::EmptyKey => f.write_str("Empty keys are not allowed"),
+            Error::KeyTooLong => write!(f, "Keys are limited to {} bytes", crate::format::KEY_MAX),
+            Error::KeySpecialChars => f.write_str("Special characaters are not allowed in keys"),
+            Error::EntryTooBig => f.write_str("Entry too big!"),
             Error::EntryMalformed => f.write_str("entry is malformed"),
-            Error::SecretNotFound => f.write_str("secret not found"),
-            Error::SecretExists => f.write_str("secret already exists"),
-            Error::PassphraseMismatch => f.write_str("passphrases don't match"),
+            Error::SecretNotFound => f.write_str("Secret not found"),
+            Error::SecretExists => f.write_str("Secret exists!"),
+            Error::PassphraseMismatch => f.write_str("Passphrases don't match!"),
             Error::NoPassArgs => f.write_str("at least one subkey is required"),
             Error::OpslimitTooSmall(min) => {
                 write!(f, "opslimit must be at least {min}")
             }
             Error::OpslimitTooBig(max) => write!(
                 f,
-                "the store's opslimit is above this build's limit of {max}; refusing to derive a key"
+                "the store's opslimit is above the configured limit of {max}; refusing to derive a \
+                 key (raise it with --max-opslimit or WSECRET_MAX_OPSLIMIT if this store is yours)"
             ),
             Error::NoStorePath => {
                 f.write_str("no store path: set SECRET_STORE or a home directory")
             }
-            Error::InvalidBase32 => f.write_str("invalid base32 character"),
-            Error::TotpTooBig => f.write_str("TOTP secret too big"),
+            Error::InvalidBase32 => f.write_str("Invalid base32 character"),
+            Error::TotpTooBig => f.write_str("TOTP too big"),
         }
     }
 }
@@ -127,15 +130,16 @@ mod tests {
     #[test]
     fn display_is_actionable_and_leaks_nothing() {
         let e = Error::EmptyKey;
-        assert_eq!(e.to_string(), "empty keys are not allowed");
+        assert_eq!(e.to_string(), "Empty keys are not allowed");
         assert!(Error::KeyTooLong.to_string().contains("255"));
         assert!(Error::UnknownVersion(7).to_string().contains('7'));
         assert!(Error::Unsupported("byte-range locking")
             .to_string()
             .contains("not supported"));
-        let big = Error::OpslimitTooBig(crate::format::MAX_OPSLIMIT).to_string();
+        let big = Error::OpslimitTooBig(crate::format::DEFAULT_MAX_OPSLIMIT).to_string();
         assert!(big.contains("opslimit"), "{big}");
         assert!(big.contains("16777216"), "{big}");
+        assert!(big.contains("--max-opslimit"), "actionable: {big}");
     }
 
     #[test]
@@ -144,6 +148,35 @@ mod tests {
         assert!(std::error::Error::source(&e).is_some());
         assert!(e.to_string().contains("boom"));
         assert!(std::error::Error::source(&Error::EmptyKey).is_none());
+    }
+
+    /// REVIEW-R2 R2-5: upstream's wording, minus the key name that `PROJECT.md`
+    /// §3.7 forbids. Upstream's own typos are kept (`Unkown`, `characaters`):
+    /// F1 asks for the same output bytes, and a "fixed" spelling is a drift a
+    /// side-by-side transcript would show.
+    #[test]
+    fn r2_5_messages_are_upstreams_wording_without_the_key_name() {
+        // (ours, upstream's format string with `%s` removed)
+        let table = [
+            (Error::EmptyKey, "Empty keys are not allowed"),
+            (Error::KeyTooLong, "Keys are limited to 255 bytes"),
+            (
+                Error::KeySpecialChars,
+                "Special characaters are not allowed in keys",
+            ),
+            (Error::EntryTooBig, "Entry too big!"),
+            (Error::SecretNotFound, "Secret not found"),
+            (Error::SecretExists, "Secret exists!"),
+            (Error::PassphraseMismatch, "Passphrases don't match!"),
+            (Error::UnknownVersion(7), "Unkown version 7"),
+            (Error::TotpTooBig, "TOTP too big"),
+            (Error::InvalidBase32, "Invalid base32 character"),
+            (Error::StoreExists, "Secret store already exists"),
+            (Error::StoreNotFound, "Secret store doesn't exist"),
+        ];
+        for (error, expected) in table {
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]

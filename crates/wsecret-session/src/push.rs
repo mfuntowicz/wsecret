@@ -152,6 +152,18 @@ impl PushEngine {
         self.pushed.is_empty()
     }
 
+    /// Forget the blobs the agent no longer holds (REVIEW-R3 R3-9).
+    ///
+    /// Used by the idle reconcile: after an `ssh-agent` restart our keys are gone,
+    /// so they are not ours to evict any more and the count the tray shows must
+    /// drop. Returns how many were dropped.
+    pub fn retain_present(&mut self, identities: &[Vec<u8>]) -> usize {
+        let before = self.pushed.len();
+        self.pushed
+            .retain(|blob| identities.iter().any(|held| held == blob));
+        before - self.pushed.len()
+    }
+
     /// Push every key the agent does not already hold; return how many were added.
     ///
     /// Keys already present are skipped and **not** recorded, so they survive
@@ -175,6 +187,23 @@ impl PushEngine {
         for key in keys {
             if held.iter().any(|blob| blob == key.public_blob()) {
                 log.verbose(&format!("{}: already in the agent, left alone", key.name()));
+                continue;
+            }
+            // REVIEW-R3 R3-13: after an agent restart the blob is gone from the
+            // agent but still recorded here, so "Load keys" would add a second
+            // entry for it. The later evict then removes it twice, the second
+            // remove is `SSH_AGENT_FAILURE`, and the whole evict reports an error
+            // while the key is in fact gone.
+            if self.pushed.iter().any(|blob| blob == key.public_blob()) {
+                // Still recorded as ours: re-add it to the agent, but do not
+                // duplicate the record.
+                agent.add(&key.to_ssh_key())?;
+                held.push(key.public_blob().to_vec());
+                added += 1;
+                log.verbose(&format!(
+                    "{}: pushed into the agent again (still recorded once)",
+                    key.name()
+                ));
                 continue;
             }
             agent.add(&key.to_ssh_key())?;
@@ -203,13 +232,22 @@ impl PushEngine {
         let mut removed = 0usize;
         let mut failed: Vec<Vec<u8>> = Vec::new();
         let mut first_error: Option<Error> = None;
+        // REVIEW-R3 R3-13: a duplicate record would make the second `remove` fail
+        // with `SSH_AGENT_FAILURE` against the snapshot taken above, turning a
+        // successful eviction into an error. Track what this pass already removed.
+        let mut already_removed: Vec<Vec<u8>> = Vec::new();
         for blob in std::mem::take(&mut self.pushed) {
-            if !held.iter().any(|held| held == &blob) {
+            if !held.iter().any(|held| held == &blob)
+                || already_removed.iter().any(|gone| gone == &blob)
+            {
                 // Already gone: nothing to remove, and not a failure.
                 continue;
             }
             match agent.remove(&blob) {
-                Ok(()) => removed += 1,
+                Ok(()) => {
+                    removed += 1;
+                    already_removed.push(blob);
+                }
                 Err(error) => {
                     failed.push(blob);
                     if first_error.is_none() {
@@ -245,6 +283,8 @@ pub struct FakeAgentOps {
     fail_add_after: usize,
     /// Fail `remove` for good.
     fail_remove: bool,
+    /// Fail `identities` only (a pipe blip on the status path).
+    fail_identities: bool,
 }
 
 impl FakeAgentOps {
@@ -281,6 +321,35 @@ impl FakeAgentOps {
         self
     }
 
+    /// Turn the "every `remove` fails" switch on or off at runtime, so a test can
+    /// model a transient agent error and then a working agent.
+    pub fn set_failing_remove(&mut self, failing: bool) {
+        self.fail_remove = failing;
+    }
+
+    /// Turn the "the agent is unreachable" switch on or off at runtime.
+    pub fn set_unavailable(&mut self, unavailable: bool) {
+        self.unavailable = unavailable;
+    }
+
+    /// Forget every held key, as an `ssh-agent` service restart does.
+    pub fn restart(&mut self) {
+        self.held.clear();
+        self.added.clear();
+        self.removed.clear();
+    }
+
+    /// Fail only `identities`, so a test can model a pipe blip that leaves the
+    /// agent usable (REVIEW-R3 R3-3).
+    pub fn set_failing_identities(&mut self, failing: bool) {
+        self.fail_identities = failing;
+    }
+
+    /// Let `count` adds through and fail the rest (REVIEW-R3 R3-14).
+    pub fn set_failing_add_after(&mut self, count: usize) {
+        self.fail_add_after = count + 1;
+    }
+
     /// Public blobs the fake agent currently holds.
     pub fn held(&self) -> &[Vec<u8>] {
         &self.held
@@ -311,7 +380,7 @@ impl FakeAgentOps {
 
 impl AgentOps for FakeAgentOps {
     fn identities(&mut self) -> Result<Vec<Vec<u8>>> {
-        if self.unavailable {
+        if self.unavailable || self.fail_identities {
             return Err(FakeAgentOps::unavailable_error());
         }
         Ok(self.held.clone())
@@ -546,6 +615,28 @@ mod tests {
         );
         assert_eq!(agent.held().len(), 1);
         assert_eq!(engine.len(), 1);
+    }
+
+    /// REVIEW-R3 R3-13: an agent restart plus "Load keys" used to record the same
+    /// blob twice, which made the next evict fail spuriously (`SSH_AGENT_FAILURE`
+    /// for a key that was already gone) and kept a stale record.
+    #[test]
+    fn r3_13_an_agent_restart_and_reload_does_not_duplicate_the_record() {
+        let keys = vec![stored("a")];
+        let mut agent = FakeAgentOps::new();
+        let mut engine = PushEngine::new();
+        assert_eq!(engine.load(&mut agent, &keys, &Logger::quiet()).unwrap(), 1);
+        // The service restarts and forgets everything.
+        agent.restart();
+        assert!(agent.held().is_empty());
+        // "Load keys" pushes it again and must not record it twice.
+        assert_eq!(engine.load(&mut agent, &keys, &Logger::quiet()).unwrap(), 1);
+        assert_eq!(engine.len(), 1, "one record, not two");
+        // The evict therefore succeeds and removes it once.
+        assert_eq!(engine.evict(&mut agent).unwrap(), 1);
+        assert!(agent.held().is_empty());
+        assert!(engine.is_empty());
+        assert_eq!(agent.removed().len(), 1);
     }
 
     #[test]

@@ -178,12 +178,18 @@ fn stored(reason: &'static str) -> Failure {
 
 /// `wsecret ssh …`: the sub-table dispatcher.
 pub(crate) fn cmd_ssh(app: &mut App, argv: &[String]) -> Outcome {
-    if argv.len() == 1 || argv.get(1).is_some_and(|token| token == "help") {
+    // REVIEW-R2 R2-9: upstream's `argz_help` scans **every** token, so
+    // `agent x help` prints the usage too. `ssh gen help` therefore prints the
+    // sub-command table on a terminal, and (piped, `argc != 2`) nothing at all —
+    // it must not fall through to `Option help is unknown`.
+    if argv.len() == 1 || argz::help_requested(argv) {
         // `agent help` upstream printed `CMD` when piped, which is what the
         // argz completion script turns into "complete a command name".
         if app.term.stdout_is_terminal() {
             argz::print_table(app, SSH_TABLE)?;
-        } else {
+        } else if argv.len() <= 2 {
+            // `ssh` alone, or `ssh help`: the completion script wants a command
+            // name. `ssh CMD help` with a pipe prints nothing, like `agent x help`.
             app.out(b"CMD\n")?;
         }
         return Ok(-1);

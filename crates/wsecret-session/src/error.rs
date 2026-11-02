@@ -48,8 +48,20 @@ pub enum Error {
     InvalidInput,
     /// End of input before a newline (upstream exits 0; the helper reports it).
     InputClosed,
+    /// A prompt was needed but prompting is forbidden in this mode
+    /// (SECURITY-R3 M-01: a resident helper must never block its message loop).
+    PromptBlocked,
     /// Another `wsecret-session` already holds the single-instance mutex.
     AlreadyRunning,
+    /// The single-instance mutex exists but no helper window does: somebody else
+    /// created it (SECURITY-R3 R3-L-04).
+    MutexSquatted,
+    /// A `Run` value with this name already exists and holds different data
+    /// (REVIEW-R3 R3-8).
+    AutostartConflict {
+        /// The value name inside `HKCU\...\Run`.
+        name: String,
+    },
     /// The command line could not be understood.
     Usage(String),
 }
@@ -88,6 +100,9 @@ impl fmt::Display for Error {
             Error::Console(reason) => write!(f, "no console for the passphrase prompt: {reason}"),
             Error::InputTooLong => f.write_str("input too long"),
             Error::InvalidInput => f.write_str("invalid input"),
+            Error::PromptBlocked => f.write_str(
+                "this unlock needs a passphrase, and the resident helper does not prompt because                  a prompt would block the lock/logoff eviction watchdog; run                  `wsecret-session --enrol-dpapi` once for a silent unlock, or use the tray's                  \"Unlock\" item with the passphrase tier from a console",
+            ),
             Error::InputClosed => f.write_str(
                 "no passphrase was entered; a logon helper cannot prompt, so run \
                  --enrol-dpapi once to enable silent DPAPI unlock",
@@ -95,6 +110,18 @@ impl fmt::Display for Error {
             Error::AlreadyRunning => {
                 f.write_str("another wsecret-session is already running in this session")
             }
+            Error::MutexSquatted => f.write_str(
+                "the single-instance mutex Local\\wsecret-session is taken but no \
+                 wsecret-session tray window exists: either another helper is running with \
+                 --no-tray, or another process created the mutex. If you did not start a helper, \
+                 find and stop that process (it runs as you) — until then no keys are loaded",
+            ),
+            Error::AutostartConflict { name } => write!(
+                f,
+                "the autostart value {name} already exists with different data; remove it first \
+                 (reg delete HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v {name}) \
+                 or install with a different name"
+            ),
             Error::Usage(text) => f.write_str(text),
         }
     }
@@ -139,7 +166,7 @@ mod tests {
             .contains("already running"));
         // The wrapped errors keep their own (already redacted) wording.
         let core = Error::from(wsecret_core::Error::SecretNotFound);
-        assert_eq!(core.to_string(), "secret store: secret not found");
+        assert_eq!(core.to_string(), "secret store: Secret not found");
     }
 
     #[test]
@@ -148,6 +175,17 @@ mod tests {
         let text = error.to_string();
         assert!(text.starts_with("writing the unlock blob:"), "{text}");
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    /// SECURITY-R3 R3-L-04: a squatted mutex used to be a silent availability kill.
+    /// The diagnostic must name both possibilities, because a headless helper and a
+    /// squatter look identical from inside the second process.
+    #[test]
+    fn sec_r3_l04_a_squatted_mutex_is_diagnosed() {
+        let text = Error::MutexSquatted.to_string();
+        assert!(text.contains("Local\\wsecret-session"), "{text}");
+        assert!(text.contains("--no-tray"), "{text}");
+        assert!(text.contains("no keys are loaded"), "{text}");
     }
 
     #[test]

@@ -340,7 +340,10 @@ fn the_binary_unlocks_pushes_prints_and_evicts() {
     let output = child.wait_with_output().expect("wait");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if stdout.contains("already running") {
+    // The "another instance is already running" note goes to stderr (it is a log
+    // line), so both streams have to be checked — otherwise this test fails for the
+    // wrong reason whenever another test holds the single-instance mutex.
+    if stdout.contains("already running") || stderr.contains("already running") {
         println!("skipped: a wsecret-session helper is running in this session");
         return;
     }

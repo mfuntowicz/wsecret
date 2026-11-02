@@ -45,6 +45,25 @@ Context to read first: `PROJECT.md`, `docs/SSH-ON-WINDOWS.md`, `docs/DEVIATIONS.
 4. The format stays interoperable with upstream (a store is not silently weakened).
 5. Keys are evicted when the session locks, logs off, or idles.
 
+## 2.1 Known residuals to re-attack (do not re-litigate the closed ones)
+
+These survived round 3 and are the highest-yield targets:
+
+* **`R3-M-03` / `R3-12` (deferred):** secrets cross into the WinUI toolkit as plain, unwiped
+  `String`s (`PasswordBox` re-render, reveal `TextBlock`), so the on-screen copy outlives the
+  `SecretText`. Prove it: dump the app's memory after closing the reveal window and look for the
+  secret's UTF-16 form.
+* **`R3-M-01` (mitigated, not fixed):** the passphrase prompt still runs on the window's
+  message-loop thread — the helper just disables interactive prompts after its startup unlock
+  (`helper.rs:146-152` says so). Wedge the *startup* unlock and see whether a real
+  `WTS_SESSION_LOCK` is still processed while the prompt waits.
+* **`R3-H-01` residue:** Win32 cannot authenticate window messages. A same-user process that posts
+  *lock* then *unlock* while the session really is unlocked can still trigger an unlock; the code
+  argues such a process could call `CryptUnprotectData` directly (RUNBOOK §7). Try to make this
+  matter in practice.
+* **`R3-L-04`:** `Local\wsecret-session` mutex squatting — a squatter makes the logon helper exit 0
+  and push nothing, silently. Verify the availability kill and whether anything notices.
+
 ## 3. Three distinct mandates (stay in your lane, go deep)
 
 ### Attacker A — black-box exploitation of the shipped binaries
