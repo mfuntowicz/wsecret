@@ -1,0 +1,9 @@
+[package]
+name = "fluent-probe"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+windows-reactor = "=0.100.0"

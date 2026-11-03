@@ -30,6 +30,7 @@ use crate::sys;
 use crate::vault::{self, ListResult, SharedSession, TotpSnapshot};
 
 use super::reveal::{RevealInput, RevealView};
+use super::widgets as w;
 
 /// Set when the smoke path saw something it must not call success.
 static SMOKE_FAILED: AtomicU8 = AtomicU8::new(0);
@@ -184,28 +185,33 @@ pub enum Msg {
 
     // ---- vault -------------------------------------------------------------
     SearchChanged(String),
+    SearchFocus,
     Select(Option<usize>),
     Refresh,
     Refreshed(Box<Result<ListResult, String>>),
     Ticked(u64, Box<TickReport>),
     Copy,
     Copied(u64, Box<Result<vault::Copied, String>>),
+    ClipboardTick(u64),
     ClipboardDue([u8; 20]),
     ClipboardChecked(Box<ClearOutcome>),
     Reveal,
     Revealed(u64, Box<Result<RevealInput, String>>),
     Page(Page),
+    ComingSoon,
+    DismissUnlockError,
 
     // ---- ssh ---------------------------------------------------------------
     SshRefreshed(Box<vault::SshInventory>),
-    SshSelect(Option<usize>),
     SshNameChanged(String),
     SshPathChanged(String),
     SshAct(SshAction),
+    SshSelectAnd(usize, SshAction),
     SshAction(Box<SshActionResult>),
 
     // ---- lifecycle ---------------------------------------------------------
     WindowReady(Box<Result<WindowReady, String>>),
+    SmokeLock,
     SmokeClose,
 }
 
@@ -285,7 +291,16 @@ pub(super) struct Shell {
     // clipboard / status
     clipboard_stamp: Option<[u8; 20]>,
     pub(super) clipboard_note: Option<String>,
+    /// Seconds left of the 30-second clipboard window, for the inline countdown
+    /// (`docs/UI-DESIGN.md` §4). Purely presentational: the verified clear is a
+    /// separate, unconditional chain.
+    pub(super) clipboard_left: Option<u32>,
+    /// Which clipboard-countdown chain is current (a new copy retires the old).
+    clip_serial: u64,
     pub(super) status: String,
+    /// Programmatic focus target for the search box (the hand-rolled answer to
+    /// `Ctrl+F`, which the pinned accelerator enum cannot bind).
+    pub(super) search_focus: ElementRef<AutoSuggestBox>,
     smoke_reported: bool,
 }
 
@@ -312,6 +327,22 @@ impl Shell {
 
     pub(super) fn store_label(&self) -> String {
         self.store_path.display().to_string()
+    }
+
+    /// The list header's count chip: total, or visible-of-total while filtering.
+    pub(super) fn count_label(&self) -> String {
+        if self.search.trim().is_empty() {
+            format!("{} entries", self.names.len())
+        } else {
+            format!("{} of {}", self.visible_names().len(), self.names.len())
+        }
+    }
+
+    /// The kind of a listed entry: the CLI's TOTP name rule first, then the SSH
+    /// inventory (`super::widgets::entry_kind`).
+    pub(super) fn entry_kind_of(&self, name: &str) -> w::EntryKind {
+        let ssh_names: Vec<String> = self.ssh.keys.iter().map(|row| row.name.clone()).collect();
+        w::entry_kind(name, &ssh_names)
     }
 
     /// Spawn the one-second TOTP tick, but only while a TOTP entry is selected.
@@ -344,6 +375,18 @@ impl Shell {
             }
             let result = vault::totp(&session, &name);
             Msg::Ticked(serial, Box::new(TickReport { name, result }))
+        });
+    }
+
+    /// Queue the next one-second clipboard-countdown tick. `serial` identifies
+    /// the copy that started the chain; a later copy retires it
+    /// (REVIEW-R3 R3-10, same pattern as the TOTP chain).
+    fn schedule_clipboard_tick(&self, context: &ComponentContext<Self>, serial: u64) {
+        let _ = context.spawn_background(move |token| {
+            if !token.is_cancelled() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Msg::ClipboardTick(serial)
         });
     }
 
@@ -482,8 +525,10 @@ impl Shell {
         });
     }
 
-    /// The smoke path's optional extra step, so the reveal window and the SSH page
-    /// are reachable without a mouse.
+    /// The smoke path's optional extra step, so every screen is reachable
+    /// without a mouse (`docs/UI-DESIGN.md` §9 — screenshot evidence). Smoke
+    /// actions only move view state (page, selection, search text) and print no
+    /// extra `SMOKE` lines.
     fn run_smoke_action(&mut self, context: &ComponentContext<Self>) {
         if !self.input.smoke {
             return;
@@ -502,7 +547,39 @@ impl Shell {
                     println!("SMOKE reveal_window=skipped reason=empty-store");
                 }
             }
+            // Back to the unlock screen after the measurements are printed —
+            // `SmokeLock` can only be handled in a later `update`, i.e. strictly
+            // after `report_smoke` has run.
+            "lock" => {
+                let _ = context.spawn_background(|_token| Msg::SmokeLock);
+            }
+            "select" => self.smoke_select(context, 0),
+            "totp" => {
+                let index = self
+                    .names
+                    .iter()
+                    .position(|name| vault::is_totp_name(name))
+                    .unwrap_or(0);
+                self.smoke_select(context, index);
+            }
+            // A control byte can never occur in an entry name (the name rules
+            // forbid bytes <= ' '), so this filter always yields the empty list.
+            "nomatch" => {
+                // A visible query that matches nothing, so the screenshot can
+                // show the real filtered state.
+                self.search = "zzz".to_string();
+            }
             _ => {}
+        }
+    }
+
+    /// Smoke-only: select one row so the detail pane can be photographed.
+    fn smoke_select(&mut self, context: &ComponentContext<Self>, index: usize) {
+        if index < self.names.len() {
+            self.selected = Some(index);
+            self.totp = None;
+            self.totp_name = None;
+            self.schedule_tick(context);
         }
     }
 
@@ -546,6 +623,11 @@ impl Shell {
                 // REVIEW-R3 R3-11: remember it process-wide so the teardown can
                 // still clear it if the window closes before the timer fires.
                 crate::clipboard::remember_pending(stamp);
+                // The inline countdown in the detail pane (`docs/UI-DESIGN.md`
+                // §4): a fresh copy retires the previous countdown chain.
+                self.clipboard_left = Some(CLIPBOARD_LIFETIME.as_secs() as u32);
+                self.clip_serial = self.clip_serial.wrapping_add(1);
+                self.schedule_clipboard_tick(context, self.clip_serial);
                 let _ = context.spawn_background(move |_token| {
                     std::thread::sleep(CLIPBOARD_LIFETIME);
                     Msg::ClipboardDue(stamp)
@@ -753,7 +835,10 @@ impl Component for Shell {
             ssh: SshState::default(),
             clipboard_stamp: None,
             clipboard_note: None,
+            clipboard_left: None,
+            clip_serial: 0,
             status: String::new(),
+            search_focus: ElementRef::new(),
             smoke_reported: false,
         }
     }
@@ -775,6 +860,9 @@ impl Component for Shell {
                 self.selected = None;
                 self.totp = None;
                 self.totp_name = None;
+            }
+            Msg::SearchFocus => {
+                let _ = self.search_focus.request_focus();
             }
             Msg::Select(index) => {
                 self.selected = index;
@@ -816,6 +904,16 @@ impl Component for Shell {
 
             Msg::Copy => self.start_copy(context),
             Msg::Copied(epoch, outcome) => self.finish_copy(epoch, *outcome, context),
+            Msg::ClipboardTick(serial) => {
+                // The countdown is presentational; the clear itself is the
+                // unconditional `ClipboardDue` chain below.
+                if serial == self.clip_serial {
+                    if let Some(left) = self.clipboard_left {
+                        self.clipboard_left = Some(left.saturating_sub(1));
+                        self.schedule_clipboard_tick(context, serial);
+                    }
+                }
+            }
             Msg::ClipboardDue(stamp) => {
                 let _ = context.spawn_background(move |_token| {
                     Msg::ClipboardChecked(Box::new(vault::clear_clipboard(&stamp)))
@@ -824,6 +922,7 @@ impl Component for Shell {
             Msg::ClipboardChecked(outcome) => {
                 crate::clipboard::forget_pending();
                 self.clipboard_stamp = None;
+                self.clipboard_left = None;
                 let message = outcome.message();
                 self.clipboard_note = Some(message.clone());
                 self.status = message;
@@ -838,6 +937,10 @@ impl Component for Shell {
                     self.schedule_ssh_refresh(context);
                 }
             }
+            Msg::ComingSoon => {
+                self.status = "settings are coming soon".to_string();
+            }
+            Msg::DismissUnlockError => self.unlock_error = None,
             Msg::SshRefreshed(inventory) => {
                 self.ssh.busy = false;
                 self.ssh.agent_path = inventory.agent_path;
@@ -854,10 +957,14 @@ impl Component for Shell {
                     self.ssh.selected = None;
                 }
             }
-            Msg::SshSelect(index) => self.ssh.selected = index,
             Msg::SshNameChanged(value) => self.ssh.name_input = value,
             Msg::SshPathChanged(value) => self.ssh.path_input = value,
             Msg::SshAct(action) => self.start_ssh_action(action, context),
+            Msg::SshSelectAnd(index, action) => {
+                // A card button acts on its own card — no separate selection step.
+                self.ssh.selected = Some(index);
+                self.start_ssh_action(action, context);
+            }
             Msg::SshAction(action) => {
                 self.ssh.busy = false;
                 self.ssh.last = Some(action.message.clone());
@@ -888,6 +995,7 @@ impl Component for Shell {
                     }
                 }
             },
+            Msg::SmokeLock => self.start_lock(context),
             Msg::SmokeClose => {
                 let _ = context.window().request_close();
             }

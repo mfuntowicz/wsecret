@@ -22,6 +22,9 @@ use windows_reactor::*;
 use crate::secret::SecretText;
 use crate::sys;
 
+use super::tokens as t;
+use super::widgets as w;
+
 /// Title of the reveal window; also how its `HWND` is found.
 pub const REVEAL_TITLE: &str = "wsecret reveal";
 
@@ -185,56 +188,61 @@ impl Component for RevealView {
         );
         let heading = TextBlock::new()
             .text(self.name.clone())
-            .font_size(20.0)
-            .font_weight(FontWeight::SEMI_BOLD);
+            .font_size(t::SUBTITLE_SIZE)
+            .font_weight(t::SUBTITLE_WEIGHT);
         let body = match (&self.guard_error, self.guarded) {
-            (Some(error), _) => StackPanel::new().spacing(8.0).keyed_children(vec![
+            (Some(error), _) => StackPanel::new().spacing(t::SPACE_2).keyed_children(vec![
                 KeyedView::new(
                     "error",
                     TextBlock::new()
                         .text("Screenshot protection could not be applied, so the secret is not shown.")
                         .text_wrapping(TextWrapping::Wrap)
-                        .foreground(ThemeBrush::SystemCritical),
+                        .foreground(ThemeBrush::SystemCritical)
+                        .font_size(t::BODY_SMALL_SIZE),
                 ),
                 KeyedView::new(
                     "detail",
                     TextBlock::new()
                         .text(error.clone())
                         .text_wrapping(TextWrapping::Wrap)
-                        .foreground(ThemeBrush::PrimaryText),
+                        .font_size(t::BODY_SMALL_SIZE),
                 ),
             ]),
-            (None, false) => StackPanel::new().spacing(8.0).keyed_children(vec![KeyedView::new(
+            (None, false) => StackPanel::new().spacing(t::SPACE_2).keyed_children(vec![KeyedView::new(
                 "waiting",
                 TextBlock::new()
                     .text("Applying WDA_EXCLUDEFROMCAPTURE before the secret is drawn…")
-                    .text_wrapping(TextWrapping::Wrap),
+                    .text_wrapping(TextWrapping::Wrap)
+                    .font_size(t::BODY_SMALL_SIZE),
             )]),
-            (None, true) => StackPanel::new().spacing(8.0).keyed_children(vec![
+            (None, true) => StackPanel::new().spacing(t::SPACE_2).keyed_children(vec![
                 KeyedView::new(
                     "secret",
                     TextBlock::new()
                         .text(self.secret.to_display_string().to_string())
-                        .font_size(24.0)
+                        .font_size(t::MONO_LARGE_SIZE)
+                        .font_weight(t::MONO_LARGE_WEIGHT)
                         // Not selectable: Ctrl+C would bypass the clipboard policy.
                         .is_text_selection_enabled(false)
                         .text_wrapping(TextWrapping::Wrap),
                 ),
                 KeyedView::new(
                     "hint",
-                    TextBlock::new()
-                        .text("Capture-excluded. This window hides as soon as it loses focus.")
-                        .text_wrapping(TextWrapping::Wrap)
-                        .foreground(ThemeBrush::PrimaryText),
+                    w::muted(
+                        TextBlock::new()
+                            .text("Capture-excluded. This window hides as soon as it loses focus.")
+                            .text_wrapping(TextWrapping::Wrap)
+                            .font_size(t::CAPTION_SIZE),
+                    ),
                 ),
             ]),
         };
-        Border::new().padding(Thickness::uniform(20.0)).content(
-            StackPanel::new().spacing(12.0).keyed_children(vec![
+        Border::new()
+            .padding(Thickness::uniform(t::SPACE_5))
+            .content(StackPanel::new().spacing(t::SPACE_3).keyed_children(vec![
                 KeyedView::new("heading", heading),
                 KeyedView::new("body", body),
-            ]),
-        )
+            ]))
     }
 }
 

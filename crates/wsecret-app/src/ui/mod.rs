@@ -7,12 +7,16 @@
 //!
 //! | file | contents |
 //! |---|---|
+//! | `tokens.rs` | the design tokens: type/spacing/radius scales, motion, colour |
+//! | `widgets.rs` | hand-rolled building blocks + the pure mapping/formatting logic |
 //! | `shell.rs` | the `Shell` component: state, messages, background tasks |
 //! | `views.rs` | the four screens as pure functions of that state |
 //! | `reveal.rs` | the separate reveal window and its capture guard |
 
 mod reveal;
 mod shell;
+mod tokens;
 mod views;
+mod widgets;
 
 pub use shell::run;

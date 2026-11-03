@@ -8,7 +8,7 @@
 ## Build with:  cargo build --manifest-path spike/ui-probe/Cargo.toml --release
 [workspace]
 resolver = "2"
-members = ["reactor-probe", "win32-probe", "tray-probe"]
+members = ["reactor-probe", "win32-probe", "tray-probe", "fluent-probe"]
 
 # Keep the probes' artefacts comparable with the shipping profile: this is a
 # size measurement, not a dev-loop build.
