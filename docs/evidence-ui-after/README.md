@@ -16,11 +16,11 @@ Captured from the real app: `wsecret-app --smoke --store <scratch store>
 `WSECRET_SMOKE_ACTION=…`, then
 `powershell spike/ui-probe/shotbytitle.ps1 wsecret <file>` (PrintWindow) —
 after `spike/ui-probe/wake.ps1`, because an idle/locked display made every
-window capture black on this machine. The scratch store
-(`$TMP/wsec-ui/store`) holds three fixture entries; its TOTP seed
-(`JBSWY3DPEHPK3PXP`) is the RFC 6238 test vector, and no real secret is
-visible in any shot (detail pane masks; the reveal window is capture-
-excluded by the app itself).
+window capture black on this machine. The scratch store (a `$TMP` throwaway,
+never a real store) holds fixture entries `gmail`, `me5@domain.com`,
+`totp32/github` and `ssh/work`; its TOTP seed (`JBSWY3DPEHPK3PXP`) is the
+RFC 6238 test vector, and no real secret is visible in any shot (detail pane
+masks; the reveal window is capture-excluded by the app itself).
 
 | File | State |
 |---|---|
@@ -30,11 +30,17 @@ excluded by the app itself).
 | `after-nomatch.png` | live search with no matches |
 | `after-ssh.png` | SSH keys: agent summary, key card, add-a-key expander |
 | `after-lock.png` | locked screen: unlock card, session chip "locked", agent evicted, no paths on screen |
+| `after-failed-unlock.png` | **post-audit fix 1**: failed unlock (wrong passphrase) — the error `InfoBar` is visible and still up after the user retypes (the box shows the retyped characters as dots; `WSECRET_SMOKE_ACTION=retype` queues keystroke-sized `PassphraseChanged` messages because WinUI input cannot be injected from automation) |
+| `after-ssh-filled.png` | **post-audit fix 4**: the SSH page with every block filling the content column (no ragged right edge / dead space); the Refresh glyph sits inside its button |
+| `after-totp-ring.png` | **polish**: TOTP detail with the live code and the 28 DIP countdown ring |
 
 Note on capture exclusion: the app applies `WDA_EXCLUDEFROMCAPTURE` and
 reads it back before any secret may render (fail-closed gate in
-`ui/mod.rs` `capture_gate`). On this machine `SetWindowDisplayAffinity`
-succeeds but the read-back reports the display is in capture-protected
-(RDP) mode, so `--smoke` honestly prints `capture_excluded=false` and the
-evidence windows show masked values only. PrintWindow (per-window offscreen
-paint) still renders the window chrome for documentation.
+`ui/shell.rs` `capture_gate`). Every "after" shot here is taken in `--smoke`
+mode, where `probe_window()` deliberately skips the exclusion so automation
+can photograph the window (`docs/APP-UX.md` §5.2) — `capture_excluded=false`
+in the smoke output is that constant, not a failing read-back (on this host
+the read-back succeeds: the reveal path reports `reveal_window=guarded`).
+The shots therefore show masked values only; the one TOTP code is from the
+RFC 6238 test-vector seed in the scratch store. PrintWindow (per-window
+offscreen paint) still renders the window chrome for documentation.

@@ -95,6 +95,18 @@ pub const SPACE_6: f64 = 24.0;
 /// 32 — screen margins (unlock card, empty states).
 pub const SPACE_8: f64 = 32.0;
 
+// ---------------------------------------------------------------------------
+// Fixed control metrics (`docs/UI-DESIGN.md` §3) — the numbers the layout
+// needs beyond the scales above.
+// ---------------------------------------------------------------------------
+
+/// Command-bar button height (so the chrome contains its glyph).
+pub const BUTTON_HEIGHT: f64 = 32.0;
+/// Command-bar glyph box. `SymbolIcon` draws at its natural ~20 DIP and the
+/// pinned toolkit exposes no icon `font_size`, so the box matches the natural
+/// glyph (a smaller box clips it) and the button chrome contains it.
+pub const ICON_SIZE: f64 = 20.0;
+
 /// Every spacing step, for the "one scale" test.
 #[allow(dead_code)]
 pub const SPACING_SCALE: [f64; 7] = [

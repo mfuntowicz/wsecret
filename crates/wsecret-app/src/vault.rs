@@ -167,7 +167,11 @@ fn require(session: &Session, name: &str) -> Result<Entry, String> {
 }
 
 /// One TOTP reading for an entry that has one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The derived `Debug` would print the live code; the manual one below redacts
+/// it (post-audit fix 6, `docs/UI-DESIGN.md` §11 — same rule as
+/// [`crate::secret::SecretText`] and friends).
+#[derive(Clone, PartialEq, Eq)]
 pub struct TotpSnapshot {
     /// The 6-digit code, zero padded.
     pub code: String,
@@ -175,6 +179,18 @@ pub struct TotpSnapshot {
     pub remaining: u64,
     /// The step length the code uses.
     pub period: u64,
+}
+
+impl std::fmt::Debug for TotpSnapshot {
+    /// The code is secret while it is live: never printed, only its shape.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TotpSnapshot")
+            .field("code", &"<redacted>")
+            .field("remaining", &self.remaining)
+            .field("period", &self.period)
+            .finish()
+    }
 }
 
 /// The live TOTP code for `name`, or `None` when the name selects no TOTP kind.
@@ -571,6 +587,21 @@ mod tests {
         let path = scratch("missing").with_file_name("absent");
         let error = unlock(&path, b"x").unwrap_err();
         assert!(error.contains("no store at"), "{error}");
+    }
+
+    /// Post-audit fix 6 (`docs/UI-DESIGN.md` §11): the TOTP snapshot is a
+    /// secret-bearing type — its `Debug` must never print the live code either.
+    #[test]
+    fn fix6_the_totp_snapshot_debug_never_shows_the_live_code() {
+        let snapshot = TotpSnapshot {
+            code: "654321".to_string(),
+            remaining: 3,
+            period: 30,
+        };
+        let text = format!("{snapshot:?}");
+        assert!(!text.contains("654321"), "leaked the code: {text}");
+        assert!(text.contains("redacted"), "{text}");
+        assert_eq!(snapshot, snapshot.clone(), "PartialEq is kept");
     }
 
     /// SECURITY-R4 R4-03: a device path used to hang the app (and its smoke run)

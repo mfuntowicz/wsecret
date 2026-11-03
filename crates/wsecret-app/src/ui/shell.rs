@@ -225,10 +225,34 @@ impl std::fmt::Debug for Msg {
 }
 
 /// One TOTP reading, tied to the entry it was computed for.
-#[derive(Debug)]
 pub struct TickReport {
     name: String,
     result: Result<Option<TotpSnapshot>, String>,
+}
+
+impl std::fmt::Debug for TickReport {
+    /// Post-audit fix 6 (`docs/UI-DESIGN.md` §11): the derived `Debug` printed
+    /// the live TOTP code (`TotpSnapshot::code`) — one `dbg!` away from a leak.
+    /// Redacted like the other secret-bearing types (`SecretText`, `Redacted`,
+    /// `Msg`): nothing is printed but the entry name and the outcome shape.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let result = match &self.result {
+            Ok(Some(_)) => "Ok(Some(<redacted TOTP code>))",
+            Ok(None) => "Ok(None)",
+            Err(error) => {
+                return formatter
+                    .debug_struct("TickReport")
+                    .field("name", &self.name)
+                    .field("result", &format_args!("Err({error})"))
+                    .finish()
+            }
+        };
+        formatter
+            .debug_struct("TickReport")
+            .field("name", &self.name)
+            .field("result", &result)
+            .finish()
+    }
 }
 
 /// What an SSH button did.
@@ -415,8 +439,7 @@ impl Shell {
             self.unlock_error = Some("enter the passphrase first".to_string());
             return;
         }
-        self.unlocking = true;
-        self.unlock_error = None;
+        self.begin_unlock_attempt();
         let path = self.store_path.clone();
         let passphrase = wsecret_core::Zeroizing::new(self.passphrase.as_bytes().to_vec());
         let _ = context.spawn_background(move |_token| {
@@ -429,6 +452,39 @@ impl Shell {
         });
     }
 
+    /// Apply one `Msg::PassphraseChanged` (post-audit fix 1,
+    /// `docs/UI-DESIGN.md` §11).
+    ///
+    /// The `PasswordBox` echoes its own value back through `on_password_changed`
+    /// on every re-render pass, so this message routinely arrives without any
+    /// user edit. The echo round-trip must be a **no-op** — returning early here
+    /// is what stops the error InfoBar from being wiped within one frame of a
+    /// failed unlock, and it saves the R3-M-03 string copy per view pass.
+    ///
+    /// A real edit also must **not** clear `unlock_error`: the error is cleared
+    /// only on a successful unlock, [`Msg::DismissUnlockError`], or the start of
+    /// a new attempt ([`Self::begin_unlock_attempt`]) — never by a keystroke.
+    /// Returns whether a real edit happened.
+    fn apply_passphrase_changed(&mut self, value: String) -> bool {
+        if self.passphrase.as_str() == value.as_str() {
+            return false;
+        }
+        self.passphrase = wsecret_core::Zeroizing::new(value);
+        true
+    }
+
+    /// The start of a *new* unlock attempt: the one moment typing-side state may
+    /// clear the previous error (post-audit fix 1, `docs/UI-DESIGN.md` §11).
+    fn begin_unlock_attempt(&mut self) {
+        self.unlocking = true;
+        self.unlock_error = None;
+    }
+
+    /// An explicit dismiss of the unlock error ([`Msg::DismissUnlockError`]).
+    fn dismiss_unlock_error(&mut self) {
+        self.unlock_error = None;
+    }
+
     fn finish_unlock(
         &mut self,
         outcome: Result<(SharedSession, ListResult), String>,
@@ -437,6 +493,9 @@ impl Shell {
         self.unlocking = false;
         match outcome {
             Ok((session, list)) => {
+                // Fix 1: a successful unlock clears the error; a failed one
+                // keeps it up (set below) until dismiss or a new attempt.
+                self.unlock_error = None;
                 let entries = list.names.len();
                 // SECURITY-R4 R4-05: a store whose `opslimit` is not the default can be
                 // a tampered store (and then the list above is empty). The warning
@@ -481,6 +540,7 @@ impl Shell {
                     SMOKE_FAILED.store(1, Ordering::Relaxed);
                     self.smoke_reported = true;
                     self.schedule_smoke_close(context);
+                    self.simulate_retype(context);
                 }
                 self.unlock_error = Some(error);
                 self.passphrase = wsecret_core::Zeroizing::new(String::new());
@@ -513,6 +573,25 @@ impl Shell {
         self.schedule_smoke_close(context);
     }
 
+    /// Smoke-only (`WSECRET_SMOKE_ACTION=retype`): queue keystroke-sized
+    /// `PassphraseChanged` messages after a failed unlock, standing in for the
+    /// user retyping — WinUI input cannot be injected from automation
+    /// (`docs/APP-UX.md` §6). The screenshot of the failed-unlock state needs
+    /// proof that the error survives both the `PasswordBox` echo (which
+    /// `apply_passphrase_changed` ignores) and real edits (which never clear
+    /// it). Prints nothing: the `--smoke` output shape is unchanged.
+    fn simulate_retype(&self, context: &ComponentContext<Self>) {
+        if smoke_action() != "retype" {
+            return;
+        }
+        for (step, typed) in [(1u32, "w"), (2, "wr"), (3, "wro")] {
+            let _ = context.spawn_background(move |_token| {
+                std::thread::sleep(Duration::from_millis(250) * step);
+                Msg::PassphraseChanged(Redacted(typed.to_string()))
+            });
+        }
+    }
+
     fn schedule_smoke_close(&self, context: &ComponentContext<Self>) {
         let started = self.started;
         let hold = smoke_hold();
@@ -535,8 +614,10 @@ impl Shell {
         }
         match smoke_action().as_str() {
             "ssh" => {
+                // Fix 5: no second SSH inventory refresh here — `finish_unlock`
+                // has already scheduled one, and the duplicate is a needless
+                // scan while the first frame is still settling.
                 self.page = Page::Ssh;
-                self.schedule_ssh_refresh(context);
             }
             "reveal" => {
                 if !self.names.is_empty() {
@@ -846,8 +927,7 @@ impl Component for Shell {
     fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
         match message {
             Msg::PassphraseChanged(value) => {
-                self.passphrase = wsecret_core::Zeroizing::new(value.0);
-                self.unlock_error = None;
+                self.apply_passphrase_changed(value.0);
             }
             Msg::Unlock => self.start_unlock(context),
             Msg::Unlocked(outcome) => self.finish_unlock(*outcome, context),
@@ -940,7 +1020,7 @@ impl Component for Shell {
             Msg::ComingSoon => {
                 self.status = "settings are coming soon".to_string();
             }
-            Msg::DismissUnlockError => self.unlock_error = None,
+            Msg::DismissUnlockError => self.dismiss_unlock_error(),
             Msg::SshRefreshed(inventory) => {
                 self.ssh.busy = false;
                 self.ssh.agent_path = inventory.agent_path;
@@ -1175,6 +1255,117 @@ mod tests {
             paint: Duration::from_millis(1),
             capture_excluded,
         }
+    }
+
+    /// A `Shell` in its locked start state, for exercising the state
+    /// transitions that carry no toolkit context.
+    fn locked_shell() -> Shell {
+        Shell {
+            input: ShellInput {
+                store_path: PathBuf::from("store"),
+                smoke: false,
+            },
+            store_path: PathBuf::from("store"),
+            silent: String::new(),
+            started: Instant::now(),
+            window_ready: None,
+            epoch: 0,
+            tick_serial: 0,
+            passphrase: wsecret_core::Zeroizing::new(String::new()),
+            unlock_error: None,
+            unlocking: false,
+            session: None,
+            locking: false,
+            names: Vec::new(),
+            corrupt: 0,
+            search: String::new(),
+            selected: None,
+            totp: None,
+            totp_name: None,
+            page: Page::Vault,
+            ssh: SshState::default(),
+            clipboard_stamp: None,
+            clipboard_note: None,
+            clipboard_left: None,
+            clip_serial: 0,
+            status: String::new(),
+            search_focus: ElementRef::new(),
+            smoke_reported: false,
+        }
+    }
+
+    /// Post-audit fix 1 (`docs/UI-DESIGN.md` §11): the failed-unlock error was
+    /// invisible because `Msg::PassphraseChanged` cleared it — and the
+    /// `PasswordBox` echoes its own value back through that message on every
+    /// view pass, so the error was wiped within one frame of being set. The
+    /// echo must be ignored, and neither echo nor keystroke may clear the
+    /// error: only a successful unlock, a dismiss, or a new attempt may.
+    #[test]
+    fn fix1_an_echo_is_ignored_and_a_keystroke_never_clears_the_unlock_error() {
+        let mut shell = locked_shell();
+        shell.unlock_error = Some("could not unlock: wrong passphrase".to_string());
+
+        // The user retypes a *real* keystroke: the passphrase changes, the
+        // error stays up (it must persist while the user retypes).
+        assert!(shell.apply_passphrase_changed("w".to_string()));
+        assert_eq!(shell.passphrase.as_str(), "w");
+        assert_eq!(
+            shell.unlock_error.as_deref(),
+            Some("could not unlock: wrong passphrase"),
+            "a keystroke must never clear the unlock error"
+        );
+
+        // The field's own echo round-trip (same payload back) is a no-op: no
+        // state change, no re-render churn, and again no clearing.
+        assert!(!shell.apply_passphrase_changed("w".to_string()));
+        assert_eq!(shell.passphrase.as_str(), "w");
+        assert!(shell.unlock_error.is_some(), "the echo must be a no-op");
+
+        // The exact failure the auditor measured: the failed unlock clears the
+        // passphrase box, the widget echoes "" — which must not wipe the error.
+        shell.passphrase = wsecret_core::Zeroizing::new(String::new());
+        assert!(!shell.apply_passphrase_changed(String::new()));
+        assert!(
+            shell.unlock_error.is_some(),
+            "the empty echo must be a no-op"
+        );
+
+        // The only three transitions that may clear the error.
+        shell.dismiss_unlock_error();
+        assert!(shell.unlock_error.is_none());
+        shell.unlock_error = Some("stale".to_string());
+        shell.begin_unlock_attempt();
+        assert!(
+            shell.unlock_error.is_none(),
+            "a new attempt clears the error"
+        );
+        assert!(shell.unlocking);
+    }
+
+    /// Post-audit fix 6 (`docs/UI-DESIGN.md` §11): `TickReport` must not derive
+    /// `Debug` over the live TOTP code — redact it like the other secret-bearing
+    /// types.
+    #[test]
+    fn fix6_tick_report_debug_never_shows_the_live_totp_code() {
+        let report = TickReport {
+            name: "totp32/github".to_string(),
+            result: Ok(Some(TotpSnapshot {
+                code: "123456".to_string(),
+                remaining: 7,
+                period: 30,
+            })),
+        };
+        let text = format!("{report:?}");
+        assert!(!text.contains("123456"), "leaked the code: {text}");
+        assert!(text.contains("redacted"), "{text}");
+        assert!(text.contains("totp32/github"), "{text}");
+        // The error arm stays useful (an error string is not secret material).
+        let failed = TickReport {
+            name: "totp32/github".to_string(),
+            result: Err("this TOTP secret cannot be read".to_string()),
+        };
+        let text = format!("{failed:?}");
+        assert!(text.contains("cannot be read"), "{text}");
     }
 
     /// REVIEW-R3 R3-5 / SECURITY-R3 R3-M-02: the main window shows TOTP codes and

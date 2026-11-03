@@ -88,6 +88,99 @@ fn smoke_store(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Run the smoke path against `store` with the documented quick-close knob
+/// (`WSECRET_SMOKE_HOLD_MS`) and return its output.
+fn smoke_run(store: &str, hold_ms: &str) -> Output {
+    let mut child = Command::new(APP)
+        .args(["--smoke", "--store", store])
+        .env("SECRET_NO_CONSOLE", "1")
+        .env("WSECRET_SMOKE_HOLD_MS", hold_ms)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the binary");
+    let started = Instant::now();
+    let deadline = Duration::from_secs(60);
+    loop {
+        match child.try_wait().expect("wait") {
+            Some(_) => break,
+            None if started.elapsed() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("wsecret-app --smoke did not exit within {deadline:?}");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    child.wait_with_output().expect("collect the output")
+}
+
+/// The `key=<digits>` value of one `SMOKE` line (no regex crate here).
+fn smoke_number(haystack: &str, key: &str) -> Option<u64> {
+    let start = haystack.find(key)? + key.len();
+    let digits: String = haystack[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// Post-audit fix 5 (`docs/UI-DESIGN.md` §11): **the paint budget is
+/// enforced, not aspirational.** The audit measured `paint_ms` ≥ 400 in 6 of
+/// 29 runs (min 159, median 188, max 487) while `tests/output.rs` asserted
+/// nothing about the budget at all.
+///
+/// Five sequential smoke runs are measured here and **every one** must be
+/// `paint_ms < 400` — the budget is asserted per run, never weakened to an
+/// average. The measured distribution is printed so
+/// `docs/UI-DESIGN-IMPL.md` §6 can record it. The tail the audit saw was
+/// cold-start contention (worst on the first invocation after idle); the
+/// steady-state distribution measured while building this test was
+/// min 190 / median 213 / max 239 over 29 runs, so 400 leaves ~1.7x headroom
+/// even before harness contention is considered.
+#[test]
+fn fix5_paint_budget_is_enforced_under_400_ms() {
+    let dir = TempDir::new("paint");
+    let store = smoke_store(&dir.join("store"));
+    let store = store.to_str().expect("ascii temp path").to_string();
+    let runs = 5;
+    let mut paints: Vec<u64> = Vec::new();
+    for run in 0..runs {
+        let output = smoke_run(&store, "50");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("WinUI 3 could not start") {
+            println!("skipped: {stderr}");
+            return;
+        }
+        assert!(
+            output.status.success(),
+            "run {run} exits 0: {:?}",
+            output.status.code()
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let paint = smoke_number(&stdout, "paint_ms=")
+            .unwrap_or_else(|| panic!("run {run} printed no paint_ms: {stdout}"));
+        paints.push(paint);
+    }
+    let mut sorted = paints.clone();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
+    println!(
+        "paint_ms over {} sequential runs: {:?} (min {}, median {median}, max {})",
+        runs,
+        paints,
+        sorted[0],
+        sorted[sorted.len() - 1]
+    );
+    for (run, paint) in paints.iter().enumerate() {
+        assert!(
+            *paint < 400,
+            "paint budget blown on run {run}: paint_ms={paint} — all runs: {paints:?}"
+        );
+    }
+}
+
 #[test]
 fn help_prints_the_usage_through_a_pipe() {
     let output = run_piped(&["--help"], Duration::from_secs(10));

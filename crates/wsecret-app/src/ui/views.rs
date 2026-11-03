@@ -38,16 +38,20 @@ fn click(context: &ViewContext<Shell>, make: impl Fn() -> Msg + 'static) -> Call
     context.callback(move |()| make())
 }
 
-/// The `Enter` accelerator (the pinned toolkit binds `Enter` and `Ctrl+R` only —
-/// `docs/UI-DESIGN-IMPL.md` §3; the buttons stay the primary entry points).
-fn enter_accelerator(
-    context: &ViewContext<Shell>,
-    make: impl Fn() -> Msg + 'static,
-) -> KeyAccelerators {
+/// The `Enter` accelerator — bound to **Unlock** and nothing else.
+///
+/// Post-audit fix 2 (`docs/UI-DESIGN.md` §11): `Enter` must never copy a
+/// secret. The binding is structural, not a convention: this helper takes no
+/// message, so there is no way to ask this module for an `Enter` accelerator
+/// on anything but [`Msg::Unlock`]. Copy is a deliberate click
+/// (`docs/APP-UX.md` §2) — a keystroke that silently writes secret material to
+/// the clipboard is an accidental-leak vector, and a password manager must not
+/// make secret exfiltration cheap.
+fn unlock_enter_accelerator(context: &ViewContext<Shell>) -> KeyAccelerators {
     KeyAccelerators::new([KeyAccelerator::new(
         AcceleratorKey::Enter,
         AcceleratorModifiers::None,
-        click(context, make),
+        click(context, || Msg::Unlock),
     )])
 }
 
@@ -133,23 +137,29 @@ impl Shell {
             ),
         ];
         if let Some(error) = self.unlock_error.as_ref() {
-            items.push(KeyedView::new(
-                "error",
-                InfoBar::new()
-                    .severity(InfoBarSeverity::Error)
-                    .is_open(true)
-                    .is_closable(true)
-                    .on_closed(click(context, || Msg::DismissUnlockError))
-                    .title("Could not unlock")
-                    .message(error.clone()),
-            ));
+            // Fix 3 (`docs/UI-DESIGN.md` §11): no raw paths on screen — the
+            // message is shortened to file names, the full text in a tooltip.
+            let shown = w::shorten_paths(error);
+            let bar = InfoBar::new()
+                .severity(InfoBarSeverity::Error)
+                .is_open(true)
+                .is_closable(true)
+                .on_closed(click(context, || Msg::DismissUnlockError))
+                .title("Could not unlock")
+                .message(shown.clone());
+            let bar: View = if shown == *error {
+                bar.into()
+            } else {
+                bar.tooltip(error.clone())
+            };
+            items.push(KeyedView::new("error", bar));
         }
         items.push(KeyedView::new(
             "unlock",
             Button::new()
                 .style(ButtonStyle::Accent)
                 .is_enabled(!self.unlocking)
-                .key_accelerators(enter_accelerator(context, || Msg::Unlock))
+                .key_accelerators(unlock_enter_accelerator(context))
                 .on_click(click(context, || Msg::Unlock))
                 .content(if self.unlocking {
                     "Unlocking…"
@@ -159,22 +169,15 @@ impl Shell {
         ));
         items.push(KeyedView::new(
             "silent",
-            w::faint(
-                TextBlock::new()
-                    .text(w::shorten_paths(&self.silent))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .font_size(t::BODY_SMALL_SIZE),
-            ),
+            // `docs/UI-AUDIT-R2.md` item 2: the probe output reads like a build
+            // log, so the card shows a one-line footnote and the detail goes to
+            // the tooltip.
+            w::footnote(&self.silent),
         ));
         items.push(KeyedView::new(
             "risk",
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(t::SPACE_1)
-                .children((
-                    w::risk_glyph(RISK_NOTE),
-                    w::muted(w::caption("residual risk")).tooltip(RISK_NOTE),
-                )),
+            // The chip carries its own label now, so it is never a bare glyph.
+            w::risk_glyph(RISK_NOTE),
         ));
 
         Border::new()
@@ -267,8 +270,11 @@ impl Shell {
                 "search",
                 Button::new()
                     .style(ButtonStyle::Subtle)
+                    .height(t::BUTTON_HEIGHT)
                     .on_click(click(context, || Msg::SearchFocus))
-                    .content(w::symbol(Symbol::Find))
+                    // Polish (audit §4): a fixed-size, centred glyph — the
+                    // free-floating icon sat outside the button's fill.
+                    .content(w::symbol_sized(Symbol::Find, t::ICON_SIZE))
                     .tooltip("Search"),
             ));
         }
@@ -276,12 +282,19 @@ impl Shell {
             "refresh",
             Button::new()
                 .style(ButtonStyle::Subtle)
+                .height(t::BUTTON_HEIGHT)
                 .on_click(click(context, || Msg::Refresh))
                 .content(
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
                         .spacing(t::SPACE_1)
-                        .children((w::symbol(Symbol::Refresh), TextBlock::new().text("Refresh"))),
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            w::symbol_sized(Symbol::Refresh, t::ICON_SIZE),
+                            TextBlock::new()
+                                .text("Refresh")
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )),
                 )
                 .tooltip("Refresh (Ctrl+R)"),
         ));
@@ -289,6 +302,7 @@ impl Shell {
             "lock",
             Button::new()
                 .style(ButtonStyle::Accent)
+                .height(t::BUTTON_HEIGHT)
                 .is_enabled(!self.locking)
                 .on_click(click(context, || Msg::Lock))
                 .content(if self.locking {
@@ -540,12 +554,16 @@ impl Shell {
                             .orientation(Orientation::Horizontal)
                             .spacing(t::SPACE_2)
                             .children((
+                                // Polish (audit §4): the 20 DIP ring drew a
+                                // 3-px arc that read as decoration. Sized to
+                                // the `MonoLarge` rhythm so the countdown arc
+                                // is a real indicator beside the code.
                                 ProgressRing::new()
                                     .minimum(0.0)
                                     .maximum(snapshot.period as f64)
                                     .value(snapshot.remaining as f64)
-                                    .width(20.0)
-                                    .height(20.0),
+                                    .width(t::MONO_LARGE_SIZE)
+                                    .height(t::MONO_LARGE_SIZE),
                                 w::muted(
                                     TextBlock::new()
                                         .text(w::totp_countdown(
@@ -612,9 +630,11 @@ impl Shell {
                 .keyed_children(vec![
                     KeyedView::new(
                         "copy",
+                        // Fix 2 (`docs/UI-DESIGN.md` §11): deliberately no key
+                        // accelerator — Copy is a mouse-only action by design
+                        // (`docs/APP-UX.md` §2), never an accidental keypress.
                         Button::new()
                             .style(ButtonStyle::Accent)
-                            .key_accelerators(enter_accelerator(context, || Msg::Copy))
                             .on_click(click(context, || Msg::Copy))
                             .content(copy_label),
                     ),
@@ -705,15 +725,22 @@ impl Shell {
         ));
 
         if let Some(last) = self.ssh.last.as_ref() {
-            items.push(KeyedView::new(
-                "last",
-                InfoBar::new()
-                    .severity(InfoBarSeverity::Informational)
-                    .is_open(true)
-                    .is_closable(false)
-                    .title("Last action")
-                    .message(last.clone()),
-            ));
+            // Fix 3 (`docs/UI-DESIGN.md` §11): vault.rs action messages can
+            // carry paths (`could not read C:\…`) — shortened on screen, the
+            // full note in a tooltip.
+            let shown = w::shorten_paths(last);
+            let bar = InfoBar::new()
+                .severity(InfoBarSeverity::Informational)
+                .is_open(true)
+                .is_closable(false)
+                .title("Last action")
+                .message(shown.clone());
+            let bar: View = if shown == *last {
+                bar.into()
+            } else {
+                bar.tooltip(last.clone())
+            };
+            items.push(KeyedView::new("last", bar));
         }
 
         if self.ssh.keys.is_empty() {
@@ -747,6 +774,27 @@ impl Shell {
             w::faint(w::caption(SSH_HINT).text_wrapping(TextWrapping::Wrap)).tooltip(SSH_HINT),
         ));
 
+        // Fix 4 (`docs/UI-DESIGN.md` §11): content width = column width. The
+        // old page stack hugged its content (audit measurement: cards 554 DIP
+        // in a 790 DIP column, the expander 137 DIP — three blocks ending at
+        // three x positions, ~30 % dead space). The blocks are now rows of a
+        // single `Grid` STAR column, each row explicitly stretched, so every
+        // block fills the column (capped at 860 DIP); the card recipe and the
+        // reading order are unchanged.
+        let row_count = items.len();
+        let filled: Vec<KeyedView> = items
+            .into_iter()
+            .enumerate()
+            .map(|(row, item)| {
+                KeyedView::new(
+                    item.key().clone(),
+                    Border::new()
+                        .grid_row(row as i32)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .content(item.view().clone()),
+                )
+            })
+            .collect();
         Border::new()
             .padding(Thickness::new(
                 t::SPACE_4,
@@ -755,11 +803,13 @@ impl Shell {
                 t::SPACE_4,
             ))
             .content(
-                StackPanel::new()
-                    .spacing(t::SPACE_3)
+                Grid::new()
+                    .columns([GridLength::STAR])
+                    .rows((0..row_count).map(|_| GridLength::Auto))
+                    .row_spacing(t::SPACE_3)
                     .max_width(860.0)
-                    .horizontal_alignment(HorizontalAlignment::Left)
-                    .keyed_children(items),
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .keyed_children(filled),
             )
     }
 
@@ -848,75 +898,81 @@ impl Shell {
     /// Generate / Import, collapsed into an `Expander` with real labels
     /// (`docs/UI-DESIGN.md` §5).
     fn ssh_add_key(&self, context: &mut ViewContext<Self>) -> View {
-        Expander::new().slots([
-            SlotView::new(
-                ExpanderSlot::Header,
-                TextBlock::new()
-                    .text("Add a key")
-                    .font_size(t::SUBTITLE_SIZE)
-                    .font_weight(t::SUBTITLE_WEIGHT),
-            ),
-            SlotView::new(
-                ExpanderSlot::Content,
-                StackPanel::new().spacing(t::SPACE_2).keyed_children(vec![
-                    KeyedView::new("name-label", w::muted(w::caption("Name"))),
-                    KeyedView::new(
-                        "name",
-                        TextBox::new()
-                            .placeholder_text("e.g. ssh-work")
-                            .text(self.ssh.name_input.clone())
-                            .on_text_changed(context.callback(Msg::SshNameChanged)),
-                    ),
-                    KeyedView::new(
-                        "path-label",
-                        w::muted(w::caption("Path to an OpenSSH ed25519 key file (Import)")),
-                    ),
-                    KeyedView::new(
-                        "path",
-                        TextBox::new()
-                            .placeholder_text("C:\\Users\\…\\.ssh\\id_ed25519")
-                            .text(self.ssh.path_input.clone())
-                            .on_text_changed(context.callback(Msg::SshPathChanged)),
-                    ),
-                    KeyedView::new(
-                        "actions",
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(t::SPACE_2)
-                            .keyed_children(vec![
-                                KeyedView::new(
-                                    "generate",
-                                    Button::new()
-                                        .style(ButtonStyle::Accent)
-                                        .is_enabled(!self.ssh.busy)
-                                        .on_click(click(context, || {
-                                            Msg::SshAct(SshAction::Generate)
-                                        }))
-                                        .content("Generate"),
-                                ),
-                                KeyedView::new(
-                                    "import",
-                                    Button::new()
-                                        .is_enabled(!self.ssh.busy)
-                                        .on_click(click(context, || Msg::SshAct(SshAction::Import)))
-                                        .content("Import"),
-                                ),
-                            ]),
-                    ),
-                    KeyedView::new(
-                        "hint",
-                        w::faint(
-                            w::caption(
-                                "Generate creates an ed25519 key in memory; Import reads the \
+        Expander::new()
+            // Fix 4: the expander filled only its header (137 DIP measured) —
+            // stretch it to the column like every other block.
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .slots([
+                SlotView::new(
+                    ExpanderSlot::Header,
+                    TextBlock::new()
+                        .text("Add a key")
+                        .font_size(t::SUBTITLE_SIZE)
+                        .font_weight(t::SUBTITLE_WEIGHT),
+                ),
+                SlotView::new(
+                    ExpanderSlot::Content,
+                    StackPanel::new().spacing(t::SPACE_2).keyed_children(vec![
+                        KeyedView::new("name-label", w::muted(w::caption("Name"))),
+                        KeyedView::new(
+                            "name",
+                            TextBox::new()
+                                .placeholder_text("e.g. ssh-work")
+                                .text(self.ssh.name_input.clone())
+                                .on_text_changed(context.callback(Msg::SshNameChanged)),
+                        ),
+                        KeyedView::new(
+                            "path-label",
+                            w::muted(w::caption("Path to an OpenSSH ed25519 key file (Import)")),
+                        ),
+                        KeyedView::new(
+                            "path",
+                            TextBox::new()
+                                .placeholder_text("C:\\Users\\…\\.ssh\\id_ed25519")
+                                .text(self.ssh.path_input.clone())
+                                .on_text_changed(context.callback(Msg::SshPathChanged)),
+                        ),
+                        KeyedView::new(
+                            "actions",
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(t::SPACE_2)
+                                .keyed_children(vec![
+                                    KeyedView::new(
+                                        "generate",
+                                        Button::new()
+                                            .style(ButtonStyle::Accent)
+                                            .is_enabled(!self.ssh.busy)
+                                            .on_click(click(context, || {
+                                                Msg::SshAct(SshAction::Generate)
+                                            }))
+                                            .content("Generate"),
+                                    ),
+                                    KeyedView::new(
+                                        "import",
+                                        Button::new()
+                                            .is_enabled(!self.ssh.busy)
+                                            .on_click(click(context, || {
+                                                Msg::SshAct(SshAction::Import)
+                                            }))
+                                            .content("Import"),
+                                    ),
+                                ]),
+                        ),
+                        KeyedView::new(
+                            "hint",
+                            w::faint(
+                                w::caption(
+                                    "Generate creates an ed25519 key in memory; Import reads the \
                                      file you name. Neither writes the private key anywhere but \
                                      the encrypted store.",
-                            )
-                            .text_wrapping(TextWrapping::Wrap),
+                                )
+                                .text_wrapping(TextWrapping::Wrap),
+                            ),
                         ),
-                    ),
-                ]),
-            ),
-        ])
+                    ]),
+                ),
+            ])
     }
 
     // -- status bar ----------------------------------------------------------
@@ -951,6 +1007,18 @@ impl Shell {
         } else {
             self.status.clone()
         };
+        // Fix 3 (`docs/UI-DESIGN.md` §11): vault.rs status messages can carry
+        // full paths — the status bar shows file names only, the full note is
+        // a tooltip away.
+        let status_shown = w::shorten_paths(&status);
+        let status_block = w::muted(
+            w::caption(status_shown.clone()).text_trimming(TextTrimming::CharacterEllipsis),
+        );
+        let status_block: View = if status_shown == status {
+            status_block.into()
+        } else {
+            status_block.tooltip(status.clone())
+        };
         let grid = Grid::new()
             .columns([
                 GridLength::Auto,
@@ -973,9 +1041,7 @@ impl Shell {
                 Border::new()
                     .grid_column(2)
                     .content(w::muted(w::caption(loaded))),
-                Border::new().grid_column(3).content(w::muted(
-                    w::caption(status).text_trimming(TextTrimming::CharacterEllipsis),
-                )),
+                Border::new().grid_column(3).content(status_block),
                 Border::new().grid_column(4).content(
                     w::muted(w::caption(w::store_file_label(&self.store_path)))
                         .tooltip(format!("store: {}", self.store_label())),
@@ -997,5 +1063,96 @@ fn agent_state_hint(loaded: bool) -> &'static str {
         "in the Windows OpenSSH agent right now"
     } else {
         "not in the agent — Load pushes it in"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("wsecret-app-views-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Whether one whitespace-separated token is still a drive or UNC path.
+    /// Deliberately written *independently* of `w::shorten_paths` so the
+    /// assertion cannot become tautological. Both separators count: an earlier
+    /// version only checked `\\`, so a forward-slash path passed the check while
+    /// leaking to the screen (`docs/UI-AUDIT-R2.md` item 3).
+    fn still_a_path(token: &str) -> bool {
+        let bytes = token.as_bytes();
+        let drive = bytes.len() >= 3
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+            && (bytes[0] as char).is_ascii_alphabetic();
+        drive || token.starts_with("\\\\") || token.starts_with("//")
+    }
+
+    /// Post-audit fix 3 (`docs/UI-DESIGN.md` §11): **no raw paths on screen.**
+    /// The audit measured full paths from `vault.rs` reaching the status bar and
+    /// the InfoBars (`describe_open` → "no store at C:\\…", `ssh_import` →
+    /// "could not read C:\\…"). Every on-screen message goes through
+    /// `w::shorten_paths` (file names only, full text in a tooltip), so the real
+    /// `vault.rs` messages must come out path-free yet still actionable.
+    #[test]
+    fn fix3_on_screen_messages_never_carry_a_full_path() {
+        let dir = scratch("paths");
+
+        // The unlock InfoBar message for a missing store (carries the path).
+        let missing = dir.join("no-such-store");
+        let open_error = crate::vault::unlock(Path::new(&missing), b"x").unwrap_err();
+        assert!(open_error.contains("no store at"), "{open_error}");
+
+        // The SSH "last action" / status message for an unreadable import.
+        let store_path = dir.join("store");
+        let mut store =
+            wsecret_core::Store::create(&store_path, wsecret_core::format::MIN_OPSLIMIT).unwrap();
+        let key = store.unlock(b"passphrase");
+        store
+            .insert(
+                &key,
+                &wsecret_core::Entry::new(b"gmail", b"hunter2").unwrap(),
+            )
+            .unwrap();
+        drop(store);
+        let session = crate::vault::unlock(&store_path, b"passphrase").unwrap();
+        let import_error =
+            crate::vault::ssh_import(&session, "ssh/x", &dir.join("id_ed25519")).unwrap_err();
+        assert!(import_error.contains("could not read"), "{import_error}");
+
+        for (message, file_name) in [
+            (&open_error, "no-such-store"),
+            (&import_error, "id_ed25519"),
+        ] {
+            let shown = w::shorten_paths(message);
+            assert!(
+                !shown.split(' ').any(still_a_path),
+                "still a path on screen: {shown}"
+            );
+            assert!(
+                shown.contains(file_name),
+                "the file name must survive so the note stays actionable: {shown}"
+            );
+            // The same message rendered with forward slashes must come out clean
+            // too: `--smoke` and `%TEMP%` messages reach us that way.
+            let forward = message.replace('\\', "/");
+            let shown_forward = w::shorten_paths(&forward);
+            assert!(
+                !shown_forward.split(' ').any(still_a_path),
+                "forward-slash path still on screen: {shown_forward}"
+            );
+            assert!(
+                shown_forward.contains(file_name),
+                "the file name must survive with forward slashes: {shown_forward}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

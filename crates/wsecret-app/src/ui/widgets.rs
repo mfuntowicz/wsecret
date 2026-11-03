@@ -174,15 +174,23 @@ pub fn plural(count: usize, one: &str, many: &str) -> String {
 pub fn shorten_paths(note: &str) -> String {
     note.split(' ')
         .map(|token| {
-            let drive_path = token.len() >= 3
-                && token.as_bytes()[1] == b':'
-                && token.as_bytes()[2] == b'\\'
-                && (token.as_bytes()[0] as char).is_ascii_alphabetic();
-            let unc_path = token.starts_with("\\\\");
-            if drive_path || unc_path {
+            let bytes = token.as_bytes();
+            // A token is a path when it is drive-rooted (`C:\x` or `C:/x`) or
+            // UNC-rooted (`\\srv\x`). Both separators are accepted: messages
+            // reach us from `std::path` (backslash) and from `%TEMP%`/`--smoke`
+            // output (forward slash), and a path that escaped this filter leaked
+            // verbatim to the screen (`docs/UI-AUDIT-R2.md` item 3).
+            let drive_rooted = bytes.len() >= 3
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+                && (bytes[0] as char).is_ascii_alphabetic();
+            let unc_rooted = token.starts_with("\\\\") || token.starts_with("//");
+            if drive_rooted || unc_rooted {
+                // Last non-empty component, so a trailing separator still yields
+                // a name rather than an empty string.
                 token
                     .rsplit(['\\', '/'])
-                    .next()
+                    .find(|part| !part.is_empty())
                     .unwrap_or(token)
                     .to_string()
             } else {
@@ -220,6 +228,20 @@ pub fn glyph(code: &str) -> View {
 /// A glyph from the `Symbol` enum (`SymbolIcon` renders, verified).
 pub fn symbol(symbol: windows_reactor::Symbol) -> View {
     SymbolIcon::new().symbol(symbol).into()
+}
+
+/// A [`symbol`] in a fixed box, vertically centred.
+///
+/// Polish (audit §4): an unsized icon inside a command-bar button painted
+/// outside the button's fill — the glyph needs an explicit footprint that the
+/// button chrome contains.
+pub fn symbol_sized(symbol: windows_reactor::Symbol, size: f64) -> View {
+    SymbolIcon::new()
+        .symbol(symbol)
+        .width(size)
+        .height(size)
+        .vertical_alignment(windows_reactor::VerticalAlignment::Center)
+        .into()
 }
 
 /// Theme text at muted opacity — the "secondary text" the theme has no brush
@@ -302,11 +324,42 @@ pub fn chip_with_hint(label: impl Into<String>, tone: ChipTone, hint: impl Into<
     chip(label, tone).tooltip(hint)
 }
 
-/// The residual-risk glyph: a muted warning triangle with the full note in a
-/// tooltip (`docs/UI-DESIGN.md` §3 — no full risk paragraph on screen).
-/// MDL2 `WarningBadge` (E7BA) — verified in the final screenshots.
+/// The residual-risk indicator: a muted warning triangle **with its label**, so
+/// it never appears as an unlabelled glyph (`docs/UI-AUDIT-R2.md` item 2). The
+/// full sentence lives in the tooltip — no risk paragraph on screen
+/// (`docs/UI-DESIGN.md` §3). MDL2 `WarningBadge` (E7BA).
 pub fn risk_glyph(note: impl Into<String>) -> View {
-    FontIcon::new().glyph("\u{E7BA}").tooltip(note)
+    let note = note.into();
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(SPACE_1)
+        .children((
+            FontIcon::new().glyph("\u{E7BA}"),
+            muted(caption("residual risk")),
+        ))
+        .tooltip(note)
+}
+
+/// A one-line footnote: the text is truncated for the screen and the full
+/// value goes to the tooltip. Used for the unlock-tier probe, whose raw output
+/// reads like a build log (`docs/UI-AUDIT-R2.md` item 2).
+pub fn footnote(text: impl AsRef<str>) -> View {
+    const MAX: usize = 72;
+    let full = text.as_ref();
+    let short = if full.chars().count() > MAX {
+        let mut out: String = full.chars().take(MAX).collect();
+        out.push('\u{2026}');
+        out
+    } else {
+        full.to_string()
+    };
+    let truncated = short != full;
+    let view: View = faint(TextBlock::new().text(short).font_size(CAPTION_SIZE)).into();
+    if truncated {
+        view.tooltip(shorten_paths(full))
+    } else {
+        view
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +368,57 @@ mod tests {
 
     use super::*;
     use std::path::PathBuf;
+
+    /// `shorten_paths` must drop every path separator flavour to its last
+    /// component. A forward-slash path once slipped through because the detector
+    /// only accepted `X:\\` (`docs/UI-AUDIT-R2.md` item 3).
+    #[test]
+    fn shorten_paths_drops_both_separators_to_the_file_name() {
+        for (raw, name) in [
+            ("no store at C:\\Users\\momo-\\store", "store"),
+            ("no store at C:/Users/momo-/store", "store"),
+            ("could not read C:/Temp/tmp.abc/id_ed25519", "id_ed25519"),
+            ("no store at \\\\srv\\share\\store", "store"),
+            ("no store at //srv/share/store", "store"),
+        ] {
+            let shown = shorten_paths(raw);
+            assert!(
+                !shown.contains('\\') && !shown.contains('/'),
+                "{raw} -> {shown}"
+            );
+            assert!(
+                shown.contains(name),
+                "{raw} -> {shown} (lost the file name)"
+            );
+        }
+    }
+
+    /// Non-paths must survive untouched, including tokens that merely contain a
+    /// separator (dates, slashes in prose) and a trailing separator.
+    #[test]
+    fn shorten_paths_leaves_non_paths_alone() {
+        for raw in [
+            "no matching entries",
+            "updated 2026/11/02 fine",
+            "1/2 of the store",
+            "and/or nothing",
+            "locked, 3 entries",
+        ] {
+            assert_eq!(shorten_paths(raw), raw, "{raw} was mangled");
+        }
+        // A trailing separator must not produce an empty replacement.
+        assert_eq!(shorten_paths("see C:/Temp/"), "see Temp");
+        assert_eq!(shorten_paths("see C:\\Temp\\"), "see Temp");
+    }
+
+    /// The message stays actionable: the file name survives even when the rest
+    /// of the path is gone.
+    #[test]
+    fn shorten_paths_keeps_the_file_name_for_actionability() {
+        let shown = shorten_paths("could not read C:/Users/momo-/AppData/Local/Temp/w/id_ed25519");
+        assert!(shown.contains("id_ed25519"), "{shown}");
+        assert!(!shown.contains("AppData"), "{shown}");
+    }
 
     #[test]
     fn entry_kind_follows_the_cli_totp_rule_then_the_inventory() {

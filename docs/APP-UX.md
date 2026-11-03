@@ -129,19 +129,22 @@ search, no navigation.
 
 | Key | Where | Effect |
 |---|---|---|
-| `Enter` | unlock screen | *intended:* unlock. **Not wired** — see below |
-| `Ctrl+R` | workspace | *intended:* refresh. **Not wired** — see below |
+| `Enter` | unlock screen | unlock |
+| `Ctrl+R` | workspace | refresh the list / SSH inventory |
 | `Tab` / arrows | everywhere | standard WinUI focus traversal |
 | `Esc` | reveal window | not bound; the window closes on focus loss instead (§3.3) |
+| — (none) | vault detail | **Copy is mouse-only by design** — see below |
 
-**Keyboard accelerators do not work in `windows-reactor` 0.100.** The
-`Button::key_accelerators` property is rejected by the WinUI backend with
-`RuntimeError::UnsupportedKind` for `PropertyId::ButtonKeyboardAccelerators`, so
-`Enter`-to-unlock and `Ctrl+R`-to-refresh are *not* implemented. Rather than ship
-a control that logs an error and does nothing, both accelerators were removed;
-the buttons are the only entry points, and `Enter` inside the passphrase box does
-nothing. This is recorded as API gap 4 in §6 and must be re-tested on the next
-`windows-reactor` release.
+**The pinned toolkit binds `Enter` and `Ctrl+R` only, and those are the only
+bindings this app uses.** `windows-reactor` 0.100 accelerators are whole-key
+only — `Enter` = Unlock lives on the unlock screen, `Ctrl+R` = Refresh lives on
+the page grid, and an arbitrary `Key` + modifier mapping (`Ctrl+F`) does not
+exist (API gap 4 in §6). **Copy deliberately has no keyboard accelerator, and
+that is a design decision, not a toolkit limitation**: a keystroke that
+silently writes secret material to the clipboard — even one that auto-clears —
+is an accidental-leak vector, and a password manager must not make secret
+exfiltration cheap (`docs/UI-DESIGN.md` §11). Copy is a deliberate click; the
+button is the only entry point.
 
 ---
 
@@ -358,11 +361,15 @@ outside. They are listed so the next upgrade can delete the workaround.
    `Clone` message, which a message carrying a `SecretText` must not be.
    Workaround: `views::click(context, || Msg::…)`, which builds the message
    inside a `context.callback` closure instead of cloning it.
-4. **Keyboard accelerators are unsupported.** Setting
-   `PropertyId::ButtonKeyboardAccelerators` fails with
-   `RuntimeError::UnsupportedKind`, so `Button::key_accelerators` is inert
-   (§2). The property is still *published*, so the failure is a runtime error
-   the app cannot observe — it must simply not use the API.
+4. **Keyboard accelerators are whole-key only.** `KeyAccelerators` binds
+   whole keys and fixed combos — `Enter` = Unlock and `Ctrl+R` = Refresh are
+   wired and work at the API level (§2; keystrokes cannot be injected into
+   WinUI from automation, so the wiring is verified at the API level and the
+   buttons remain the tested entry points). What the API does **not** offer is
+   an arbitrary `Key` + modifier mapping (`Ctrl+F`) or a built-in "focus
+   search" shortcut. Workaround: the search icon button focuses the
+   `AutoSuggestBox` via `ElementRef::request_focus`. Copy deliberately carries
+   **no** accelerator at all — that is policy (§2), not a gap.
 5. **No child-window messaging.** A window opened with
    `ComponentContext::open_window` gets its own pump, and `LocalSender` is
    `!Send`, so the reveal window cannot tell the shell that it closed.
@@ -387,7 +394,7 @@ outside. They are listed so the next upgrade can delete the workaround.
 | DPAPI silent unlock | the unlock screen probes for it but cannot use it | next UI wave |
 | Named-pipe conversation with `wsecret-session` | the app cannot see or drive the tray's unlock state; running both means two independent sessions | `docs/UI-STACK.md` §4.2 |
 | Tray | the app has no tray icon; `wsecret-session` owns that | `wsecret-session` |
-| Keyboard accelerators | `Enter`/`Ctrl+R` are inert (§2) | blocked on gap 4 |
+| `Ctrl+F` (search shortcut) | the search icon button is the only way to focus the search box (§2) | blocked on gap 4 |
 | Add / edit / delete entries | the app is read-only over the store; use `wsecret.exe set` / `renew` | next UI wave |
 | `pass`-derived password view | not exposed | next UI wave |
 
