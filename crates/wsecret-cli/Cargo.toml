@@ -21,6 +21,8 @@ path = "src/main.rs"
 [dependencies]
 wsecret-core = { workspace = true }
 wsecret-ssh = { workspace = true }
+# `import`: the 1Password .1pux reader (`DEVIATIONS.md` D27/D28).
+wsecret-import = { workspace = true }
 
 [dev-dependencies]
 # Tests craft hostile-but-authentic store blocks; the crate itself never touches

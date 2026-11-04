@@ -30,6 +30,10 @@ pub const PROMPT_PASSPHRASE: &str = "Passphrase: ";
 pub const PROMPT_CONFIRM: &str =
     "No secrets stored with this passphrase.\nPlease, retype it to confirm: ";
 
+/// Printed on stderr when a store is keyed by the pre-D30 (line-ending) form.
+pub(crate) const LEGACY_STORE_WARNING: &[u8] = b"warning: this store was keyed by an older build that kept the console line ending in the passphrase (fixed in D30). The same passphrase still opens it; re-import into a fresh store to get a clean one.
+";
+
 /// The prompt upstream uses for a typed secret.
 pub const PROMPT_SECRET: &str = "Secret: ";
 
@@ -86,7 +90,14 @@ impl Vault {
             return Err(Failure::Abort);
         }
         let passphrase = app.ask_passphrase(PROMPT_PASSPHRASE)?;
-        let key = store.unlock(&passphrase);
+        // `DEVIATIONS.md` D30: builds before the console line-ending fix keyed
+        // stores with the passphrase plus the console line ending. Those stores
+        // must stay openable, so the clean form is tried first and the legacy one
+        // only if nothing decrypts — with a warning, because it is a defect.
+        let (key, legacy) = store.unlock_legacy_aware(&passphrase)?;
+        if legacy {
+            app.err(LEGACY_STORE_WARNING)?;
+        }
         Ok(Vault {
             store,
             key,

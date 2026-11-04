@@ -82,6 +82,12 @@ pub static TOP_TABLE: &[Command] = &[
         run: crate::ssh::cmd_ssh,
     },
     Command {
+        name: "import",
+        help: "Import a 1Password .1pux export (dry run unless --apply)",
+        group: 1,
+        run: cmd_import,
+    },
+    Command {
         name: "version",
         help: "Show version",
         group: 1,
@@ -445,6 +451,165 @@ fn cmd_pass(app: &mut App, argv: &[String]) -> Outcome {
     Ok(0)
 }
 
+/// `import FILE [--apply] [--overwrite] [--prefix=P] [--no-notes] [--no-usernames]
+/// [--no-urls] [--no-fields]` — 1Password `.1pux` import (`DEVIATIONS.md` D28).
+///
+/// A dry run by default: the plan is printed as names and counts, and the store
+/// is only opened (and the passphrase asked for) with `--apply`. Nothing here
+/// ever prints a value, and the export file is read into a buffer that is wiped
+/// when the command returns.
+fn cmd_import(app: &mut App, argv: &[String]) -> Outcome {
+    let mut options = wsecret_import::pux::Options::default();
+    let mut file: Option<&str> = None;
+    let mut apply = false;
+    let mut overwrite = false;
+    for argument in argv.iter().skip(1) {
+        match argument.as_str() {
+            "help" | "--help" | "-h" => {
+                app.out(IMPORT_USAGE)?;
+                return Ok(-1);
+            }
+            "--apply" => apply = true,
+            "--overwrite" => overwrite = true,
+            "--no-notes" => options.notes = false,
+            "--no-usernames" => options.usernames = false,
+            "--no-urls" => options.urls = false,
+            "--no-fields" => options.fields = false,
+            other if other.starts_with("--prefix=") => {
+                // Empty means "no prefix", which is the default: the first
+                // segment of an imported name is the vault.
+                options.prefix = other["--prefix=".len()..].to_string();
+            }
+            other if other.starts_with("--") => {
+                return Err(Failure::Fatal(Error::Arguments(
+                    "unknown option for import (see 'import help')",
+                )))
+            }
+            path if file.is_none() => file = Some(path),
+            _ => {
+                return Err(Failure::Fatal(Error::Arguments(
+                    "import takes exactly one .1pux file",
+                )))
+            }
+        }
+    }
+    let Some(file) = file else {
+        app.out(IMPORT_USAGE)?;
+        return Ok(-1);
+    };
+
+    // The archive is held in one buffer and wiped when it goes out of scope: it is
+    // an unencrypted export, so nothing may linger, and nothing is copied out of
+    // it except the values that go into the store.
+    let bytes = read_export(file)?;
+    let plan = wsecret_import::pux::plan(&bytes, &options)
+        .map_err(|error| Failure::Fatal(Error::Import(error)))?;
+    drop(bytes);
+
+    if !apply {
+        for name in plan.names() {
+            let line = format!(
+                "{name}
+"
+            );
+            app.out(line.as_bytes())?;
+        }
+        app.out(plan.describe().as_bytes())?;
+        app.out(DRY_RUN_NOTE)?;
+        return Ok(0);
+    }
+
+    // Audit R5 IP-1: prove the whole plan is storable *before* opening the store
+    // for writing, so a bad plan cannot leave half an import behind.
+    let total = plan.entries.len();
+    for (offset, entry) in plan.entries.iter().enumerate() {
+        if let Err(error) = wsecret_core::Entry::new(entry.name.as_bytes(), &entry.secret) {
+            return Err(Failure::Fatal(Error::ImportPlan {
+                index: offset + 1,
+                total,
+                reason: error.to_string(),
+            }));
+        }
+    }
+
+    // Audit R5 IP-1: prove the whole plan is storable *before* opening the store
+    // for writing, so a bad plan cannot leave half an import behind.
+    let total = plan.entries.len();
+    for (offset, entry) in plan.entries.iter().enumerate() {
+        if let Err(error) = wsecret_core::Entry::new(entry.name.as_bytes(), &entry.secret) {
+            return Err(Failure::Fatal(Error::ImportPlan {
+                index: offset + 1,
+                total,
+                reason: error.to_string(),
+            }));
+        }
+    }
+
+    let mut vault = Vault::open(app, true, true)?;
+    // Upstream `s_get_secret(fd, NULL, 0)`: prove the passphrase opens *this*
+    // store before writing. Without it a typo would insert entries under a key
+    // nothing else in the file uses, which looks like a working import and is not
+    // (the same check `pass` makes).
+    vault.get(app, None, false)?;
+    let mut written = 0usize;
+    let mut replaced = 0usize;
+    let mut existing = 0usize;
+    for entry in &plan.entries {
+        let name = entry.name.as_bytes();
+        if vault.store.exists(&vault.key, name)? {
+            if !overwrite {
+                existing += 1;
+                continue;
+            }
+            vault.replace(name, &entry.secret)?;
+            replaced += 1;
+        } else {
+            vault.insert(name, &entry.secret)?;
+            written += 1;
+        }
+    }
+    let summary = format!(
+        "Imported {written} of {} entries ({replaced} overwritten, {existing} already present).\n",
+        plan.entries.len()
+    );
+    app.out(summary.as_bytes())?;
+    app.out(plan.describe().as_bytes())?;
+    app.out(APPLY_NOTE)?;
+    Ok(0)
+}
+
+/// What a dry run says after the plan.
+const DRY_RUN_NOTE: &[u8] = b"Dry run: nothing was written. Re-run with --apply to import, then delete the .1pux file (it is not encrypted).\n";
+/// What an applied import says last.
+const APPLY_NOTE: &[u8] =
+    b"Delete the .1pux file now: it is a plaintext copy of every secret in it.\n";
+/// The `import` usage block.
+const IMPORT_USAGE: &[u8] = b"Usage: import FILE [--apply] [--overwrite] [--prefix=P] [--no-notes] [--no-usernames] [--no-urls] [--no-fields]\n\nImports a 1Password .1pux export. Without --apply it only prints what it would do.\nEntries are named PREFIX/VAULT/TITLE, plus /username, /notes, /url and one entry per custom field; a one-time password becomes totp32/PREFIX/VAULT/TITLE.\nDocuments and attachments cannot be stored and are reported as skipped.\n";
+
+/// Read the export file, refusing anything implausibly large.
+fn read_export(file: &str) -> Result<wsecret_core::Zeroizing<Vec<u8>>, Failure> {
+    const MAX: u64 = 2 * 1024 * 1024 * 1024;
+    let path = std::path::Path::new(file);
+    let metadata = std::fs::metadata(path).map_err(|source| {
+        Failure::Fatal(Error::Io {
+            what: "reading the export file",
+            source,
+        })
+    })?;
+    if metadata.len() > MAX {
+        return Err(Failure::Fatal(Error::Arguments(
+            "that export file is larger than 2 GiB",
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|source| {
+        Failure::Fatal(Error::Io {
+            what: "reading the export file",
+            source,
+        })
+    })?;
+    Ok(wsecret_core::Zeroizing::new(bytes))
+}
+
 /// `version` — upstream runs an empty `argz`, so only `help` is special.
 fn cmd_version(app: &mut App, argv: &[String]) -> Outcome {
     let argc = argv.len();
@@ -473,7 +638,7 @@ mod tests {
             names,
             vec![
                 "init", "list", "show", "dump", "new", "set", "renew", "update", "pass", "ssh",
-                "version"
+                "import", "version"
             ]
         );
         assert!(!names.contains(&"agent"), "deviation D1 replaces agent");

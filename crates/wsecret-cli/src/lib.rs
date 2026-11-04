@@ -581,6 +581,19 @@ fn unknown_option<'a>(command: &str, sub: Option<&str>, args: &'a [String]) -> O
             ("ssh", Some("load")) => token == "--agent" || token.starts_with("--agent="),
             ("ssh", Some("import")) => token == "--shred" && index == 2,
             ("ssh", Some("export")) => token == "--public-only" && index == 1,
+            // `import FILE [--apply] [--overwrite] [--prefix=P] [--no-*]`: every
+            // one of them is a flag of its own (D28).
+            ("import", _) => {
+                matches!(
+                    token,
+                    "--apply"
+                        | "--overwrite"
+                        | "--no-notes"
+                        | "--no-usernames"
+                        | "--no-urls"
+                        | "--no-fields"
+                ) || token.starts_with("--prefix=")
+            }
             _ => false,
         };
         if !accepted {
@@ -796,7 +809,11 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("  ssh             Manage SSH keys"), "{out}");
-        assert_eq!(out.lines().count(), 11);
+        assert!(
+            out.contains("  import          Import a 1Password"),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 12);
         assert!(harness.stderr().is_empty());
     }
 

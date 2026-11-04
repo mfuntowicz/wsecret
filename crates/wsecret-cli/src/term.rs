@@ -192,7 +192,20 @@ impl RealTerm {
         let newline = console.write("\n").map_err(console_error);
         let line = line?;
         newline?;
-        Ok(line)
+        // REVIEW-R3 / audit W-1 (`DEVIATIONS.md` D30): the console path used to
+        // return the raw device line — CRLF included — so every passphrase and
+        // every typed secret carried "\r\n" into the KDF or into the store.
+        // `validate_line` is the same normalisation the stdin path has always
+        // done; it must run here too.
+        match validate_line(line, max) {
+            Ok(line) => Ok(line),
+            Err(LineError::TooLong) => Err(Failure::Fatal(Error::InputTooLong)),
+            Err(LineError::Invalid) => Err(Failure::Fatal(Error::InvalidInput)),
+            Err(LineError::Eof) => Err(Failure::Abort),
+            Err(LineError::Io(source)) => {
+                Err(Failure::Fatal(Error::io("reading the console", source)))
+            }
+        }
     }
 
     fn stdin_prompt(&mut self, text: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
@@ -650,5 +663,24 @@ mod tests {
         assert!(RealTerm::new(false, false).prompt_is_interactive());
         // `SECRET_NO_CONSOLE` with a pipe (the automation path): not interactive.
         assert!(!RealTerm::new(false, true).prompt_is_interactive());
+    }
+    /// Audit `W-1` / `DEVIATIONS.md` D30: `console_prompt` must run the same line
+    /// validation as the stdin path. The wiring cannot be exercised headlessly
+    /// (it needs a real `CONIN$`), so this is a source-level pin — it failed on
+    /// the old code and it is the guard that caught the reverted fix.
+    #[test]
+    fn w1_console_prompt_validates_the_line_like_the_stdin_path() {
+        let source = include_str!("term.rs");
+        let start = source
+            .find("fn console_prompt")
+            .expect("console_prompt exists");
+        let end = source
+            .find("fn stdin_prompt")
+            .expect("stdin_prompt follows");
+        let body = &source[start..end];
+        assert!(
+            body.contains("validate_line(line, max)"),
+            "console_prompt must normalise the console line (W-1/D30)"
+        );
     }
 }

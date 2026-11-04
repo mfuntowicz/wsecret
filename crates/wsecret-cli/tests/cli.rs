@@ -393,7 +393,7 @@ fn the_command_list_and_help_protocol_match_argz() {
     let bare = run(&store, &[], b"");
     assert_eq!(bare.status.code(), Some(0), "no arguments succeeds");
     let table = stdout(&bare);
-    assert_eq!(table.lines().count(), 11);
+    assert_eq!(table.lines().count(), 12);
     assert!(
         table.starts_with("  init            Initialize secret\n"),
         "{table}"
@@ -882,4 +882,247 @@ fn v_r4_1_the_upstream_help_token_protocol_is_unchanged() {
     // this is the R2-9/R2-3 help path, not the V-R4-1 one.
     let mixed = run(&store, &["show", "--help", "help"], b"");
     assert_eq!(mixed.status.code(), Some(255), "{}", stderr(&mixed));
+}
+
+// ---------------------------------------------------------------------------
+// `import` (DEVIATIONS.md D28)
+// ---------------------------------------------------------------------------
+
+/// A minimal single-member ZIP (stored, no compression) for the import tests.
+fn stored_zip(name: &str, body: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in data {
+            let mut value = crc ^ u32::from(byte);
+            for _ in 0..8 {
+                value = if value & 1 == 1 {
+                    0xedb8_8320 ^ (value >> 1)
+                } else {
+                    value >> 1
+                };
+            }
+            crc = value;
+        }
+        !crc
+    }
+    let crc = crc32(body);
+    let name = name.as_bytes();
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(body);
+    let directory_offset = out.len() as u32;
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name);
+    let directory_size = out.len() as u32 - directory_offset;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&directory_size.to_le_bytes());
+    out.extend_from_slice(&directory_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// A one-item `.1pux` (a login with a username, a password and a TOTP field).
+fn pux_file(dir: &TestDir) -> PathBuf {
+    let data = br#"{"accounts":[{"attrs":{"name":"Wendy"},"vaults":[{"attrs":{"name":"Personal"},
+        "items":[{"uuid":"a","state":"active","categoryUuid":"001",
+        "overview":{"title":"Dropbox","urls":[{"label":"","url":"https://www.dropbox.com/"}]},
+        "details":{"loginFields":[
+            {"value":"wendy@example.com","designation":"username"},
+            {"value":"most-secure-password-ever!","designation":"password"}],
+          "notesPlain":"This is a note.",
+          "sections":[{"title":"Security","fields":[
+            {"title":"one-time password",
+             "value":{"totp":"otpauth://totp/D:wendy?secret=JBSWY3DPEHPK3PXP"}}]}]}}]}]}]}"#;
+    let mut archive = Vec::new();
+    archive.extend_from_slice(&stored_zip("export.data", data));
+    let path = dir.file("account.1pux");
+    std::fs::write(&path, archive).expect("write fixture");
+    path
+}
+
+/// Write a `.1pux` whose `export.data` member is exactly `json`.
+fn pux_file_with(dir: &TestDir, name: &str, json: &[u8]) -> PathBuf {
+    let mut archive = Vec::new();
+    archive.extend_from_slice(&stored_zip("export.data", json));
+    let path = dir.file(name);
+    std::fs::write(&path, archive).expect("write fixture");
+    path
+}
+
+#[test]
+fn import_is_a_dry_run_until_apply_and_never_prints_a_value() {
+    let dir = TestDir::new("import");
+    let store = store_with(&dir, "gmail", "hunter2");
+    let pux = pux_file(&dir);
+    let pux = pux.to_str().expect("utf-8 path");
+
+    let dry = run(&store, &["import", pux], b"pw\n");
+    assert_eq!(dry.status.code(), Some(0), "{}", stderr(&dry));
+    let out = stdout(&dry);
+    assert!(out.contains("Personal/Dropbox\n"), "{out}");
+    assert!(out.contains("totp32/Personal/Dropbox\n"), "{out}");
+    assert!(out.contains("Dry run: nothing was written"), "{out}");
+    // Never a value, never the passphrase prompt: a dry run does not open the store.
+    assert!(!out.contains("most-secure-password-ever!"), "{out}");
+    assert!(!out.contains("JBSWY3DPEHPK3PXP"), "{out}");
+    assert!(!out.contains("Passphrase"), "{out}");
+
+    let apply = run(&store, &["import", pux, "--apply"], b"pw\n");
+    assert_eq!(apply.status.code(), Some(0), "{}", stderr(&apply));
+    assert!(
+        stdout(&apply).contains("Imported 5 of 5 entries"),
+        "{}",
+        stdout(&apply)
+    );
+
+    let list = run(&store, &["list"], b"pw\n");
+    let names = stdout(&list);
+    for expected in [
+        "gmail",
+        "Personal/Dropbox",
+        "Personal/Dropbox/username",
+        "Personal/Dropbox/notes",
+        "Personal/Dropbox/url",
+        "totp32/Personal/Dropbox",
+    ] {
+        assert!(names.lines().any(|line| line == expected), "{names}");
+    }
+
+    // A second run leaves the existing entries alone.
+    let again = run(&store, &["import", pux, "--apply"], b"pw\n");
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert!(
+        stdout(&again).contains("5 already present"),
+        "{}",
+        stdout(&again)
+    );
+
+    // The imported password really is the one from the export.
+    let show = run(&store, &["show", "Personal/Dropbox"], b"pw\n");
+    assert_eq!(stdout(&show).trim_end(), "most-secure-password-ever!");
+}
+
+/// Audit R5 CS-1: `DELETED:` is `wsecret-core`'s own tombstone prefix, and
+/// `Store::insert` reuses the first such slot — so an entry an import created under
+/// that name would be silently destroyed by the next write (or would destroy
+/// another entry). The store format does not change: the import refuses the name
+/// and reports it as skipped.
+#[test]
+fn cs1_an_import_never_creates_a_tombstone_name() {
+    let dir = TestDir::new("import-deleted");
+    let store = store_with(&dir, "gmail", "hunter2");
+    let json = br#"{"accounts":[{"vaults":[
+        {"attrs":{"name":"DELETED:Personal"},"items":[
+          {"uuid":"a","state":"active","overview":{"title":"Bank"},
+           "details":{"loginFields":[{"value":"hunter3","designation":"password"}]}}]},
+        {"attrs":{"name":"Personal"},"items":[
+          {"uuid":"b","state":"active","overview":{"title":"Kept"},
+           "details":{"loginFields":[{"value":"hunter4","designation":"password"}]}}]}
+    ]}]}"#;
+    let pux = pux_file_with(&dir, "tombstone.1pux", json);
+    let pux = pux.to_str().expect("utf-8 path");
+
+    // The dry run creates nothing, names no tombstone, and says why it skipped.
+    let dry = run(
+        &store,
+        &["import", pux],
+        b"pw
+",
+    );
+    assert_eq!(dry.status.code(), Some(0), "{}", stderr(&dry));
+    let out = stdout(&dry);
+    assert!(
+        out.contains("skipped DELETED:Personal / Bank / password: the name starts with DELETED:"),
+        "{out}"
+    );
+    assert!(
+        !out.lines().any(|line| line.starts_with("DELETED:")),
+        "a tombstone name was planned: {out}"
+    );
+    assert!(
+        out.contains(
+            "Personal/Kept
+"
+        ),
+        "{out}"
+    );
+
+    let apply = run(
+        &store,
+        &["import", pux, "--apply"],
+        b"pw
+",
+    );
+    assert_eq!(apply.status.code(), Some(0), "{}", stderr(&apply));
+    assert!(
+        stdout(&apply).contains("Imported 1 of 1 entries"),
+        "{}",
+        stdout(&apply)
+    );
+
+    // The CS-1 failure mode: one later write reuses the tombstone slot. The imported
+    // entry must still be listed afterwards (and was never a tombstone itself).
+    let set = run(
+        &store,
+        &["set", "later"],
+        b"pw
+x",
+    );
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    let names = stdout(&run(
+        &store,
+        &["list"],
+        b"pw
+",
+    ));
+    assert!(names.lines().any(|line| line == "Personal/Kept"), "{names}");
+    assert!(names.lines().any(|line| line == "later"), "{names}");
+    assert!(!names.contains("DELETED:"), "{names}");
+}
+
+#[test]
+fn import_refuses_a_file_that_is_not_a_1pux() {
+    let dir = TestDir::new("import-bad");
+    let store = store_with(&dir, "gmail", "hunter2");
+    let junk = dir.file("junk.1pux");
+    std::fs::write(&junk, b"not a zip").expect("write junk");
+    let junk = junk.to_str().expect("utf-8 path");
+    let output = run(&store, &["import", junk], b"hunter2\n");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Fatal: not a ZIP archive"),
+        "{}",
+        stderr(&output)
+    );
 }

@@ -103,6 +103,18 @@ pub enum Error {
         /// The path that was tried.
         path: String,
     },
+    /// A 1Password export that could not be imported (`DEVIATIONS.md` D28).
+    Import(wsecret_import::pux::Error),
+    /// The import plan cannot be stored as-is (audit R5 `IP-1`): reported before
+    /// anything is written, never as a partial import.
+    ImportPlan {
+        /// 1-based position of the offending entry in the plan.
+        index: usize,
+        /// How many entries the plan holds.
+        total: usize,
+        /// Why the store would refuse it.
+        reason: String,
+    },
     /// A stored SSH key entry does not decode to the agent wire form.
     StoredKey(&'static str),
     /// The named secret exists but is not an SSH key.
@@ -135,6 +147,15 @@ impl fmt::Display for Error {
             ),
             Error::Core(error) => error.fmt(f),
             Error::Ssh(error) => error.fmt(f),
+            Error::Import(error) => error.fmt(f),
+            Error::ImportPlan {
+                index,
+                total,
+                reason,
+            } => write!(
+                f,
+                "the import plan is not storable (entry {index} of {total}: {reason}); nothing was                  written"
+            ),
             Error::Io { what, source } => write!(f, "{what}: {source}"),
             Error::ConsoleBusy => f.write_str(
                 "another wsecret prompt is holding the console; wait for it to finish and retry",
