@@ -6,8 +6,13 @@
 //! # Why hand-written decls
 //! `libhydrogen-sys` requires bindgen (and therefore libclang) at build time.
 //! We instead vendor the upstream C and declare the few symbols we use.
-//! **Prototypes are a known trap** and are checked in `tests/signatures.rs`
-//! against the real header, and by the round-trip/determinism tests below:
+//! **Prototypes are a known trap**, so they are pinned twice by
+//! `tests/signatures.rs` (SECURITY-AUDIT-R5 **CS-8**, which found this crate promising
+//! that file while not having it): each declaration here is coerced, at compile time,
+//! to the `unsafe extern "C" fn(..)` type its C prototype dictates, and the vendored
+//! `hydrogen.h` is matched against those prototypes at run time — plus the round-trip/
+//! determinism tests below. The ABI facts the declarations rest on are asserted there
+//! too:
 //!
 //! | symbol | returns |
 //! |---|---|
@@ -33,11 +38,19 @@ pub const PWHASH_MASTERKEYBYTES: usize = 32;
 pub const PWHASH_CONTEXTBYTES: usize = 8;
 
 extern "C" {
-    fn hydro_init() -> i32;
-    fn hydro_memzero(pnt: *mut c_void, len: usize);
-    fn hydro_equal(b1: *const c_void, b2: *const c_void, len: usize) -> bool;
-    fn hydro_random_buf(out: *mut c_void, out_len: usize);
-    fn hydro_secretbox_encrypt(
+    /// `int hydro_init(void)` — `hydrogen.h:44`.
+    pub fn hydro_init() -> i32;
+    /// `void hydro_memzero(void *pnt, size_t len)` — `hydrogen.h:306`.
+    pub fn hydro_memzero(pnt: *mut c_void, len: usize);
+    /// `bool hydro_equal(const void *b1, const void *b2, size_t len)` — `hydrogen.h:310`.
+    ///
+    /// Returns exactly 0/1 (`impl/core.h:124`), which is why `bool` is the correct
+    /// return type here; `tests/signatures.rs` checks it.
+    pub fn hydro_equal(b1: *const c_void, b2: *const c_void, len: usize) -> bool;
+    /// `void hydro_random_buf(void *out, size_t out_len)` — `hydrogen.h:54`.
+    pub fn hydro_random_buf(out: *mut c_void, out_len: usize);
+    /// `int hydro_secretbox_encrypt(..)` — `hydrogen.h:99`; 0 on success.
+    pub fn hydro_secretbox_encrypt(
         c: *mut u8,
         m: *const c_void,
         mlen: usize,
@@ -45,7 +58,9 @@ extern "C" {
         ctx: *const c_char,
         key: *const u8,
     ) -> i32;
-    fn hydro_secretbox_decrypt(
+    /// `int hydro_secretbox_decrypt(..)` — `hydrogen.h:103`; 0 on success, -1 on a
+    /// MAC failure or a short ciphertext.
+    pub fn hydro_secretbox_decrypt(
         m: *mut c_void,
         c: *const u8,
         clen: usize,
@@ -53,7 +68,8 @@ extern "C" {
         ctx: *const c_char,
         key: *const u8,
     ) -> i32;
-    fn hydro_pwhash_deterministic(
+    /// `int hydro_pwhash_deterministic(..)` — `hydrogen.h:276`; 0 on success.
+    pub fn hydro_pwhash_deterministic(
         h: *mut u8,
         h_len: usize,
         passwd: *const c_char,
@@ -64,6 +80,21 @@ extern "C" {
         memlimit: usize,
         threads: u8,
     ) -> i32;
+}
+
+/// The raw declarations, exposed so `tests/signatures.rs` can check them.
+///
+/// **Not an API.** Nothing outside this crate's own tests may call these: the safe
+/// wrappers below are the only intended entry points, and this module exists so the
+/// prototype check the crate docs promise is a test that really compiles against the
+/// declarations (`SECURITY-AUDIT-R5` **CS-8**: the docs claimed `tests/signatures.rs`
+/// and no such file existed).
+#[doc(hidden)]
+pub mod ffi {
+    pub use super::{
+        hydro_equal, hydro_init, hydro_memzero, hydro_pwhash_deterministic, hydro_random_buf,
+        hydro_secretbox_decrypt, hydro_secretbox_encrypt,
+    };
 }
 
 /// Initialise the library (CSPRNG state, ratchet). Call once per process.
