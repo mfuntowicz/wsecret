@@ -83,6 +83,14 @@ pub enum Error {
     },
     /// The default store path could not be determined from the environment.
     NoStorePath,
+    /// The write reached the store file, but the durability barrier
+    /// (`FlushFileBuffers`) failed (SECURITY-R5 CS-2).
+    ///
+    /// The bytes are in the file; what is missing is the guarantee that they
+    /// survive a power loss. Reported instead of returning success, because a
+    /// caller that prints "saved" here would promise durability the kernel did not
+    /// grant.
+    SyncFailed(io::Error),
     /// A base32 character outside `A-Z`, `2-7` (and not a terminator) was found.
     InvalidBase32,
     /// A base32 TOTP secret decodes to more than 63 bytes.
@@ -143,6 +151,11 @@ impl fmt::Display for Error {
             }
             Error::InvalidBase32 => f.write_str("Invalid base32 character"),
             Error::TotpTooBig => f.write_str("TOTP too big"),
+            Error::SyncFailed(error) => write!(
+                f,
+                "the write reached the store but could not be flushed to disk, so a power loss \
+                 may still lose it: {error}"
+            ),
         }
     }
 }
@@ -151,6 +164,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
+            Error::SyncFailed(e) => Some(e),
             _ => None,
         }
     }

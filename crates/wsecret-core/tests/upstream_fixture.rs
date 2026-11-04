@@ -117,7 +117,15 @@ fn r1_3_c_written_store_reproduces_the_derived_behaviours() {
     let code = totp::code_for_key(b"totp32/github", secret.secret(), 59)
         .unwrap()
         .expect("the C binary printed a code for this entry");
-    assert_eq!(totp::format_code(code).len(), 6);
+    // SECURITY-R5 CS-7: `format_code(code).len() == 6` passed for *any* six digits
+    // (a TOTP returning 0 included). This is the value the C binary printed at
+    // t = 59 s for *this* seed: RFC 6238's dynamic truncation of HMAC-SHA1 over
+    // T = 59/30 = 1 with the key this entry decodes to (`Hello!` + the four bytes
+    // asserted above) is `996554`. (The audit's suggested pin, `287082`, is RFC
+    // 6238's vector for the ASCII seed `12345678901234567890` — a different key;
+    // `totp.rs` still pins it, correctly, against `RFC_SECRET`.)
+    assert_eq!(code, 996_554);
+    assert_eq!(totp::format_code(code), "996554");
     // A name without `totp`/`totp32` is printed verbatim, not as a code.
     assert_eq!(totp::code_for_key(b"gmail", b"hunter2", 59).unwrap(), None);
 }

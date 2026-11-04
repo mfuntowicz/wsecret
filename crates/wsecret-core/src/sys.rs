@@ -403,6 +403,26 @@ mod imp {
         hydrogen_sys::memzero(bytes);
     }
 
+    /// Wipe a `u32` buffer (the SHA-1 working words of the TOTP code path) with the
+    /// same volatile write loop as [`hydrogen_sys::memzero`].
+    ///
+    /// SECURITY-R5 CS-3: `sha1`/`compress` keep the padded TOTP seed in `u32`
+    /// words, and an elidable `= 0` loop is exactly how that copy survived the
+    /// R1 L-03 fix. Live in `sys` because it is the one module allowed to view a
+    /// `&mut [u32]` as bytes.
+    pub(crate) fn memzero_u32(buffer: &mut [u32]) {
+        // SAFETY: `&mut [u32]` is a contiguous, exclusive, 4-byte-aligned region of
+        // `4 * len` bytes, so viewing it as `&mut [u8]` of that exact length is
+        // valid; `memzero` only writes zero bytes, which encode the valid `u32` 0.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                buffer.as_mut_ptr().cast::<u8>(),
+                core::mem::size_of_val(buffer),
+            )
+        };
+        hydrogen_sys::memzero(bytes);
+    }
+
     /// Held for as long as the byte range must stay locked.
     pub(crate) struct RangeLock<'a> {
         file: &'a File,
@@ -511,11 +531,20 @@ mod imp {
             *value = 0;
         }
     }
+
+    /// Wipe a `u32` buffer of the SHA-1 path (SECURITY-R5 CS-3). No `unsafe` here:
+    /// the crate root forbids it on this target, so the plain loop is the only
+    /// option (and it is the one the released target does not use).
+    pub(crate) fn memzero_u32(buffer: &mut [u32]) {
+        for value in buffer.iter_mut() {
+            *value = 0;
+        }
+    }
 }
 
 #[cfg(all(windows, test))]
 pub(crate) use imp::dacl_sddl;
-pub(crate) use imp::{create_new, lock_range, memzero_u16, open_read, open_rw};
+pub(crate) use imp::{create_new, lock_range, memzero_u16, memzero_u32, open_read, open_rw};
 
 #[cfg(test)]
 mod tests {

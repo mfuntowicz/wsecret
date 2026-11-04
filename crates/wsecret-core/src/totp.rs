@@ -175,8 +175,12 @@ pub fn format_code(code: u32) -> String {
 /// does); longer keys are truncated, which upstream never does because it refuses
 /// them before this point.
 fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    let mut inner_key = [0u8; 64];
-    let mut outer_key = [0u8; 64];
+    // SECURITY-R5 CS-3: the two padded keys are two verbatim copies of the TOTP
+    // seed, and the inner hash is key-derived. All three live in `Zeroizing`
+    // buffers so the wipe happens on every return path (the R1 L-03 fix wiped the
+    // keys by hand but nothing else).
+    let mut inner_key = Zeroizing::new([0u8; 64]);
+    let mut outer_key = Zeroizing::new([0u8; 64]);
     let n = key.len().min(64);
     inner_key[..n].copy_from_slice(&key[..n]);
     outer_key[..n].copy_from_slice(&key[..n]);
@@ -186,56 +190,59 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     }
 
     let mut inner = Zeroizing::new(Vec::with_capacity(64 + msg.len()));
-    inner.extend_from_slice(&inner_key);
+    inner.extend_from_slice(&inner_key[..]);
     inner.extend_from_slice(msg);
-    let inner_hash = sha1(&inner);
+    let inner_hash = Zeroizing::new(sha1(&inner));
 
     let mut outer = Zeroizing::new(Vec::with_capacity(84));
-    outer.extend_from_slice(&outer_key);
-    outer.extend_from_slice(&inner_hash);
-    let digest = sha1(&outer);
-    // The padded keys are stack copies of the TOTP seed (SECURITY-R1 L-03).
-    hydrogen_sys::memzero(&mut inner_key);
-    hydrogen_sys::memzero(&mut outer_key);
-    digest
+    outer.extend_from_slice(&outer_key[..]);
+    outer.extend_from_slice(&inner_hash[..]);
+    sha1(&outer)
 }
 
 /// SHA-1 (FIPS 180-1), ported from upstream `s_sha1`.
+///
+/// SECURITY-R5 CS-3: the working state, the padded tail block and the digest are
+/// copies of (or derived from) the padded key, so they are `Zeroizing` and are
+/// wiped when this returns. Only the returned digest survives, and its caller
+/// (`hmac_sha1`) keeps it in a `Zeroizing` buffer too.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut state: [u32; 5] = [
+    let mut state: Zeroizing<[u32; 5]> = Zeroizing::new([
         0x6745_2301,
         0xEFCD_AB89,
         0x98BA_DCFE,
         0x1032_5476,
         0xC3D2_E1F0,
-    ];
+    ]);
 
-    let mut chunks = data.chunks_exact(64);
-    for block in &mut chunks {
+    let (blocks, rest) = data.as_chunks::<64>();
+    for block in blocks {
         compress(block, &mut state);
     }
 
-    let rest = chunks.remainder();
-    let mut tail = [0u8; 64];
+    let mut tail = Zeroizing::new([0u8; 64]);
     tail[..rest.len()].copy_from_slice(rest);
     tail[rest.len()] = 0x80;
     if rest.len() + 1 > 56 {
-        compress(&tail, &mut state);
-        tail = [0u8; 64];
+        compress(&tail[..], &mut state);
+        tail = Zeroizing::new([0u8; 64]);
     }
     let bits = (data.len() as u64).wrapping_mul(8);
     tail[56..64].copy_from_slice(&bits.to_be_bytes());
-    compress(&tail, &mut state);
+    compress(&tail[..], &mut state);
 
-    let mut digest = [0u8; 20];
+    let mut digest = Zeroizing::new([0u8; 20]);
     for (i, word) in state.iter().enumerate() {
         digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
-    digest
+    *digest
 }
 
 fn compress(block: &[u8], state: &mut [u32; 5]) {
-    let mut w = [0u32; 80];
+    // SECURITY-R5 CS-3: `w[0..16]` is the padded block itself (i.e. the TOTP seed
+    // for the inner hash) and the rest of the schedule is derived from it, so the
+    // schedule is wiped on the way out instead of being left on the stack.
+    let mut w = Zeroizing::new([0u32; 80]);
     for i in 0..16 {
         w[i] = u32::from_be_bytes([
             block[i * 4],
@@ -525,6 +532,58 @@ mod tests {
         assert!(code_for_key(b"x/totp32", b"not-base32!", t).is_err());
         // A raw secret longer than 64 bytes is "print nothing", not an error.
         assert_eq!(code_for_key(b"x/totp", &[1u8; 65], t).unwrap(), None);
+    }
+
+    /// SECURITY-R5 CS-3: the padded key, the SHA-1 working state, the padded tail
+    /// block and the schedule all hold copies of the TOTP seed. They are stack
+    /// copies, so a test cannot address them — the behavioural half is the RFC
+    /// vectors above (a wipe that changed the arithmetic would fail them), and the
+    /// structural half is this pin on the source: those four buffers must be
+    /// `Zeroizing`, and a bare `[u32; 80]`/`[u8; 64]` must not come back.
+    #[test]
+    fn cs3_the_seed_lives_only_in_zeroizing_working_buffers() {
+        const SOURCE: &str = include_str!("totp.rs");
+        // The fragments are assembled at run time so this test's own text cannot
+        // satisfy (or trip) the scan.
+        let wrapped = ["let mut ", "Zeroizing::new(["];
+        for needed in [
+            ["inner_key = ", "Zeroizing::new([0u8; 64]);"],
+            ["outer_key = ", "Zeroizing::new([0u8; 64]);"],
+            ["state: Zeroizing<[u32; 5]> = ", "Zeroizing::new(["],
+            ["tail = ", "Zeroizing::new([0u8; 64]);"],
+            ["digest = ", "Zeroizing::new([0u8; 20]);"],
+            ["w = ", "Zeroizing::new([0u32; 80]);"],
+        ] {
+            let needle = format!("{}{}{}", wrapped[0], needed[0], needed[1]);
+            assert!(
+                SOURCE.contains(&needle),
+                "the SHA-1/HMAC working buffer must stay wiped: {needle}"
+            );
+        }
+        // The three R1 L-03-era shapes: none of them may come back.
+        for forbidden in [
+            ["let mut w", " = [0u32;"],
+            ["let mut state", ": [u32; 5] = ["],
+            ["let mut inner_key", " = [0u8; 64];"],
+        ] {
+            let needle = format!("{}{}", forbidden[0], forbidden[1]);
+            assert!(
+                !SOURCE.contains(&needle),
+                "a bare stack buffer would survive the call: {needle}"
+            );
+        }
+
+        // …and the zeroization changes no arithmetic: RFC 6238's t = 59 row, the
+        // RFC 2202 "Hi There" HMAC and the FIPS vector for "abc" stay byte-exact.
+        assert_eq!(totp_at(RFC_SECRET, 59, 6), Some(287_082));
+        assert_eq!(
+            hex(&hmac_sha1(&[0x0b; 20], b"Hi There")),
+            "b617318655057264e28bc0b6fb378c8ef146be00"
+        );
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
     }
 
     #[test]

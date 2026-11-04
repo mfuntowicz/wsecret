@@ -13,6 +13,9 @@
 //!   path including errors.
 //! * Scanning reuses exactly one 512-byte stack buffer; nothing is allocated per
 //!   scanned entry.
+//! * Every write is followed by a durability barrier (`sync_all`, i.e.
+//!   `FlushFileBuffers`) **before** the call reports success — SECURITY-R5 CS-2.
+//!   See [`Syncer`] for what the format still cannot promise.
 //!
 //! # Deletion
 //!
@@ -140,14 +143,76 @@ pub struct Store {
     path: PathBuf,
     header: Header,
     writable: bool,
+    /// The durability barrier taken after every write (SECURITY-R5 CS-2).
+    syncer: Box<dyn Syncer + Send + Sync>,
+}
+
+/// Which write a durability barrier follows (SECURITY-R5 CS-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPoint {
+    /// The 512-byte header block `Store::create` writes.
+    Header,
+    /// One 512-byte entry block (`insert`/`replace`/`remove`).
+    Block,
+}
+
+/// The durability barrier a store takes after a write.
+///
+/// A trait rather than a bare `File::sync_all()` call so the barrier is a
+/// **testable seam**: no portable test can make a real `FlushFileBuffers` fail or
+/// observe that it ran, and "the write is durable" is exactly the property that
+/// must not rot silently. The tests substitute a recorder for [`FlushToDisk`].
+///
+/// What it cannot fix, stated plainly: the format has no journal, so
+/// `replace`/`replace_at`/`remove` overwrite the old block **in place**. A power
+/// loss in the middle of such a write destroys the old entry and leaves a torn
+/// block that every scan skips by design (`docs/DEVIATIONS.md` D12). Syncing
+/// after the write makes the *new* bytes durable; it cannot make the overwrite
+/// atomic. Only a new append (a growing store) is fully protected: the header and
+/// every appended block are on the disk before the caller is told they are
+/// stored.
+trait Syncer: fmt::Debug {
+    /// Flush `file` to stable storage. Called while the target block is locked.
+    fn sync(&self, file: &File, point: SyncPoint) -> io::Result<()>;
+}
+
+/// The real barrier: `FlushFileBuffers` (`std::fs::File::sync_all`).
+#[derive(Debug, Clone, Copy, Default)]
+struct FlushToDisk;
+
+impl Syncer for FlushToDisk {
+    fn sync(&self, file: &File, _point: SyncPoint) -> io::Result<()> {
+        file.sync_all()
+    }
+}
+
+/// Map a barrier failure to the error the caller sees.
+///
+/// The block *was* written; what failed is the flush. Reporting it as a plain
+/// `Io` error would read as "nothing was saved", which is a lie in the other
+/// direction, so it gets its own variant with its own wording.
+fn durable(syncer: &(dyn Syncer + Send + Sync), file: &File, point: SyncPoint) -> Result<()> {
+    syncer.sync(file, point).map_err(Error::SyncFailed)
 }
 
 impl Store {
     /// Create a new store (upstream `init`): fails if the file already exists.
     ///
     /// The master key is 32 random bytes written in plaintext, and `opslimit` is
-    /// stored as a little-endian `u64`.
+    /// stored as a little-endian `u64`. The header is flushed before this returns
+    /// (SECURITY-R5 CS-2): a store that is gone after a power loss but was reported
+    /// as created is worse than a refusal, so a failed write or flush deletes the
+    /// file again instead of leaving a 0-byte or half-written store behind.
     pub fn create(path: impl AsRef<Path>, opslimit: u64) -> Result<Self> {
+        Self::create_with_syncer(path, opslimit, Box::new(FlushToDisk))
+    }
+
+    /// [`Store::create`] with an explicit durability barrier (the CS-2 test seam).
+    fn create_with_syncer(
+        path: impl AsRef<Path>,
+        opslimit: u64,
+        syncer: Box<dyn Syncer + Send + Sync>,
+    ) -> Result<Self> {
         crate::init();
         if opslimit < format::MIN_OPSLIMIT {
             return Err(Error::OpslimitTooSmall(format::MIN_OPSLIMIT));
@@ -166,12 +231,25 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Error::StoreExists),
             Err(e) => return Err(Error::Io(e)),
         };
-        file.write_all(&block[..])?;
+        // SECURITY-R5 CS-2: write **and** flush, then decide. On either failure the
+        // file we just created is removed, because a 0-byte (or torn) store makes
+        // the next `init` say "already exists" and the next `open` say
+        // "truncated", with no way back that the user could have caused.
+        let written = file
+            .write_all(&block[..])
+            .map_err(Error::Io)
+            .and_then(|()| durable(&*syncer, &file, SyncPoint::Header));
+        if let Err(error) = written {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
         Ok(Store {
             file,
             path,
             header,
             writable: true,
+            syncer,
         })
     }
 
@@ -220,6 +298,7 @@ impl Store {
             path: path.to_path_buf(),
             header,
             writable,
+            syncer: Box::new(FlushToDisk),
         })
     }
 
@@ -385,6 +464,44 @@ impl Store {
         self.write_entry_at(key, offset, &entry)
     }
 
+    /// Derive the store key, accepting the pre-D30 passphrase form.
+    ///
+    /// Builds before `DEVIATIONS.md` D30 handed the console line back verbatim, so
+    /// a store written from an interactive prompt is keyed by `passphrase +
+    /// "\r\n"`. Try the clean form first; if it decrypts nothing, try the legacy
+    /// one and report which worked, so the caller can warn the user.
+    pub fn unlock_legacy_aware(&self, passphrase: &[u8]) -> Result<(StoreKey, bool)> {
+        let key = self.unlock(passphrase);
+        // An empty store cannot tell the two forms apart; keep the clean one.
+        if self.block_count()? <= 1 {
+            return Ok((key, false));
+        }
+        if self.scan_report(&key)?.entries > 0 {
+            return Ok((key, false));
+        }
+        if passphrase.ends_with(b"\r\n") {
+            return Ok((key, false));
+        }
+        let mut legacy = Zeroizing::new(passphrase.to_vec());
+        legacy.extend_from_slice(b"\r\n");
+        let legacy_key = self.unlock(&legacy);
+        if self.scan_report(&legacy_key)?.entries > 0 {
+            return Ok((legacy_key, true));
+        }
+        Ok((key, false))
+    }
+
+    /// How many 512-byte blocks the file holds, header included.
+    ///
+    /// This is the one piece of "how big is this store" a *wrong* passphrase can
+    /// still answer, which is what makes the difference between "empty store" and
+    /// "your passphrase does not open these entries" diagnosable
+    /// (`crates/wsecret-app/src/vault.rs`).
+    pub fn block_count(&self) -> Result<u64> {
+        let bytes = self.file.metadata()?.len();
+        Ok(bytes / BLOCK as u64)
+    }
+
     /// Number of decryptable entries (deleted slots included).
     pub fn count(&self, key: &StoreKey) -> Result<usize> {
         Ok(self.scan_report(key)?.entries)
@@ -427,7 +544,8 @@ impl Store {
     }
 
     /// Encrypt and write one 512-byte block, under a byte-range lock covering
-    /// exactly that block.
+    /// exactly that block, and flush it before reporting success
+    /// (SECURITY-R5 CS-2).
     fn write_entry_at(&mut self, key: &StoreKey, offset: u64, entry: &Entry) -> Result<()> {
         let plain = entry.encode()?;
         let cipher = hydrogen_sys::secretbox_encrypt(
@@ -449,7 +567,12 @@ impl Store {
         let mut file = file;
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(&cipher)?;
-        Ok(())
+        // SECURITY-R5 CS-2: "saved" must mean "on the disk". A crash between the
+        // write and the flush can leave neither the old nor the new block readable
+        // (a torn block is skipped by `walk`), so the flush happens here, while the
+        // block is still locked, and a failure is reported to the caller instead of
+        // returning success.
+        durable(&*self.syncer, file, SyncPoint::Block)
     }
 
     /// One linear scan: the first `DELETED:` slot and, if requested, the entry
@@ -617,6 +740,36 @@ mod tests {
         master
     }
 
+    #[test]
+    fn a_legacy_crlf_store_still_opens_with_the_clean_passphrase() {
+        // DEVIATIONS.md D30: a store written by an interactive console prompt
+        // before the fix is keyed by `passphrase + "\r\n"`.
+        let dir = TestDir::new("legacy-passphrase");
+        let path = dir.file("store");
+        let mut store = Store::create(&path, OPS).unwrap();
+        let mut legacy = Zeroizing::new(b"hunter2".to_vec());
+        legacy.extend_from_slice(b"\r\n");
+        let legacy_key = store.unlock(&legacy);
+        store
+            .insert(&legacy_key, &Entry::new(b"gmail", b"hunter2").unwrap())
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let (key, used_legacy) = store.unlock_legacy_aware(b"hunter2").unwrap();
+        assert!(used_legacy, "the legacy form is what opens this store");
+        assert_eq!(store.count(&key).unwrap(), 1);
+
+        // An already-suffixed passphrase is never suffixed twice.
+        let (_, used_legacy) = store.unlock_legacy_aware(&legacy).unwrap();
+        assert!(!used_legacy);
+
+        // A genuinely wrong passphrase stays wrong.
+        let (key, used_legacy) = store.unlock_legacy_aware(b"wrong").unwrap();
+        assert!(!used_legacy);
+        assert_eq!(store.count(&key).unwrap(), 0);
+    }
+
     /// Build a store file by hand, exactly as the C implementation lays it out:
     /// header block, then one encrypted 512-byte block per entry.
     fn write_fixture(path: &Path, header: &Header, entries: &[(&[u8], &[u8])]) -> StoreKey {
@@ -637,6 +790,159 @@ mod tests {
         }
         file.flush().unwrap();
         key
+    }
+
+    /// A durability barrier that records the calls and can be told to fail
+    /// (SECURITY-R5 CS-2's test seam).
+    #[derive(Debug, Clone)]
+    struct RecordingSyncer {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<SyncPoint>>>,
+        /// Fail the `n`th call (1-based); `None` never fails.
+        fail_at: Option<usize>,
+    }
+
+    impl RecordingSyncer {
+        fn new() -> RecordingSyncer {
+            RecordingSyncer {
+                seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_at: None,
+            }
+        }
+
+        fn failing_at(call: usize) -> RecordingSyncer {
+            RecordingSyncer {
+                seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_at: Some(call),
+            }
+        }
+
+        fn points(&self) -> Vec<SyncPoint> {
+            self.seen
+                .lock()
+                .map(|seen| seen.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Syncer for RecordingSyncer {
+        fn sync(&self, file: &File, point: SyncPoint) -> io::Result<()> {
+            let call = {
+                let mut seen = match self.seen.lock() {
+                    Ok(seen) => seen,
+                    Err(poison) => poison.into_inner(),
+                };
+                seen.push(point);
+                seen.len()
+            };
+            if self.fail_at == Some(call) {
+                return Err(io::Error::other("injected flush failure"));
+            }
+            file.sync_all()
+        }
+    }
+
+    /// SECURITY-R5 CS-2: every write is followed by a durability barrier, and the
+    /// barrier is the *last* thing before success is reported — the header of a
+    /// fresh store and every appended/rewritten block alike.
+    #[test]
+    fn cs2_the_header_and_every_block_are_flushed() {
+        let dir = TestDir::new("cs2-flush");
+        let path = dir.file("store");
+        let syncer = RecordingSyncer::new();
+        let mut store =
+            Store::create_with_syncer(&path, OPS, Box::new(syncer.clone())).expect("create");
+        assert_eq!(
+            syncer.points(),
+            vec![SyncPoint::Header],
+            "the header must be on the disk before `init` reports success"
+        );
+
+        let key = store.unlock(PASS);
+        // Append (growing store), append again, then an in-place overwrite.
+        store
+            .insert(&key, &Entry::new(b"one", b"1").unwrap())
+            .unwrap();
+        store
+            .insert(&key, &Entry::new(b"two", b"2").unwrap())
+            .unwrap();
+        store
+            .replace(&key, &Entry::new(b"two", b"22").unwrap())
+            .unwrap();
+        // …and a tombstone (which is an in-place overwrite of the same block).
+        store.remove(&key, b"one").unwrap();
+        assert_eq!(
+            syncer.points(),
+            vec![
+                SyncPoint::Header,
+                SyncPoint::Block,
+                SyncPoint::Block,
+                SyncPoint::Block,
+                SyncPoint::Block,
+            ],
+            "one barrier per write, none skipped"
+        );
+
+        // The data is what the flush covered: read it back through a fresh handle.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.require(&key, b"two").unwrap().secret(), b"22");
+        assert_eq!(
+            store.count(&key).unwrap(),
+            2,
+            "the tombstone is still an entry"
+        );
+    }
+
+    /// SECURITY-R5 CS-2: a failed flush is *reported*, never swallowed. The block
+    /// was written; what is missing is durability, and the caller must be able to
+    /// say so instead of exiting 0.
+    #[test]
+    fn cs2_a_failed_flush_is_reported_and_the_entry_is_still_there() {
+        let dir = TestDir::new("cs2-flush-fail");
+        let path = dir.file("store");
+        // The header flush is call 1, so failing call 2 is the first entry write.
+        let syncer = RecordingSyncer::failing_at(2);
+        let mut store =
+            Store::create_with_syncer(&path, OPS, Box::new(syncer.clone())).expect("create");
+        let key = store.unlock(PASS);
+        let error = store
+            .insert(&key, &Entry::new(b"gmail", b"hunter2").unwrap())
+            .expect_err("a failed flush must not report success");
+        assert!(
+            matches!(error, Error::SyncFailed(_)),
+            "a flush failure has its own wording, not a plain i/o error: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("flushed"), "{text}");
+        assert!(text.contains("power loss"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        // The bytes did reach the file, so the entry is readable: the error says
+        // "not durable", not "not written".
+        assert_eq!(store.require(&key, b"gmail").unwrap().secret(), b"hunter2");
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.count(&key).unwrap(), 1);
+    }
+
+    /// SECURITY-R5 CS-2: `init` that cannot flush its header leaves **no** store
+    /// behind. Before this fix a failed header write left a 0-byte file that the
+    /// next `init` called "already exists" and the next `open` called "truncated".
+    #[test]
+    fn cs2_a_store_whose_header_cannot_be_flushed_is_not_left_behind() {
+        let dir = TestDir::new("cs2-header-fail");
+        let path = dir.file("store");
+        let syncer = RecordingSyncer::failing_at(1);
+        let error = Store::create_with_syncer(&path, OPS, Box::new(syncer.clone()))
+            .expect_err("a header that cannot be flushed is a failed init");
+        assert!(matches!(error, Error::SyncFailed(_)), "got {error:?}");
+        assert_eq!(syncer.points(), vec![SyncPoint::Header]);
+        assert!(
+            !path.exists(),
+            "the half-created store must be removed again"
+        );
+        // …so a retry is a clean create, not "already exists".
+        let store = Store::create(&path, OPS).expect("retry");
+        drop(store);
     }
 
     #[test]
@@ -713,14 +1019,25 @@ mod tests {
     /// `opslimit = 2^64-1` used to hang every unlock for ~10^11 years. The
     /// *parser* now accepts it (parity), so the guard is the caller's policy
     /// ceiling — which must be a typed error, immediately.
+    ///
+    /// SECURITY-R5 CS-7: each row now names the **exact** variant it must produce.
+    /// `OpslimitTooBig(_) | OpslimitTooSmall(_)` let the `opslimit = 0` row pass on
+    /// the wrong error, i.e. the test could not tell the floor from the ceiling.
     #[test]
     fn sec_r1_h01_open_rejects_a_hostile_opslimit_instead_of_hanging() {
+        // The floor (0 and 1) is refused by the parser, the ceiling by the caller's
+        // policy limit; both must be the *typed* error, never a derivation.
+        #[derive(Clone, Copy, Debug)]
+        enum Refusal {
+            Floor,
+            Ceiling,
+        }
         let dir = TestDir::new("hostile-opslimit");
-        for (tag, opslimit) in [
-            ("max", u64::MAX),
-            ("zero", 0u64),
-            ("one", 1u64),
-            ("above", format::DEFAULT_MAX_OPSLIMIT + 1),
+        for (tag, opslimit, refusal) in [
+            ("max", u64::MAX, Refusal::Ceiling),
+            ("zero", 0u64, Refusal::Floor),
+            ("one", 1u64, Refusal::Floor),
+            ("above", format::DEFAULT_MAX_OPSLIMIT + 1, Refusal::Ceiling),
         ] {
             let path = dir.file(tag);
             let mut block = Header::new(master_00_1f(), format::DEFAULT_OPSLIMIT).to_block();
@@ -731,10 +1048,20 @@ mod tests {
             let started = Instant::now();
             let error =
                 Store::open_with_limit(&path, Some(format::DEFAULT_MAX_OPSLIMIT)).unwrap_err();
-            assert!(
-                matches!(error, Error::OpslimitTooBig(_) | Error::OpslimitTooSmall(_)),
-                "opslimit {opslimit}: got {error:?}"
-            );
+            match (refusal, &error) {
+                (Refusal::Floor, Error::OpslimitTooSmall(floor)) => {
+                    assert_eq!(*floor, format::MIN_OPSLIMIT, "opslimit {opslimit}")
+                }
+                (Refusal::Ceiling, Error::OpslimitTooBig(ceiling)) => assert_eq!(
+                    *ceiling,
+                    format::DEFAULT_MAX_OPSLIMIT,
+                    "opslimit {opslimit}: the refusal names the limit it applied"
+                ),
+                _ => panic!("opslimit {opslimit}: expected {refusal:?}, got {error:?}"),
+            }
+            // A sanity bound, not a proof: `open_with_limit` refuses from the header
+            // alone, and the `max` row could not finish a derivation at all. The
+            // typed variant above is the assertion that carries the claim.
             assert!(
                 started.elapsed() < Duration::from_millis(500),
                 "opslimit {opslimit} must be refused, not computed"
@@ -1635,10 +1962,16 @@ mod tests {
             single < budget,
             "single lookup over 1000 entries took {single:?}, budget {budget:?}"
         );
-        assert!(
-            round_trip < Duration::from_millis(1),
-            "one entry encrypt+decrypt took {round_trip:?}, budget 1ms"
-        );
+        // SECURITY-R5 CS-7: this used to be unconditional although it is a
+        // release-only budget (a debug build is ~10x slower, like the others above).
+        // A single entry round trip is two secretbox calls; only the shipped profile
+        // is held to 1 ms.
+        if !cfg!(debug_assertions) {
+            assert!(
+                round_trip < Duration::from_millis(1),
+                "one entry encrypt+decrypt took {round_trip:?}, budget 1ms"
+            );
+        }
     }
 
     #[cfg(not(windows))]
