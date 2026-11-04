@@ -20,66 +20,107 @@ are *not* in this crate yet (§7).
 
 | Screen | When | Contents |
 |---|---|---|
-| **Unlock** | no session | `wsecret` title, `Unlock your vault`, a `PasswordBox`, an accent **Unlock** button, the store path, the silent-unlock note + probe result, and the standing risk note |
-| **Vault** | unlocked, `Page::Vault` | top bar (title, page tabs, **Refresh**, **Lock vault**), search box, entry list, entry detail |
-| **SSH keys** | unlocked, `Page::Ssh` | agent line, stored keys with their agent state, **Load** / **Unload** / **Export public**, name + path inputs, **Generate** / **Import**, and the agent risk paragraph |
+| **Unlock** | no session, store present | one form across the content column (16 DIP gutters): `Passphrase` label in `Caption 12`, an opaque well around the `PasswordBox`, a `DANGER` error line, a full-width monochrome **Unlock**, one caption note |
+| **No vault on this PC** | no session, store missing | one centred empty state: padlock glyph, `No vault on this PC` (20 SB), the store path it looked for (last two components, full path in the tooltip), and `Create one in Windows Terminal: wsecret init. Then click the tray icon again.` The form is **not** shown: there is nothing to unlock (`docs/UI-QA-R5.md` D-3/§13.2) |
+| **Vault** | unlocked, `Page::Vault` | chrome bar (`Vault` / `SSH keys` segments, **Lock**), vault chips, a search field whose placeholder carries the count, a names-only ground list, the entry card under it |
+| **SSH keys** | unlocked, `Page::Ssh` | an agent card carrying the risk line, stored keys with their agent state, **Load** / **Unload** / **Export public**, an “Add a key” expander with **Generate** / **Import** |
 | **Reveal** (separate window) | *Reveal…* on an entry | entry name + the secret in a large monospace-ish block, nothing else |
 
-Every screen sits on a Mica backdrop in a 1000×660 window with a 760×480
-minimum, and every screen ends in the same **status bar**:
-
-```
-store: <path>   unlocked|locked|unlocking…   N key(s) loaded   <last action>   note: same-user processes can use the agent silently
-```
-
-The last cell is red on purpose: it is the residual risk from
-`docs/SECURITY-R1.md` §4.5, and it must be visible whenever the window is.
+Since `docs/DEVIATIONS.md` D22 the window is **monochrome and minimal**; since `D31` it is also
+*glass and Fluent* (`docs/UI-REDESIGN.md`): Acrylic backdrop, an opacity ladder instead of shadows,
+4/8 radii, one muted tone and one chromatic exception (`DANGER` on failure lines). There is no nav
+pane, no state chip and no count line: the chrome bar carries the two page segments, the
+residual-risk sentence lives in the SSH agent card (and in the `Copy` tooltip), the store name is the
+caption subtitle, and the search placeholder carries the count (`Search 234 entries`,
+`Search 3 of 234 · Dev`, `… · 2 unreadable`). The 28 px footer line appears only when there is
+something to say (the clipboard countdown, a non-default `opslimit`, unreadable entries, an
+eviction failure, a TOTP error, an action result) and renders nothing when it has nothing to say.
 
 ### 1.1 Unlock
 
+* The window is a tray bar: **420 DIP of client** wide, 60 % of the work area tall (the OS frame is measured
+  and added, `DEVIATIONS.md` D26/D34), bottom-right above the taskbar, with a tray icon that
+  toggles it. The vault page is one column: list on top, detail card below.
+* **No store on this PC** is a state, not a failed attempt: one `std::fs::metadata` at start-up
+  decides it, so the unlock form never appears for a store that does not exist. The state re-probes
+  on the same 250 ms beat the click-away watch uses, so `wsecret init` in a terminal turns it back
+  into the form without a restart.
+* The first segment of an entry name is its vault (`docs/DEVIATIONS.md` D28). Several vaults get a
+  chip row (`All` + one chip each, labels shortened to 12 characters) above the search field; with
+  `All` selected each row carries its vault as a muted caption. The detail card is capped at
+  **200 DIP** and scrolls, and it does not exist at all until a row is selected — nothing selected
+  means the list keeps the height.
 * The passphrase is typed into a `PasswordBox` (`PasswordRevealMode::Hidden` —
   no peek button, because a peek button in a secrets manager is a shoulder-surfing
-  feature).
+  feature) that sits in an **opaque** well, so the dots never sit on glass.
 * **Unlock** spawns the unlock task. The button disables and relabels to
   `Unlocking…` while it runs; the UI thread never blocks on the KDF.
-* A failed unlock shows an `InfoBar` with the error text and **keeps the
+* A failed unlock shows an inline error line under the field and **keeps the
   passphrase box populated** so the user can fix a typo. The passphrase itself is
-  never echoed into the error.
+  never echoed into the error, and raw paths are shortened (`docs/UI-DESIGN.md` §11).
 * **A store that decrypts zero entries is treated as a failure**, not as an empty
   vault: `no secrets in this store decrypt with that passphrase`. A silently
   empty vault is exactly what a wrong passphrase on a *different* store looks
   like, and "your vault is empty" is the wrong thing to tell someone
   (`docs/SECURITY-R1.md` §4.5).
-* Two lines about silent unlock, both honest:
-  * the standing note — `Silent unlock (DPAPI): this build has no silent tier —
-    wsecret-core exposes none yet — so the passphrase is always required`;
-  * the probe (`sys::dpapi_roundtrip_ok`, on a background task), which reports
-    whether a DPAPI round-trip works for this user and whether a wrapped-key file
-    exists at `%LOCALAPPDATA%\wsecret\store-key.dpapi`.
+* **Unlock with Windows Hello** (`DEVIATIONS.md` D41): when the start-up probe's
+  `hello::status` report says the tier is *usable* (a `<store>.unlock.hello` enrolment that binds
+  this store, whose key matches its fingerprint and proves the per-use gesture), the form gains
+  one quiet 32 DIP plate above the `Passphrase` label — `Unlock with Windows Hello`, its tooltip
+  naming `wsecret-session --enrol-hello` (enrolment is the session helper's job, never this
+  window's). Otherwise the form stays exactly as it is. Clicking the plate runs the Hello
+  unwrap on a **background thread** (the Windows Security dialog blocks) and lands on the same
+  unlock pipeline as a passphrase unlock: list, vault chips, groups. A failure is one human
+  sentence on the inline error line (cancelled, key gone, gate refused, …), every one of which
+  points at the passphrase; the passphrase form is never taken away. The tier never auto-unlocks:
+  the prompt appears only on the plate's click.
+* The unlock-tier probe (a background task) says which tiers exist, and since `DEVIATIONS.md`
+  D36/D41 its prose is the **tooltip of the `Passphrase` label** instead of a paragraph under the
+  form (the visible form is label + field + error + button). The note reflects reality now:
+  Hello available, a stale `<store>.unlock.dpapi` named honestly (Hello enrolment deletes it, a
+  refused one leaves it, and while it is there the logon helper can still unlock silently with
+  it), or the standing fact that the passphrase is always required. The probe is a **probe, not
+  an unlock** — it reads status and file names, and never claims the vault is protected by what
+  it finds.
 
-  It is a **probe, not an unlock**: there is no DPAPI-sealed key yet, so the line
-  says what is *possible* on this machine and never claims the vault is
-  protected by it.
+### 1.2 Vault — groups, then one group's entries (`DEVIATIONS.md` D39)
 
-### 1.2 Vault
+The vault page is **two levels** (the owner's shape: vault → group → entries). The vault is the
+chip row (`All` + one chip per vault, `Other` for names without a segment, hidden once a group is
+entered); the list shows the **groups** (the 1Password items) and then one group's entries.
 
-* **Search** filters on the entry name, case-insensitively, on every keystroke —
-  in memory, over the name list, with no store access.
+* The **group list** shows one row per group: name left, the muted member count and a `· TOTP`
+  marker right, and the vault as a trailing caption when `All` is selected. Clicking a row (or
+  `Enter`) **enters** the group — a one-entry group drills down exactly like any other (D39). The
+  count line above the list reads `5 groups · 9 entries`.
+* The **entry list** (inside a group) shows that group's entries **labelled by role** — `Password`
+  (the bare group name is the item's password entry), `Username`, `Notes`, `URL`, `One-time
+  password`; any other suffix is shown as its field title as-is. The count line reads
+  `4 entries in gmail`, and the group's password entry is auto-selected on entry. One 32 DIP
+  monochrome `← groups` button in its own row goes back — `Esc` cannot be bound in the pinned
+  toolkit (`DEVIATIONS.md` D39) — and lock, refresh and a vault-chip change also leave the group.
+* **Search** filters the **current level**, case-insensitively, on every keystroke — in memory, over
+  the name list, with no store access: groups by name or member name/role, entries by role or name.
+  The placeholder names the level (`Search groups` / `Search entries in gmail`) and changing level
+  clears the query.
 * The **list** shows names only. Names are not secrets; values never enter the
   list model.
-* Selecting an entry fills the **detail panel**:
-  * a password entry: `Password entry`, **Copy secret**, **Reveal…**;
-  * a TOTP entry (name contains `totp` for a raw seed, `totp32` for base32 —
-    the same rule as the CLI): `TOTP entry — the code below is
-    recomputed every second`, the code in `123 456` form, a countdown
-    `ProgressBar`, `N s left of M s`, **Copy code**, **Reveal…**.
+* Selecting an entry fills the **detail card**: the entry's name, the masked value in an opaque
+  well, and the action row — **Copy secret** / **Reveal…** (a TOTP entry says **Copy code**). One
+  r4 badge, and only for the kinds the well cannot say (`TOTP`, `SSH`) — the `password`/`note`
+  plates are deleted (`docs/DEVIATIONS.md` D39).
+* A TOTP entry (name contains `totp` for a raw seed, `totp32` for base32 — the same rule as the
+  CLI) shows the code in `123 456` form at 28 DIP, a 4 DIP `Rectangle` countdown track filled
+  `remaining/period`, and `N s left of M s`. There is no `ProgressRing`/`ProgressBar`: both are
+  accent-only in this build with no foreground setter.
 * The TOTP code is recomputed by a one-second chain of background tasks: the
   seed is decrypted, used and wiped inside each tick, and only the six digits
   travel to the UI. The digits are not selectable, so `Ctrl+C` cannot leak them
   behind the clipboard auto-clear's back.
-* **Refresh** re-scans the store (someone else may have added an entry with the
-  CLI). **Lock vault** drops the session and evicts every key this store loaded
-  from the agent.
+* The list **refreshes once per show** (opening the bar, unlocking, switching pages) — there is no
+  Refresh button; `Ctrl+R` re-scans on demand for scripts. **Lock** drops the session and evicts
+  every key this store loaded from the agent. Clicking another window hides the bar
+  (click-away dismissal, §2) without locking it.
 
 ### 1.3 SSH keys
 
@@ -111,9 +152,10 @@ Exactly what each button does:
 Every one of them refuses a name that is already in the store, and every one of
 them runs off the UI thread.
 
-* The paragraph at the bottom is the honest version of what **Load** means:
-  *Load pushes the key into the Windows OpenSSH agent, where any process of this
-  user can use it without asking.*
+* The agent card carries the honest version of what the agent means, as one muted line:
+  *note: same-user processes can use the agent silently.* The public-key line is selectable (it is
+  public, and it is what the user pastes into `authorized_keys`), and an action result is reported
+  on the status line instead of in a `Last action` InfoBar.
 
 ### 1.4 Reveal window
 
@@ -130,9 +172,12 @@ search, no navigation.
 | Key | Where | Effect |
 |---|---|---|
 | `Enter` | unlock screen | unlock |
-| `Ctrl+R` | workspace | refresh the list / SSH inventory |
+| `Enter` | group level | **open the group** — the highlighted one, else the first that answers (`DEVIATIONS.md` D39); never copies |
+| `Enter` | entry level, query non-empty | **select the first match** (moves the card; never copies) |
+| `↑` / `↓` | list | native selection; the detail card follows (entry level), and at the group level the highlight decides which group `Enter` opens |
+| `Ctrl+R` | workspace | refresh the list / SSH inventory (redundant with refresh-on-show) — a refresh leaves any entered group |
 | `Tab` / arrows | everywhere | standard WinUI focus traversal |
-| `Esc` | reveal window | not bound; the window closes on focus loss instead (§3.3) |
+| `Esc` | everywhere | **cannot be bound** (the pinned `AcceleratorKey` has no Escape variant, D39); leaving a group is the `← groups` button, dismissal is click-away auto-hide or the tray icon |
 | — (none) | vault detail | **Copy is mouse-only by design** — see below |
 
 **The pinned toolkit binds `Enter` and `Ctrl+R` only, and those are the only
@@ -287,7 +332,7 @@ driven by a script.
 
 What it does:
 
-1. opens the window (Mica, 1000×660) and paints one frame;
+1. opens the window (Acrylic, 420 DIP wide tray bar — `DEVIATIONS.md` D26/D31) and paints one frame;
 2. prints `SMOKE window_painted=true paint_ms=<n> capture_excluded=false`;
 3. unlocks with the smoke passphrase **without waiting for a click**;
 4. runs the list query and prints
@@ -309,7 +354,12 @@ Exit codes: `0` success, `1` the smoke check failed, `2` usage error.
 | Variable | Default | Effect |
 |---|---|---|
 | `WSECRET_SMOKE_HOLD_MS` | `2000` | how long the window stays up before closing — for screenshots and for a human watching |
-| `WSECRET_SMOKE_ACTION` | `none` | `ssh` switches to the SSH page after unlocking; `reveal` opens the reveal window for the first password entry |
+| `WSECRET_SMOKE_ACTION` | `none` | `group` enters the first visible group; `ssh` switches to the SSH page; `reveal` opens the reveal window for the first password entry (entering a group first); `select`/`totp` select an entry row (entering a group first — `totp` picks the group that holds a TOTP entry); `nomatch` types a query that matches nothing at whichever level is on screen; `lock` returns to the lock screen; `hello` simulates a successful Windows Hello unlock through the same pipeline (`DEVIATIONS.md` D41's render-only stub — no Hello hardware involved); `hover`/`press` set the row pointer chrome; `retype` queues keystrokes after a failed unlock |
+| `WSECRET_SMOKE_VAULT` | unset | selects a vault chip before the shot is taken |
+| `WSECRET_SMOKE_HELLO` | unset | `usable`/`enrolled`/`gone` pins the lock screen's Windows Hello plate state (plate / no plate / the 'key gone' line, `DEVIATIONS.md` D41) so the three states can be photographed without Hello hardware; the real probe's answer is ignored while it is set |
+| `WSECRET_SMOKE_GROUP` | unset | enters the group with this title before the action runs — `WSECRET_SMOKE_GROUP=github WSECRET_SMOKE_ACTION=totp` photographs an entered group with its TOTP entry selected (`DEVIATIONS.md` D39) |
+| `WSECRET_SMOKE_THEME` | unset | `light`/`dark` pins the window theme, so the light token column can be photographed on a dark desktop |
+| `WSECRET_SMOKE_NOFX` | unset | set: the window paints with `WindowBackdrop::None` (the transparency-off proof) |
 
 `WSECRET_SMOKE_ACTION` exists because there is no other way to reach the reveal
 window or the SSH page from a script: no input injection, no test hooks in the
@@ -380,7 +430,11 @@ outside. They are listed so the next upgrade can delete the workaround.
    not implement `GridChildExt` (wrap children in a `Border` before
    `.grid_column(..)`), `Border::content` is not a `keyed_child_view`, and
    `ThemeBrush::SecondaryTextFallback` does not exist (use `PrimaryText`).
-7. **`Input` must be `Clone + PartialEq`.** For `RevealInput` that means the
+7. **Click-away dismissal is hand-built.** `AcceleratorKey` has no `Escape`, and there is no timer,
+   so the bar closes when another window takes the focus (`Shell::apply_auto_hide`, a 250 ms
+   `GetForegroundWindow` poll with a 2 s grace period). Hiding is
+   not locking.
+8. **`Input` must be `Clone + PartialEq`.** For `RevealInput` that means the
    secret is compared by `PartialEq`; it is implemented as a constant-time
    comparison so the toolkit's diffing does not become a timing oracle.
 
@@ -391,7 +445,7 @@ outside. They are listed so the next upgrade can delete the workaround.
 | Missing | Consequence | Where it lands |
 |---|---|---|
 | Windows Hello gate on copy/reveal | copy and reveal are one click, gated only by the unlocked session (`docs/V1-ACCEPTANCE.md` F8) | next UI wave |
-| DPAPI silent unlock | the unlock screen probes for it but cannot use it | next UI wave |
+| Silent unlock *inside the app* | the app never unlocks itself: Hello is per-click (`DEVIATIONS.md` D41) and the DPAPI tier belongs to `wsecret-session` (whose sidecar the note names honestly) | by design |
 | Named-pipe conversation with `wsecret-session` | the app cannot see or drive the tray's unlock state; running both means two independent sessions | `docs/UI-STACK.md` §4.2 |
 | Tray | the app has no tray icon; `wsecret-session` owns that | `wsecret-session` |
 | `Ctrl+F` (search shortcut) | the search icon button is the only way to focus the search box (§2) | blocked on gap 4 |
@@ -399,6 +453,6 @@ outside. They are listed so the next upgrade can delete the workaround.
 | `pass`-derived password view | not exposed | next UI wave |
 
 The app is therefore a **read-only vault viewer with a copy/reveal gate and an
-SSH key manager** — deliberately, until the Hello gate exists. It never mutates
-the store except through **Generate** / **Import**, which add a key the user
-explicitly asked for.
+SSH key manager** — deliberately, until the Hello gate on copy/reveal exists. It never mutates
+the store except through **Generate** / **Import**, which add a key the user explicitly asked
+for.

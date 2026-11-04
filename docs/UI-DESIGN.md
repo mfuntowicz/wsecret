@@ -164,3 +164,88 @@ These resolve the judgement calls in `docs/UI-AUDIT.md` §6. Implement exactly t
   tail must be cut (audit measured ≥ 400 in 6/29 runs, max 487). If the tail is contention in the
   harness, make the assertion a threshold over several runs and state the measured distribution.
 * **`TickReport` must not derive `Debug` over the live TOTP code** (pre-existing; redact it).
+
+## 12. Revision (owner decision, `docs/DEVIATIONS.md` D22): one UI, minimal
+
+The separate minimal window (`apps/wsecret-vault`) is gone; its design language is the app's:
+**monochrome chrome, two states, one quiet list.** This section supersedes §2–§4 where they
+disagree.
+
+* **Chrome**: no accent, no success/warning hue. The only fixed colours are the primary pair
+  (`#F2F2F2`/`#1B1B1B` dark, inverted in light), the two pointer steps of a surface, and the text
+  field's fill/border. Chips are neutral plates; the primary action is the inverted pair.
+* **Shell**: the `NavigationView` pane is replaced by a two-item switch (`Vault` / `SSH keys`) in a
+  32 px top bar, with the residual-risk chip and the `Lock` action at its right end. No Settings
+  placeholder.
+* **Rows**: names only — no type glyph, no badge, no chevron. One resting plate per row (36 px
+  pitch, 4 px gaps), a hover and a pressed step, and a monochrome selected step. Type is shown in
+  the detail pane.
+* **Footer**: the status bar no longer carries a state chip, counts or the store name (the caption
+  subtitle names the store, the list has its own count line). It shows only what the user must act
+  on: a non-default `opslimit`, unreadable entries, an eviction failure, the TOTP error.
+* **Unlock**: one 330 px form — label, field, inline error line, full-width `Unlock`; no display
+  title, no card, no InfoBar.
+* **Fields**: explicit fill + resting border, monochrome 2 px focus border; the monochrome ring is
+  applied through the zero-padding `Button` wrapper (§2 limitation).
+* **Known residue**: the system's own list selection (accent rail + fill) cannot be recoloured
+  through the pinned toolkit; it is the one non-neutral pixel left, and it only appears while a row
+  is selected.
+
+### 12.1 Shape (D26): the window is a tray bar
+The window is 420 DIP wide and 60 % of the work area tall, anchored bottom-right above the taskbar,
+with a tray icon that toggles it. Content is one column: the page switch, the search field, the names-only list with its count
+line, and the detail card under it. The list is the tall part; the detail card hugs its content at
+the bottom.
+
+## 13. Revision (owner spec, `docs/UI-REDESIGN.md` + `DEVIATIONS.md` D31): glass + Fluent at 420 DIP
+
+`docs/UI-REDESIGN.md` supersedes §2–§4 and §12 wherever they disagree, and it was executed in
+`crates/wsecret-app/src/ui/` (steps S0–S9). What changed, in one place, so a later reader does not
+have to diff four documents:
+
+* **Material**: `WindowBackdrop::Acrylic` (measured first frame 47 ms, app paint median 184 ms of a
+  400 ms budget — decision 2 keeps Acrylic, no Mica fallback). Depth is an opacity ladder —
+  `CHROME` bar + `SEAM`, `CARD` + hairline + one dark-only top rim, opaque `WELL` — plus 4/8 radii.
+  No shadow, no halo, no per-panel frost: the toolkit cannot express them. Round 3 makes the dark
+  card a **content surface** (`#B32E2E2E`, a neutral at 70 % opacity) instead of the toolkit's white
+  5 %, which let the wallpaper through as a violet drift (`docs/DEVIATIONS.md` D36 §4).
+* **Tokens**: type ramp 12/14/14 SB/20 SB/28 SB (`Mono`/`MonoLarge` deleted), spacing 4/8/12/16/24/32
+  (20 deleted), radius 4/8 (`Pill`, 12 deleted), `CONTROL_H` 32, `ROW_PITCH` 40 (`ROW_PLATE` 36),
+  `DETAIL_MAX_HEIGHT` 200, motion 120 ms press (0.985 scale) + 150 ms exit fade, one muted tone
+  (0.62; 0.45 deleted) and **one chromatic exception**: `DANGER` on the failed-unlock and
+  capture-refused lines.
+* **Lock screen**: the content column (16 DIP gutters; 388 DIP is the arithmetic for a 420 DIP
+  client — `docs/UI-QA-R5.md` D-2), no card, opaque well, `Caption 12` label, `DANGER` error that
+  persists, 32 DIP `Unlock`. Round 3: the DPAPI note is **not** a paragraph — the `Passphrase`
+  label's tooltip carries its full text, so "the passphrase is always required" stays discoverable
+  without three engineering lines on the first screen (`docs/DEVIATIONS.md` D36). The caption bar
+  shows `wsecret` alone for the default store and `wsecret · <name>` otherwise.
+* **Bar**: full-bleed chrome with the page switch and `Lock`; the `⚠ residual risk` chip and the
+  Refresh button are deleted (the risk sentence moved into the SSH agent card and the `Copy`
+  tooltip; refresh happens once per show and on `Ctrl+R`).
+* **Vault**: rows are ground (no rest fill) on a 40 DIP pitch, selection is the **native** fill +
+  accent rail, the count line is gone (the search placeholder says `Search N entries` /
+  `Search n of N · Vault`), and there is no detail card until a row is selected. Round 3: the row is
+  `Grid[Star, Auto]` — name left, the vault as a trailing `Caption` on the right — so every name
+  starts on one edge (`docs/DEVIATIONS.md` D36). **Round 7 (D39, owner ask): the vault page is two
+  levels** — the list shows **groups** (name left; muted member count + `· TOTP` marker right; vault
+  caption trailing under `All`), and entering a group (click/`Enter`) swaps in that group's entries
+  **labelled by role** with the password entry auto-selected, the existing detail card underneath,
+  and one 32 DIP monochrome `← groups` button in a back row (`Esc` cannot be bound — the pinned
+  `AcceleratorKey` has no Escape variant). The count line is back, level-shaped — `5 groups ·
+  9 entries` / `4 entries in gmail` — and the placeholder names the level (`Search groups` /
+  `Search entries in gmail`), superseding the count-in-placeholder rule above for this page.
+* **Detail**: badge instead of the kind sentence, masked value in the opaque well, TOTP as a
+  `Rectangle` track + `21 s left of 30 s`, the copy countdown in the 28 DIP status bar.
+* **One primary plate per screen** (round 3): white is only ever the action — `Unlock`,
+  `Copy secret`/`Copy code`, and `Load` while the key is not loaded. The selected page segment and
+  the selected vault chip are the `HOVER` step plus a 1 DIP `WELL_LINE` hairline and semibold ink
+  (`tokens::selected_overrides`), and `Lock` is a quiet button
+  (`docs/UI-CRITIQUE-R6.md` §2 item 2, `docs/DEVIATIONS.md` D36).
+* **SSH**: agent card carries the risk line, no `Last action` InfoBar, selectable public-key line,
+  compact cards.
+* **Dismissal**: click-away auto-hide (250 ms `GetForegroundWindow`), since `Escape` cannot be bound.
+
+The measured screen set, the per-step pins and the six acknowledged deviations (card brush source,
+count placement, no SSH fingerprint, TOTP caption placement, `Mono` removal, smoke-only theme pin)
+are in `docs/DEVIATIONS.md` D31; the implementation map is `docs/UI-DESIGN-IMPL.md` §10.

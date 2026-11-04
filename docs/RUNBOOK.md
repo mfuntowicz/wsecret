@@ -20,6 +20,32 @@ store key in memory after the push.
 
 ---
 
+## 1.1 The tray icon, and why it "does not show up"
+
+`wsecret-session` has **no window**: it runs a message-only window plus one notification-area
+icon (by design — `PROJECT.md` §2.1). If nothing appears after starting it, check in this order:
+
+1. **Windows 11 hides new tray icons by default.** They land in the overflow flyout (the `^`
+   chevron next to the clock). Enable it under *Settings → Personalization → Taskbar → Other
+   system tray icons*, or drag the icon onto the taskbar. This is the usual answer.
+2. **Is it running?** `tasklist /FI "IMAGENAME eq wsecret-session.exe"`. A second instance exits
+   silently with code 0 (single-instance mutex) — it will not add a second icon.
+3. **Look for what the icon is.** Since `DEVIATIONS.md` D24 it is a monochrome padlock that follows
+   the taskbar theme (it used to be the stock, generic Windows application icon), and the tooltip
+   is `wsecret — locked` or `wsecret — unlocked, N keys`.
+4. **Left click** toggles the 300 × 460 DIP quick-copy flyout; **right click** opens the classic
+   menu (Unlock, Lock, Load/Unload keys, Autostart, Open app, Quit). A double click is deliberately
+   the menu, not a launch (`SECURITY-R3 R3-L-05`).
+5. If the log says `the notification-area icon could not be added`, the shell refused the icon
+   (Explorer restarted mid-add, or a non-interactive desktop); restarting the helper adds it again.
+
+The icon pixels are rasterised in `crates/wsecret-session/src/tray_icon.rs` (unit tested) and can
+be inspected without the shell:
+
+```
+cargo run -p wsecret-session --example tray-icon-bmp -- target/tray-icon.bmp
+```
+
 ## 2. Install
 
 ### 2.1 Prerequisites
@@ -209,6 +235,66 @@ the helper logs `ssh agent: …` and the tray shows `locked`.
 
 ---
 
+## 5.1 Unlock with Windows Hello
+
+The third tier wraps the store key behind an RSA-2048 key in the **Microsoft Passport Key
+Storage Provider** (the Windows Hello KSP). Wrapping is silent (public key); **every unwrap
+is a private-key operation that demands the Windows Hello gesture** — a same-user process
+can no longer unwrap the key silently, and the blob is useless on any other machine. The
+sidecar is `<store>.unlock.hello` beside the store (owner-only DACL, D14) and holds ciphertext, the public master key and opslimit (both already plaintext in the
+store), and a public-key fingerprint. `docs/DEVIATIONS.md` D40 is the frozen format.
+
+### Enrol, status, remove
+
+```console
+# after unlocking with the passphrase: one Hello gesture at key creation,
+# writes <store>.unlock.hello, warns and deletes <store>.unlock.dpapi
+wsecret-session --enrol-hello
+
+# what the blob and the KSP say right now (no passphrase, no prompt, exit 0)
+wsecret-session --hello-status
+
+# back to the passphrase: deletes the Hello key and the sidecar
+wsecret-session --hello-remove
+```
+
+* `--enrol-hello` **refuses** (exit 1, nothing changed) unless the created key proves a
+  per-use gate — `NgcCacheType=1` and `PinCacheIsGestureRequired=1` read back from the key,
+  `Key Usage` without key import (owner decision 5; no consent-only mode). On refusal the
+  DPAPI sidecar is left exactly as it was.
+* On success it **warns and deletes `<store>.unlock.dpapi`**: the Hello gesture buys nothing
+  while the silent DPAPI tier can still unwrap (weakest tier wins). Both the deletion and
+  what it means are printed.
+* The output names the padding scheme, the wrapped length and the key fingerprint — never
+  any key material.
+
+### Fallbacks — the passphrase is never taken away
+
+| situation | what you see | what to do |
+|---|---|---|
+| Hello key gone (TPM clear, "forgot my PIN", profile rebuild) | `--hello-status`: `key: gone`; unlock says the key is gone | `--hello-remove`, then `--enrol-hello` again |
+| the key was replaced by another process | unlock refuses: `the key was replaced` | `--hello-remove`, then `--enrol-hello` again |
+| torn / foreign / other-store blob | one sentence naming the reason | `--hello-remove`, then `--enrol-hello` again |
+| you cancelled the Windows Security dialog | clean abort, never retried | unlock again when you mean it |
+| the device has no Hello (Server SKU) | `--hello-status`: `key: Windows Hello is not available` | stay on DPAPI/passphrase |
+
+### What Hello does **not** protect
+
+* **An attacker with the Windows password.** The Hello PIN resets with it.
+* **The SSH-agent and clipboard paths.** Keys already pushed to the agent are not gated by
+  Hello; copy behaviour is unchanged.
+* **Face recognition auto-approves** when you are in front of the camera. Never treat this
+  tier as biometric protection; the gesture is a per-use *gate*, not an identity proof.
+* **Anything while `<store>.unlock.dpapi` exists.** The silent tier still unwraps —
+  `--enrol-hello` deletes the blob for exactly this reason.
+* **The logon helper is not Hello-aware** (owner decision 3: it must never prompt). With only
+  Hello enrolled the helper **starts locked at every logon** and says so — the SSH agent gets
+  no keys at logon until something unlocks the store. If you want the silent logon loading
+  back, run `--enrol-dpapi` after enrolling Hello (that re-opens the silent-unwrap hole —
+  the trade is yours, and it is stated here so nobody discovers it at logon).
+
+---
+
 ## 6. Logging and diagnostics
 
 * `--verbose` writes to **stderr only**: unlock tier, per-key `pushed`/`evicted`/`left alone`,
@@ -312,3 +398,20 @@ wsecret-session [--store PATH] [--passphrase] [--idle-timeout SECS]
 
 Exit codes: `0` success (including "another instance is already running"), `1` a reported
 failure, `2` an unusable command line.
+
+## Importing from 1Password
+
+Export from 1Password: **Settings -> Export -> .1pux**, then
+
+```powershell
+wsecret import C:\Users\you\Downloads\<account>.1pux           # dry run: names and counts
+wsecret import C:\Users\you\Downloads\<account>.1pux --apply   # writes the entries
+```
+
+A store entry is a name plus one value, so an item becomes several entries
+(`1p/<vault>/<title>`, `/username`, `/notes`, `/url`, one per custom field, and
+`totp32/1p/<vault>/<title>` for a one-time password). Documents and attachments cannot be stored and
+are listed as skipped (`DEVIATIONS.md` D28). `--overwrite` replaces entries that already exist;
+without it they are left alone and counted.
+
+**The `.1pux` file is not encrypted.** Delete it after the import (Shift+Delete).

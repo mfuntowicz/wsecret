@@ -69,9 +69,11 @@ Golden value that must keep passing:
 | `crates/hydrogen-sys` | vendored libhydrogen + reviewed `extern` decls (done, 5 tests) | **fixed — do not edit without review** |
 | `crates/wsecret-core` | store format, entry codec, key derivation, name rules, TOTP, zeroizing buffers | implement |
 | `crates/wsecret-ssh` | SSH agent client (named pipe), OpenSSH wire/container format, key generation | implement |
-| `crates/wsecret-session` | logon helper: unlock, push keys, watch session, evict; Win32 tray | later wave |
-| `crates/wsecret-app` | WinUI 3 UI (Rust) | later wave |
-| `crates/wsecret-cli` | command surface (`init list show dump new set renew update pass version ssh …`) | later wave |
+| `crates/wsecret-ops` | store reads + the verified-clear clipboard shared by the two binaries (`DEVIATIONS.md` D25) | implement |
+| `crates/wsecret-session` | logon helper: unlock, push keys, watch session, evict; Win32 tray + quick-copy flyout (`DEVIATIONS.md` D24) | later wave |
+| `crates/wsecret-app` | WinUI 3 UI (Rust) | implemented — monochrome minimal shell (`docs/DEVIATIONS.md` D22) |
+| `crates/wsecret-import` | 1Password `.1pux` import: hand-written ZIP + DEFLATE reader and the item mapping (`DEVIATIONS.md` D27/D28) | implemented |
+| `crates/wsecret-cli` | command surface (`init list show dump new set renew update pass version ssh import …`) | later wave |
 
 Out of scope for v1: browser integration, password autofill, cloud sync, macOS/Linux polish
 (the core must stay portable, but only Windows is tested).
