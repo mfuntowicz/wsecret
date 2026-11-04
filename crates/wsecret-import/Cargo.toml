@@ -1,0 +1,18 @@
+[package]
+name = "wsecret-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "1Password (1PUX) import: a hand-written ZIP/DEFLATE reader and the 1PUX mapping"
+
+[dependencies]
+wsecret-core = { workspace = true }
+# `DEVIATIONS.md` D27: JSON only. The ZIP container and the DEFLATE decoder are
+# hand-written (`src/inflate.rs`, `src/zip.rs`) so this is the crate's only
+# third-party dependency.
+serde_json = "1"
+
+[lints]
+workspace = true
