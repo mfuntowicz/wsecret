@@ -13,7 +13,7 @@
 
 use core::fmt;
 
-use wsecret_core::{totp, Zeroizing};
+use wsecret_core::Zeroizing;
 
 /// A decrypted secret, wiped when dropped.
 pub struct SecretText(Zeroizing<Vec<u8>>);
@@ -91,14 +91,6 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-/// A 20-byte fingerprint of the text we placed on the clipboard.
-///
-/// Not a security boundary: it only answers "is the clipboard still the value we
-/// put there", and it lets the auto-clear hold 20 bytes instead of the secret.
-pub fn fingerprint(text: &[u8]) -> [u8; 20] {
-    totp::sha1(text)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -151,12 +143,5 @@ mod tests {
         assert!(!text.contains("horse"));
         assert_eq!(passphrase.0, "correct horse battery staple");
         assert!(Redacted::default().0.is_empty());
-    }
-
-    #[test]
-    fn fingerprints_are_stable_and_differ() {
-        assert_eq!(fingerprint(b"abc"), fingerprint(b"abc"));
-        assert_ne!(fingerprint(b"abc"), fingerprint(b"abd"));
-        assert_eq!(fingerprint(b"abc").len(), 20);
     }
 }

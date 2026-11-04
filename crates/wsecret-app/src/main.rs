@@ -10,7 +10,7 @@
 //! The crate root denies `unsafe`. The single `allow` sits on [`mod@sys`], which
 //! declares the handful of Win32 entry points the WinUI bindings do not expose:
 //! `EnumWindows`/`FindWindowW` + `SetWindowDisplayAffinity` (screenshot
-//! protection), the clipboard, and a DPAPI round-trip probe. Every `unsafe` block
+//! protection), the clipboard, and the console re-attach. Every `unsafe` block
 //! there carries a `// SAFETY:` comment. There is **no `windows` crate** anywhere in
 //! the dependency graph (`docs/UI-STACK.md` §2.2).
 //!
@@ -38,11 +38,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
-mod clipboard;
 mod secret;
 mod sshkeys;
 #[allow(unsafe_code)]
 mod sys;
+#[cfg_attr(windows, allow(unsafe_code))]
+mod tray;
 mod ui;
 mod vault;
 

@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 wsecret-core = { workspace = true }
 wsecret-ssh = { workspace = true }
+# Shared store reads + the verified-clear clipboard (no third-party deps).
+wsecret-ops = { workspace = true }
 # D8: pinned exactly; WinUI 3 needs the Windows App Runtime 2.4+ at runtime.
 windows-reactor = "=0.100.0"
 

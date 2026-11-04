@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use wsecret_core::{totp, Entry, Store, StoreKey, Zeroizing};
+use wsecret_ops::hello::{self, GateCheck};
 use wsecret_ssh::{Agent, SshKey};
 
-use crate::clipboard::{self, ClearOutcome};
 use crate::secret::SecretText;
 use crate::sshkeys::{PublicKeyRow, StoredSshKey};
+use wsecret_ops::clipboard::{self, ClearOutcome};
 
 /// An unlocked store: where it is, and the key that opens it.
 ///
@@ -30,6 +31,9 @@ use crate::sshkeys::{PublicKeyRow, StoredSshKey};
 pub struct Session {
     path: PathBuf,
     key: StoreKey,
+    /// The store was keyed by a pre-D30 build that kept the console line ending
+    /// in the passphrase (`DEVIATIONS.md` D30); the UI says so once.
+    legacy_passphrase: bool,
     /// The header's iteration count, so the UI can warn about a non-default (and
     /// therefore possibly tampered) store without reopening the file (R4-05).
     opslimit: u64,
@@ -40,6 +44,12 @@ impl Session {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the store is keyed by the legacy (CRLF-suffixed) passphrase form.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn legacy_passphrase(&self) -> bool {
+        self.legacy_passphrase
     }
 
     /// The header's `opslimit` (not secret).
@@ -82,22 +92,155 @@ pub fn unlock(path: &Path, passphrase: &[u8]) -> Result<Session, String> {
         .check_kdf_budget(Some(wsecret_core::format::DEFAULT_KDF_BUDGET))
         .map_err(|error| format!("refusing to unlock {}: {error}", path.display()))?;
     let opslimit = store.opslimit();
-    let key = store.unlock(passphrase);
+    let (key, legacy_passphrase) = store
+        .unlock_legacy_aware(passphrase)
+        .map_err(|error| format!("could not read the store: {error}"))?;
     let report = store
         .scan_report(&key)
         .map_err(|error| format!("could not read the store: {error}"))?;
     if report.entries == 0 {
-        return Err(
-            "no secrets in this store decrypt with that passphrase — check it, and check that \
-             the store is the one you expect"
-                .to_string(),
-        );
+        // Say *which* of the two problems this is: an empty store and a wrong
+        // passphrase look identical to `scan_report`, but the block count does not
+        // need the key (`Store::block_count`).
+        let entries = store.block_count().unwrap_or(1).saturating_sub(1);
+        let shown = path.display();
+        return Err(if entries == 0 {
+            format!("{shown} has no entries yet — add one with `wsecret set NAME`")
+        } else {
+            format!(
+                "none of the {entries} entries in {shown} decrypt with that passphrase: the passphrase is wrong, or that store was written with a different one"
+            )
+        });
     }
     Ok(Session {
         path: path.to_path_buf(),
         key,
+        legacy_passphrase,
         opslimit,
     })
+}
+
+/// The Hello KSP the product talks to — the Microsoft Passport KSP
+/// (`DEVIATIONS.md` D40). The software KSP appears only in the tests below.
+const HELLO_PROVIDER: &str = hello::MS_NGC_KEY_STORAGE_PROVIDER;
+
+/// Read what the Windows Hello tier says about `path` — no passphrase and no
+/// prompt (`hello::status` reads the sidecar and the key's metadata only).
+///
+/// This is the lock screen's start-up probe (`docs/WINDOWS-HELLO-PLAN.md` step
+/// 3): it decides whether the "Unlock with Windows Hello" plate renders, and it
+/// is **not** an unlock — the Hello gesture happens only on the plate's click
+/// ([`hello_unlock`]).
+pub fn hello_probe(path: &Path) -> Result<hello::Status, String> {
+    let store = Store::open(path).map_err(|error| describe_open(path, &error))?;
+    let blob = std::fs::read(hello::blob_path(path)).ok();
+    Ok(hello::status(
+        HELLO_PROVIDER,
+        store.header(),
+        blob.as_deref(),
+    ))
+}
+
+/// Open `path` through the Windows Hello tier (`docs/WINDOWS-HELLO-PLAN.md`
+/// §2.B). The caller runs this on a background thread: the unwrap blocks on the
+/// Windows Security dialog (`NCryptDecrypt`), which must never run on the UI
+/// thread. The returned [`Session`] holds the unwrapped key in its wiped type —
+/// `StoreKey` never leaves this module's types.
+pub fn hello_unlock(path: &Path, hwnd: Option<isize>) -> Result<Session, String> {
+    hello_unlock_with(HELLO_PROVIDER, &GateCheck::RequirePerUse, path, hwnd)
+}
+
+/// The body of [`hello_unlock`], with the KSP and the gate readback injectable.
+///
+/// Production passes [`HELLO_PROVIDER`] and [`GateCheck::RequirePerUse`] — the
+/// only pair that may prompt. The tests use the software KSP with an injected
+/// gate, because the NGC gate can only be read on real Hello hardware
+/// (`DEVIATIONS.md` D40's test seam).
+pub fn hello_unlock_with(
+    provider: &str,
+    gate: &GateCheck,
+    path: &Path,
+    hwnd: Option<isize>,
+) -> Result<Session, String> {
+    let store = Store::open(path).map_err(|error| describe_open(path, &error))?;
+    let blob = std::fs::read(hello::blob_path(path))
+        .map_err(|error| format!("could not read the Hello unlock file: {error}"))?;
+    let key = hello::unlock(provider, &store, &blob, gate, hwnd)
+        .map_err(|error| hello_failure(&error))?;
+    // A Hello unlock never carries the D30 console line-ending flag: the key
+    // came out of the wrap, not out of a typed passphrase.
+    Ok(Session {
+        path: path.to_path_buf(),
+        key,
+        legacy_passphrase: false,
+        opslimit: store.opslimit(),
+    })
+}
+
+/// The `--smoke` stand-in for [`hello_unlock`] (`docs/WINDOWS-HELLO-PLAN.md`
+/// step 3's "render-only stub", `WSECRET_SMOKE_ACTION=hello`): no Hello
+/// hardware is involved — the throwaway smoke store is opened with the smoke
+/// passphrase and the result goes through the exact pipeline a real Hello
+/// unlock goes through (`Msg::Unlocked` → list → vault chips → groups). Never
+/// called outside `--smoke`.
+pub fn hello_unlock_simulated(path: &Path, passphrase: &[u8]) -> Result<Session, String> {
+    let mut session = unlock(path, passphrase)?;
+    // What a real Hello unlock reports (see [`hello_unlock_with`]).
+    session.legacy_passphrase = false;
+    Ok(session)
+}
+
+/// The human voice for a failed Hello unlock (`docs/WINDOWS-HELLO-PLAN.md`
+/// §3.6): one sentence naming the reason, the passphrase path, and the re-enrol
+/// hint where it applies. Never a dead end — the passphrase form stays usable.
+pub fn hello_failure(error: &hello::Error) -> String {
+    match error {
+        hello::Error::Cancelled => {
+            "Windows Hello did not unlock — the prompt was cancelled; type the passphrase to open \
+             the vault."
+                .to_string()
+        }
+        hello::Error::KeyGone => {
+            "Windows Hello did not unlock — the key is gone (TPM clear, PIN reset or \
+             --hello-remove); type the passphrase, and run wsecret-session --enrol-hello to enrol \
+             again."
+                .to_string()
+        }
+        hello::Error::Gate(reason) => format!(
+            "Windows Hello did not unlock — the per-use Hello gesture could not be proven \
+             ({reason}); type the passphrase to open the vault."
+        ),
+        hello::Error::Substituted => {
+            "Windows Hello did not unlock — the enrolled key was replaced by another process; \
+             type the passphrase, and run wsecret-session --enrol-hello to enrol again."
+                .to_string()
+        }
+        hello::Error::WrongStore => {
+            "Windows Hello did not unlock — the unlock file was sealed for a different store; \
+             type the passphrase, and run wsecret-session --enrol-hello to enrol again."
+                .to_string()
+        }
+        hello::Error::Blob(reason) => format!(
+            "Windows Hello did not unlock — the unlock file is unusable ({reason}); type the \
+             passphrase, and run wsecret-session --enrol-hello to enrol again."
+        ),
+        hello::Error::Unsupported(what) => {
+            format!("{what} is not supported on this PC; type the passphrase to open the vault.")
+        }
+        hello::Error::Ncrypt { what, status } => format!(
+            "Windows Hello did not unlock — {what} failed (status {status:#010x}); type the \
+             passphrase to open the vault."
+        ),
+        hello::Error::Core(error) => format!(
+            "Windows Hello did not unlock — secret store: {error}; type the passphrase to open \
+             the vault."
+        ),
+        // `hello::Error` is `#[non_exhaustive]` (D40): a future failure still
+        // lands on the passphrase fallback instead of missing the match.
+        _ => "Windows Hello did not unlock — an unexpected failure; type the passphrase to open \
+             the vault."
+            .to_string(),
+    }
 }
 
 /// Turn a core open error into something a person can act on, without the path
@@ -566,6 +709,7 @@ mod tests {
         Session {
             path: path.to_path_buf(),
             key,
+            legacy_passphrase: false,
             opslimit,
         }
     }
@@ -694,7 +838,7 @@ mod tests {
 
     #[test]
     fn copy_puts_the_secret_on_the_clipboard_and_returns_a_fingerprint() {
-        let _guard = crate::sys::CLIPBOARD_TEST_LOCK
+        let _guard = wsecret_ops::clipboard::TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = scratch("copy");
@@ -705,7 +849,10 @@ mod tests {
         };
         assert!(!copied.was_code);
         assert_eq!(copied.chars, 7);
-        assert_eq!(copied.fingerprint, crate::secret::fingerprint(b"hunter2"));
+        assert_eq!(
+            copied.fingerprint,
+            wsecret_ops::clipboard::fingerprint(b"hunter2")
+        );
         let _ = clipboard::clear_if_unchanged(&copied.fingerprint);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -757,6 +904,73 @@ mod tests {
         // the page must describe it rather than panic.
         assert!(inventory.agent_ok || inventory.agent_error.is_some());
         assert!(inventory.keys.is_empty() || inventory.agent_ok);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// D41: a failed Hello unlock speaks human and never dead-ends — every
+    /// mapping names the passphrase fallback, and the three states the app must
+    /// tell apart (cancelled / missing key / gate refused) say three different
+    /// things.
+    #[test]
+    fn the_error_voice_maps_cancel_missing_key_and_gate_refusal() {
+        let cancelled = hello_failure(&hello::Error::Cancelled);
+        let missing = hello_failure(&hello::Error::KeyGone);
+        let refused = hello_failure(&hello::Error::Gate(
+            "NgcCacheType did not read back as 1 — the key may open without a gesture",
+        ));
+        for line in [&cancelled, &missing, &refused] {
+            assert!(line.contains("type the passphrase"), "no fallback: {line}");
+            assert!(line.starts_with("Windows Hello did not unlock"), "{line}");
+        }
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
+        assert!(missing.contains("key is gone"), "{missing}");
+        assert!(
+            missing.contains("wsecret-session --enrol-hello"),
+            "{missing}"
+        );
+        assert!(refused.contains("gesture could not be proven"), "{refused}");
+        // Three states, three sentences — not one catch-all.
+        assert_ne!(cancelled, missing);
+        assert_ne!(missing, refused);
+    }
+
+    /// D41: the `StoreKey` from a Hello unlock reaches `Session` with
+    /// `legacy_passphrase == false` and passes the SA-5 rule
+    /// (`wsecret_ops::store::key_opens_the_store`). No Hello hardware: the
+    /// software KSP plus an injected gate is D40's test seam — the app code
+    /// under test is exactly the production path except for the provider name
+    /// and the gate readback.
+    #[test]
+    fn the_store_key_from_a_hello_unlock_reaches_the_session() {
+        use wsecret_ops::hello::{GateState, MS_KEY_STORAGE_PROVIDER};
+
+        let path = scratch("hello-session");
+        let (store, key) = store_with(&path);
+        let gate = GateCheck::Injected(GateState {
+            ngc_cache_type: Some(1),
+            pin_cache_is_gesture_required: Some(1),
+            key_usage: Some(hello::NCRYPT_ALLOW_DECRYPT_FLAG),
+        });
+        // Enrolment is `wsecret-session`'s job in production (owner decision 4);
+        // the test plays its part through the same shared crate, then writes the
+        // sidecar the app will read.
+        let enrolment = hello::enrol(MS_KEY_STORAGE_PROVIDER, &store, &key, &gate).unwrap();
+        std::fs::write(hello::blob_path(&path), &enrolment.blob).unwrap();
+        drop(store);
+
+        let session = hello_unlock_with(MS_KEY_STORAGE_PROVIDER, &gate, &path, None).unwrap();
+        assert!(
+            !session.legacy_passphrase(),
+            "a Hello unlock never carries the D30 legacy flag"
+        );
+        let store = Store::open(&path).unwrap();
+        assert!(
+            wsecret_ops::store::key_opens_the_store(&store, &session.key).unwrap(),
+            "the unwrapped key must pass the one SA-5 rule"
+        );
+        // And it really opens the store: the names the pipeline lists come from it.
+        let names = wsecret_ops::store::list_names(&store, &session.key).unwrap();
+        assert_eq!(names.names.len(), 3);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -66,6 +66,8 @@ pub struct RevealInput {
 pub enum RevealMsg {
     Guarded(Box<Result<isize, String>>),
     FocusCheck(Box<FocusState>),
+    /// The window's light/dark scheme, so the recess is the right tone.
+    ColorSchemeChanged(ColorScheme),
 }
 
 /// The result of one foreground comparison.
@@ -85,6 +87,7 @@ pub struct RevealView {
     seen_focus: bool,
     opened: Instant,
     report: bool,
+    scheme: ColorScheme,
 }
 
 impl Component for RevealView {
@@ -129,6 +132,7 @@ impl Component for RevealView {
             seen_focus: false,
             opened: Instant::now(),
             report: input.report,
+            scheme: ColorScheme::Dark,
         }
     }
 
@@ -170,14 +174,19 @@ impl Component for RevealView {
                 }
                 self.schedule_focus_check(context);
             }
+            RevealMsg::ColorSchemeChanged(scheme) => self.scheme = scheme,
         }
     }
 
     fn view(&self, _input: &RevealInput, context: &mut ViewContext<Self>) -> View {
         context.window_title(REVEAL_TITLE);
+        context.on_color_scheme(context.callback(RevealMsg::ColorSchemeChanged));
         context.window_visuals(
             WindowVisuals::new()
-                .backdrop(WindowBackdrop::Mica)
+                // Zero glass: the reveal window shows a secret and is
+                // capture-excluded, so it paints no translucent material at all
+                // (`docs/UI-REDESIGN.md` §8 C3).
+                .backdrop(WindowBackdrop::None)
                 .client_size(620.0, 240.0)
                 .constraints(WindowConstraints {
                     min_width: Some(420.0),
@@ -198,14 +207,14 @@ impl Component for RevealView {
                         .text("Screenshot protection could not be applied, so the secret is not shown.")
                         .text_wrapping(TextWrapping::Wrap)
                         .foreground(ThemeBrush::SystemCritical)
-                        .font_size(t::BODY_SMALL_SIZE),
+                        .font_size(t::BODY_SIZE),
                 ),
                 KeyedView::new(
                     "detail",
                     TextBlock::new()
                         .text(error.clone())
                         .text_wrapping(TextWrapping::Wrap)
-                        .font_size(t::BODY_SMALL_SIZE),
+                        .font_size(t::BODY_SIZE),
                 ),
             ]),
             (None, false) => StackPanel::new().spacing(t::SPACE_2).keyed_children(vec![KeyedView::new(
@@ -213,18 +222,24 @@ impl Component for RevealView {
                 TextBlock::new()
                     .text("Applying WDA_EXCLUDEFROMCAPTURE before the secret is drawn…")
                     .text_wrapping(TextWrapping::Wrap)
-                    .font_size(t::BODY_SMALL_SIZE),
+                    .font_size(t::BODY_SIZE),
             )]),
             (None, true) => StackPanel::new().spacing(t::SPACE_2).keyed_children(vec![
                 KeyedView::new(
                     "secret",
-                    TextBlock::new()
-                        .text(self.secret.to_display_string().to_string())
-                        .font_size(t::MONO_LARGE_SIZE)
-                        .font_weight(t::MONO_LARGE_WEIGHT)
-                        // Not selectable: Ctrl+C would bypass the clipboard policy.
-                        .is_text_selection_enabled(false)
-                        .text_wrapping(TextWrapping::Wrap),
+                    // The secret sits on the opaque recess, never on glass
+                    // (`docs/UI-REDESIGN.md` §8 C2): a card fill would put the
+                    // glyphs over a translucent material.
+                    w::totp_plate(
+                        self.scheme,
+                        TextBlock::new()
+                            .text(self.secret.to_display_string().to_string())
+                            .font_size(t::TITLE_SIZE)
+                            .font_weight(t::TITLE_WEIGHT)
+                            // Not selectable: Ctrl+C would bypass the clipboard policy.
+                            .is_text_selection_enabled(false)
+                            .text_wrapping(TextWrapping::Wrap),
+                    ),
                 ),
                 KeyedView::new(
                     "hint",
@@ -238,7 +253,7 @@ impl Component for RevealView {
             ]),
         };
         Border::new()
-            .padding(Thickness::uniform(t::SPACE_5))
+            .padding(Thickness::uniform(t::SPACE_4))
             .content(StackPanel::new().spacing(t::SPACE_3).keyed_children(vec![
                 KeyedView::new("heading", heading),
                 KeyedView::new("body", body),

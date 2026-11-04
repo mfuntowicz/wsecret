@@ -1,5 +1,5 @@
-//! Source-level pins for the two view-layout fixes whose facts live only in
-//! `src/ui/views.rs` (`docs/UI-DESIGN.md` §11, post-audit fixes 2 and 4).
+//! Source-level pins for the view-layout fixes whose facts live only in
+//! `src/ui/views.rs` (`docs/UI-DESIGN.md` §11, `docs/UI-REDESIGN.md` §5/§7).
 //!
 //! Why source scans: `windows-reactor` 0.100 exposes no introspectable view
 //! tree outside its own test harness (`ViewKind` is crate-private), so an
@@ -13,12 +13,14 @@
 /// The view source under test (stable path: this file lives in `tests/`).
 const VIEWS: &str = include_str!("../src/ui/views.rs");
 
-/// Post-audit fix 2 (`docs/UI-DESIGN.md` §11): **`Enter` must never copy a
-/// secret.** The only `Enter` accelerator in the whole UI binds `Msg::Unlock`
-/// (via `unlock_enter_accelerator`, which takes no message precisely so no
-/// other binding can be built), `Msg::Copy` is click-only, and the only
-/// accelerators in the codebase are the two the pinned toolkit supports:
-/// `Enter` and `Ctrl+R` (`docs/APP-UX.md` §2).
+/// Post-audit fix 2 (`docs/UI-DESIGN.md` §11), extended by `docs/UI-REDESIGN.md`
+/// §7: **no accelerator maps to `Msg::Copy`.**
+///
+/// `Enter` has exactly two bindings, both structural helpers that take no
+/// clipboard-reaching message: `unlock_enter_accelerator` (Unlock) and
+/// `select_first_accelerator` (select the first match / open the group at the
+/// group level — a selection change or a level change, never a clipboard
+/// write). Copy stays a deliberate click.
 #[test]
 fn fix2_enter_is_never_bound_to_copy() {
     // "AcceleratorKey::Enter" is spelled through the join so this test's own
@@ -26,12 +28,12 @@ fn fix2_enter_is_never_bound_to_copy() {
     let enter = ["AcceleratorKey", "Enter"].join("::");
     assert_eq!(
         VIEWS.matches(&enter).count(),
-        // The one binding lives in `unlock_enter_accelerator`.
-        1,
-        "Enter must be bound in exactly one place (unlock_enter_accelerator)"
+        // The two bindings named above, one each.
+        2,
+        "Enter is bound in exactly two places (unlock, select-first-match)"
     );
 
-    // Every accelerator binding in the file goes through one of the two
+    // Every accelerator binding in the file goes through one of the three
     // helpers; no ad-hoc `key_accelerators(...)` may appear.
     for line in VIEWS
         .lines()
@@ -39,8 +41,9 @@ fn fix2_enter_is_never_bound_to_copy() {
     {
         assert!(
             line.contains("unlock_enter_accelerator(context)")
+                || line.contains("select_first_accelerator(context")
                 || line.contains("refresh_accelerator(context)"),
-            "only unlock_enter_accelerator / refresh_accelerator may bind keys: {line}"
+            "only the three named helpers may bind keys: {line}"
         );
     }
 
@@ -54,6 +57,26 @@ fn fix2_enter_is_never_bound_to_copy() {
         assert!(
             !line.to_ascii_lowercase().contains("accelerat"),
             "Copy must not carry a key accelerator: {line}"
+        );
+    }
+
+    // No helper that builds accelerators may reach the clipboard: the three
+    // closures are the only message sources inside one.
+    for (name, message) in [
+        ("unlock_enter_accelerator", "Msg::Unlock"),
+        ("select_first_accelerator", "Msg::SelectFirstMatch"),
+        ("refresh_accelerator", "Msg::Refresh"),
+    ] {
+        let start = VIEWS
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("{name} exists"));
+        let body = &VIEWS[start..];
+        let end = body.find("\n}").expect("the helper closes");
+        let body = &body[..end];
+        assert!(body.contains(message), "{name} builds {message}");
+        assert!(
+            !body.contains(&copy_msg) && !body.to_ascii_lowercase().contains("reveal"),
+            "{name} must not reach copy or reveal"
         );
     }
 }
@@ -82,5 +105,45 @@ fn fix4_ssh_page_content_fills_its_column() {
     assert!(
         stretch_rows >= 2,
         "grid rows are explicitly stretched (found {stretch_rows} stretch sites)"
+    );
+}
+
+/// `DEVIATIONS.md` D29: the `PasswordBox` is bound **two-way**, and that is load
+/// bearing — `.password(self.passphrase.to_string())` writes the model's value
+/// (a write only lands when the value really changed, so the caret is never
+/// touched), and `on_password_changed` keeps the model equal to the box's text,
+/// so every planned write is value-equal and XAML's dependency-property
+/// equality check discards it. The two documented killers must never come back:
+/// `password_optional(None)` (the toolkit's `ClearProperty` — "it removes the
+/// written character every time I hit a key") and a write that is not the box's
+/// text. The Windows Hello plate (`DEVIATIONS.md` D41) must not regress any of
+/// this.
+#[test]
+fn d29_the_password_box_stays_two_way_bound() {
+    // Exactly one bound `PasswordBox` property write: the model's value.
+    let writes = VIEWS.matches(".password(").count();
+    assert_eq!(
+        writes, 1,
+        "exactly one .password( write, on the passphrase box"
+    );
+    assert!(
+        VIEWS.contains(".password(self.passphrase.to_string())"),
+        "the box is bound to the model (the write half of the two-way binding, D29)"
+    );
+    // The other half: the box's edits flow back into the model, redacted.
+    assert!(
+        VIEWS.contains("on_password_changed"),
+        "the box's edits flow back into the model (the read half, D29)"
+    );
+    assert!(
+        VIEWS.contains("Msg::PassphraseChanged(Redacted(value))"),
+        "the edit path goes through the redacted wrapper (R3-L-02)"
+    );
+    // `password_optional` is `ClearProperty`: it *empties* the property on every
+    // render — the reported character-eating defect. The call form must never
+    // return (the D29 comments may keep naming it as the thing that broke).
+    assert!(
+        !VIEWS.contains(".password_optional("),
+        "the ClearProperty path must never come back (D29)"
     );
 }
