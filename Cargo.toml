@@ -4,6 +4,8 @@ members = [
     "crates/hydrogen-sys",
     "crates/wsecret-core",
     "crates/wsecret-ssh",
+    "crates/wsecret-ops",
+    "crates/wsecret-import",
     "crates/wsecret-cli",
     "crates/wsecret-session",
     "crates/wsecret-app",
@@ -12,7 +14,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.95"
 license = "ISC"
 publish = false
 
@@ -20,6 +22,8 @@ publish = false
 hydrogen-sys = { path = "crates/hydrogen-sys" }
 wsecret-core = { path = "crates/wsecret-core" }
 wsecret-ssh = { path = "crates/wsecret-ssh" }
+wsecret-ops = { path = "crates/wsecret-ops" }
+wsecret-import = { path = "crates/wsecret-import" }
 wsecret-cli = { path = "crates/wsecret-cli" }
 
 [workspace.lints.rust]
