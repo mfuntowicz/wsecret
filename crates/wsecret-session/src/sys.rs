@@ -24,7 +24,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use wsecret_core::Zeroizing;
+use wsecret_core::{Zeroize, Zeroizing};
 
 use crate::error::Result;
 use crate::machine::Event;
@@ -62,11 +62,48 @@ pub trait WindowEvents: std::fmt::Debug {
 
     /// The window is going away: evict and stop.
     fn on_destroy(&mut self);
+
+    /// Fill the flyout: state + the entry names it lists (never secrets).
+    ///
+    /// Called when the panel is about to be shown and, for a **visible** panel,
+    /// again whenever the helper reports a state change (SECURITY-R5 SA-9: a
+    /// hidden panel is not refreshed — it was already reset by `hide_panel`, and
+    /// re-reading the store for it would unlock the store on every status post).
+    /// The default is a locked, empty panel, so a `WindowEvents` implementation
+    /// that has no store (a test double) still paints.
+    fn on_panel_open(&mut self) -> crate::panel::PanelModel {
+        crate::panel::PanelModel::locked()
+    }
+
+    /// The flyout is about to be shown (a deliberate open, not a status refresh).
+    ///
+    /// SECURITY-R5 SA-9: an implementation that caches [`Self::on_panel_open`]'s
+    /// result must drop it here, so an entry written since the last open shows up
+    /// and a deliberate open always reads the store.
+    fn on_panel_shown(&mut self) {}
+
+    /// The flyout was hidden: forget the names.
+    ///
+    /// SECURITY-R5 SA-1/W-2 requires that no name survives a hide, so a cache
+    /// behind [`Self::on_panel_open`] has to be dropped here as well.
+    fn on_panel_hidden(&mut self) {}
+
+    /// The user activated `name` in the flyout: copy it. Returns the footer note
+    /// (`✓ copied` or a short, non-secret error).
+    fn on_panel_copy(&mut self, _name: &str) -> String {
+        "unlock from the tray menu".to_string()
+    }
+
+    /// The clipboard-clear timer fired ([`crate::clipboard::CLEAR_AFTER_MS`]).
+    fn on_clipboard_timer(&mut self) {}
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::{Duration, Event, Path, Result, TrayStatus, WindowEvents, Zeroizing};
+    use super::{
+        decode_console_units, startup_warnings, status_refreshes_panel, Duration, Event, Path,
+        Result, TrayStatus, WindowEvents, Zeroizing,
+    };
     use crate::error::Error;
     use crate::machine::{
         self, WTS_SESSION_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
@@ -131,6 +168,7 @@ mod imp {
     const WTS_SESSIONSTATE_UNLOCK: i32 = 1;
 
     const WM_DESTROY: u32 = 0x0002;
+    const WM_NCDESTROY: u32 = 0x0082;
     const WM_CLOSE: u32 = 0x0010;
 
     /// `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` / `CTRL_CLOSE_EVENT`.
@@ -155,9 +193,6 @@ mod imp {
     const NIF_MESSAGE: u32 = 0x1;
     const NIF_ICON: u32 = 0x2;
     const NIF_TIP: u32 = 0x4;
-
-    /// `IDI_APPLICATION` as `MAKEINTRESOURCE(32512)`.
-    const IDI_APPLICATION: usize = 32512;
 
     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
 
@@ -1020,11 +1055,16 @@ mod imp {
         }
 
         /// Read one line (at most `max` UTF-16 units), including its CRLF.
-        pub fn read_line(&mut self, max: usize) -> Result<Vec<u8>> {
+        ///
+        /// SECURITY-R5 W-5: the UTF-16 read buffer, the UTF-8 result and the
+        /// per-character scratch are all `Zeroizing`, so no passphrase copy is
+        /// left on the heap or the stack (the R4-06 class, this time in the
+        /// key-holding process).
+        pub fn read_line(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>> {
             if max == 0 {
                 return Err(Error::InputTooLong);
             }
-            let mut buffer = vec![0u16; max];
+            let mut buffer: Zeroizing<Vec<u16>> = Zeroizing::new(vec![0u16; max]);
             let mut read = 0u32;
             // SAFETY: `buffer` is a live `max`-element allocation, `read` is a valid
             // out-parameter and `self.input` is a live console handle.
@@ -1044,9 +1084,7 @@ mod imp {
             if read == 0 {
                 return Err(Error::InputClosed);
             }
-            let units = buffer.get(..read).unwrap_or(&buffer[..]);
-            let text = String::from_utf16(units).map_err(|_| Error::InvalidInput)?;
-            Ok(text.into_bytes())
+            decode_console_units(&mut buffer, read)
         }
     }
 
@@ -1169,6 +1207,10 @@ mod imp {
     struct WindowContext {
         events: Box<dyn WindowEvents>,
         with_tray: bool,
+        /// What the flyout is showing (names only — never a secret).
+        panel: crate::panel::PanelModel,
+        /// The flyout window, created on first use.
+        panel_hwnd: Handle,
         /// Whether a WTS-**verified** lock was observed (SECURITY-R3 R3-H-01 for the
         /// existence of the check, SECURITY-R4 R4-02 for the "verified" part: a
         /// posted lock message must not arm this latch, or a posted lock+unlock pair
@@ -1223,7 +1265,11 @@ mod imp {
                 // direction, and refusing a real lock would be the worse failure.
                 if let Some(event) = Event::from_wts(wparam as u32) {
                     let message_session = lparam as u32;
-                    let own_session = own_session_id().unwrap_or(0);
+                    // SECURITY-R5 SA-8: **not** `unwrap_or(0)`. A failed query used to
+                    // read as "our session is 0", which a forged `lParam = 0` matched
+                    // exactly; the `Option` makes the notification unconfirmable
+                    // instead (refused for an unlock, still taken for an eviction).
+                    let own_session = own_session_id();
                     // Asked for both directions: an unlock needs it to accept, a lock
                     // needs it to arm the latch.
                     let locked_now = match event {
@@ -1256,17 +1302,29 @@ mod imp {
             WM_TIMER => {
                 if wparam == TIMER_IDLE {
                     context.events.on_timer();
+                } else if wparam == TIMER_CLIPBOARD {
+                    context.events.on_clipboard_timer();
                 }
                 0
             }
             WM_APP_STATUS => {
                 refresh_tooltip(hwnd, context);
+                // SECURITY-R5 SA-9: only a *visible* flyout is re-filled. A hidden
+                // one was already reset by `hide_panel`, and refreshing it would
+                // open and unlock the store on every status post (and race a
+                // running `wsecret set` for the file).
+                if status_refreshes_panel(context.panel_hwnd != NULL, is_panel_visible(context)) {
+                    refresh_panel(context);
+                }
                 0
             }
             WM_APP_TRAY => {
                 // Legacy (pre-version-4) notification: lParam is the mouse message.
                 match (lparam as u32) & 0xFFFF {
-                    WM_LBUTTONUP | WM_RBUTTONUP => {
+                    // Left click toggles the flyout (the owner's "tray app"), the
+                    // right click keeps the classic context menu.
+                    WM_LBUTTONUP => toggle_panel(hwnd, context),
+                    WM_RBUTTONUP => {
                         let command = show_menu(hwnd, context);
                         if command != 0 {
                             context.events.on_command(command);
@@ -1287,6 +1345,13 @@ mod imp {
                 0
             }
             WM_DESTROY => {
+                if context.panel_hwnd != NULL {
+                    // SAFETY: the panel is our window and is not used after this.
+                    unsafe {
+                        DestroyWindow(context.panel_hwnd);
+                    }
+                    context.panel_hwnd = NULL;
+                }
                 context.events.on_destroy();
                 // REVIEW-R3 R3-17: delete the icon *before* the window handle
                 // dies. `NIM_DELETE` is keyed on the (hwnd, id) pair, so doing it
@@ -1393,12 +1458,890 @@ mod imp {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // The tray panel: a narrow, tall flyout with the entry names.
+    //
+    // Owner request (and `docs/DEVIATIONS.md` D24): bottom-right, above the
+    // taskbar, taller than wide — 300 x 460 DIP. Raw Win32 + GDI, like the rest
+    // of this process: the logon helper must not link a UI toolkit.
+    // -----------------------------------------------------------------------
+
+    /// The flyout's window class.
+    const PANEL_CLASS: &str = "wsecret-session-panel";
+
+    const WM_PAINT: u32 = 0x000F;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WA_INACTIVE: usize = 0;
+    const VK_UP: usize = 0x26;
+    const VK_DOWN: usize = 0x28;
+    const VK_RETURN: usize = 0x0D;
+    const VK_ESCAPE: usize = 0x1B;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const DT_LEFT: u32 = 0x0000;
+    const DT_RIGHT: u32 = 0x0002;
+    const DT_SINGLELINE: u32 = 0x0020;
+    const DT_VCENTER: u32 = 0x0004;
+    const DT_END_ELLIPSIS: u32 = 0x8000;
+    /// `DT_CALCRECT`: measure the text instead of drawing it.
+    const DT_CALCRECT: u32 = 0x0400;
+    const DEFAULT_CHARSET: u32 = 1;
+    const CLEARTYPE_QUALITY: u32 = 5;
+
+    /// Identifier of the clipboard-clear timer.
+    const TIMER_CLIPBOARD: usize = 2;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    impl Rect {
+        fn empty() -> Rect {
+            Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: Handle,
+        erase: i32,
+        paint: Rect,
+        restore: i32,
+        inc_update: i32,
+        reserved: [u8; 32],
+    }
+
+    impl PaintStruct {
+        fn zeroed() -> PaintStruct {
+            PaintStruct {
+                hdc: NULL,
+                erase: 0,
+                paint: Rect::empty(),
+                restore: 0,
+                inc_update: 0,
+                reserved: [0; 32],
+            }
+        }
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClientRect(hwnd: Handle, rect: *mut Rect) -> i32;
+        fn InvalidateRect(hwnd: Handle, rect: *const Rect, erase: i32) -> i32;
+        fn ShowWindow(hwnd: Handle, command: i32) -> i32;
+        fn IsWindow(hwnd: Handle) -> i32;
+        fn IsWindowVisible(hwnd: Handle) -> i32;
+        fn GetForegroundWindow() -> Handle;
+        fn GetFocus() -> Handle;
+        fn ScreenToClient(hwnd: Handle, point: *mut Point) -> i32;
+        fn SetFocus(hwnd: Handle) -> Handle;
+        fn SetWindowPos(
+            hwnd: Handle,
+            after: Handle,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+        fn BeginPaint(hwnd: Handle, paint: *mut PaintStruct) -> Handle;
+        fn EndPaint(hwnd: Handle, paint: *const PaintStruct) -> i32;
+        fn GetDpiForWindow(hwnd: Handle) -> u32;
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, winini: u32) -> i32;
+        fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
+        fn SetProcessDpiAwarenessContext(value: Handle) -> i32;
+        fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {}
+
+    // The window's own corner. `dwmapi` is part of the OS, so this adds no
+    // dependency — the same call `wsecret-app`'s tray makes, copied verbatim so
+    // both surfaces round the same way (`docs/UI-CRITIQUE-R6.md` §2 item 3).
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: Handle,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> Handle;
+        fn DeleteObject(object: Handle) -> i32;
+        fn GetStockObject(index: i32) -> Handle;
+        fn RoundRect(
+            dc: Handle,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
+        fn CreateFontW(
+            height: i32,
+            width: i32,
+            escapement: i32,
+            orientation: i32,
+            weight: i32,
+            italic: u32,
+            underline: u32,
+            strike_out: u32,
+            charset: u32,
+            out_precision: u32,
+            clip_precision: u32,
+            quality: u32,
+            pitch: u32,
+            face: *const u16,
+        ) -> Handle;
+        fn SelectObject(dc: Handle, object: Handle) -> Handle;
+        fn SetTextColor(dc: Handle, color: u32) -> u32;
+        fn SetBkMode(dc: Handle, mode: i32) -> i32;
+        fn DrawTextW(dc: Handle, text: *const u16, count: i32, rect: *mut Rect, format: u32)
+            -> i32;
+    }
+
+    const HWND_TOPMOST: Handle = -1isize as Handle;
+    /// `NULL_PEN`: a `RoundRect` fill without an outline.
+    const NULL_PEN: i32 = 8;
+    /// `DWMWA_WINDOW_CORNER_PREFERENCE`.
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    /// `DWMWCP_ROUND`.
+    const DWMWCP_ROUND: i32 = 2;
+    /// The radius of a row band and of the window corner, in DIP: the app's
+    /// `R_CONTROL` (4). One family, two surfaces (`docs/UI-CRITIQUE-R6.md` §2
+    /// item 3).
+    const PANEL_RADIUS: i32 = 4;
+
+    /// Arm the clipboard-clear timer ([`wsecret_ops::clipboard::CLEAR_AFTER_MS`]).
+    ///
+    /// The clipboard policy itself is shared (`wsecret-ops`); the timer belongs to
+    /// the window that owns the message loop. A failure is returned, never ignored
+    /// (SECURITY-R5 W-6/SA-4): without the timer no 30 s clear would ever run, and
+    /// the caller clears the pending copy immediately instead.
+    pub fn arm_clipboard_timer(hwnd: isize) -> Result<()> {
+        // SAFETY: `hwnd` is the live tray window, and a timer on it is cancelled by
+        // the window's destruction. `SetTimer` replaces an existing timer with the
+        // same id.
+        let timer = unsafe {
+            SetTimer(
+                hwnd as Handle,
+                TIMER_CLIPBOARD,
+                wsecret_ops::clipboard::CLEAR_AFTER_MS,
+                ptr::null(),
+            )
+        };
+        if timer == 0 {
+            return Err(last_error("arming the clipboard clear timer"));
+        }
+        Ok(())
+    }
+
+    /// The panel's scale factor (DIP -> device pixels).
+    fn panel_scale(hwnd: Handle) -> i32 {
+        // SAFETY: any handle is accepted; 0 means "use the system DPI".
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 {
+            1
+        } else {
+            (dpi as i32 / 96).max(1)
+        }
+    }
+
+    /// Dark or light, following the personalisation setting.
+    fn panel_light_theme() -> bool {
+        matches!(
+            registry_get_dword(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                "AppsUseLightTheme"
+            ),
+            Ok(Some(1))
+        )
+    }
+
+    struct Theme {
+        background: u32,
+        text: u32,
+        muted: u32,
+        hover: u32,
+        selected: u32,
+        border: u32,
+    }
+
+    fn panel_theme() -> Theme {
+        if panel_light_theme() {
+            Theme {
+                background: 0x00F3_F3F3,
+                text: 0x001B_1B1B,
+                muted: 0x0060_6060,
+                hover: 0x00E9_E9E9,
+                selected: 0x00DC_DCDC,
+                border: 0x00C9_C9C9,
+            }
+        } else {
+            Theme {
+                background: 0x0020_2020,
+                text: 0x00F2_F2F2,
+                muted: 0x009A_9A9A,
+                hover: 0x002A_2A2A,
+                selected: 0x0036_3636,
+                border: 0x003A_3A3A,
+            }
+        }
+    }
+
+    fn create_font(scale: i32, size: i32, weight: i32) -> Handle {
+        let face = wide("Segoe UI");
+        // SAFETY: the face name is NUL-terminated and outlives the call.
+        unsafe {
+            CreateFontW(
+                -size * scale,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                face.as_ptr(),
+            )
+        }
+    }
+
+    fn fill_rect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32, colour: u32) {
+        // SAFETY: `dc` is a live device context; the brush is created, used and
+        // deleted here.
+        unsafe {
+            let brush = CreateSolidBrush(colour);
+            if brush != NULL {
+                let rect = Rect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                FillRect(dc, &rect, brush);
+                DeleteObject(brush);
+            }
+        }
+    }
+
+    /// Fill a rectangle with `PANEL_RADIUS` rounded corners — the row bands.
+    ///
+    /// `RoundRect` draws with the DC's current pen *and* brush, so the pen is
+    /// switched to `NULL_PEN` for this fill and both originals are restored.
+    fn fill_round_rect(
+        dc: Handle,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        radius: i32,
+        colour: u32,
+    ) {
+        // SAFETY: `dc` is a live device context; the brush and the pen are
+        // selected and restored here, and the brush is deleted after use.
+        unsafe {
+            let brush = CreateSolidBrush(colour);
+            let pen = GetStockObject(NULL_PEN);
+            if brush != NULL && pen != NULL {
+                let previous_brush = SelectObject(dc, brush);
+                let previous_pen = SelectObject(dc, pen);
+                // The last two arguments are the corner ellipse's width/height:
+                // the diameter of the radius, so `PANEL_RADIUS` is the visible r4.
+                RoundRect(dc, left, top, right, bottom, radius * 2, radius * 2);
+                SelectObject(dc, previous_pen);
+                SelectObject(dc, previous_brush);
+            }
+            if brush != NULL {
+                DeleteObject(brush);
+            }
+        }
+    }
+
+    /// `DWMWA_WINDOW_CORNER_PREFERENCE = ROUND`, exactly as
+    /// `crates/wsecret-app/src/tray.rs` does it.
+    ///
+    /// Best effort: on a build without the attribute the call fails and the flyout
+    /// keeps the corner it had, which is cosmetic — nothing in the copy path or the
+    /// session watch depends on it.
+    fn round_panel_corner(hwnd: Handle) {
+        if hwnd == NULL {
+            return;
+        }
+        let preference = DWMWCP_ROUND;
+        // SAFETY: `hwnd` is the panel this process just created; the attribute takes
+        // a 4-byte integer and the size passed is exactly that.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &preference as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    fn draw_text(dc: Handle, text: &str, rect: &mut Rect, colour: u32) {
+        draw_text_aligned(dc, text, rect, colour, DT_LEFT);
+    }
+
+    /// Draw `text` in `rect` with `align` (`DT_LEFT`/`DT_RIGHT`) added to the
+    /// one-line/ellipsis format every flyout text uses.
+    fn draw_text_aligned(dc: Handle, text: &str, rect: &mut Rect, colour: u32, align: u32) {
+        let units = wide(text);
+        // SAFETY: `dc` is live, `units` is NUL-terminated and outlives the call,
+        // `rect` is writable.
+        unsafe {
+            SetTextColor(dc, colour);
+            DrawTextW(
+                dc,
+                units.as_ptr(),
+                (units.len() - 1) as i32,
+                rect,
+                align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
+    /// How wide `text` renders in the DC's current font, in physical pixels.
+    ///
+    /// `DrawTextW` with `DT_CALCRECT` is the only measurement GDI offers without
+    /// creating a second font; it writes the box into the rect it is given.
+    fn text_width(dc: Handle, text: &str) -> i32 {
+        let units = wide(text);
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `dc` is live, `units` is NUL-terminated, and `rect` is a writable
+        // out-parameter for `DT_CALCRECT`.
+        unsafe {
+            DrawTextW(
+                dc,
+                units.as_ptr(),
+                (units.len() - 1) as i32,
+                &mut rect,
+                DT_CALCRECT | DT_SINGLELINE,
+            );
+        }
+        rect.right.saturating_sub(rect.left)
+    }
+
+    /// Paint one frame of the flyout from [`WindowContext::panel`].
+    fn paint_panel(hwnd: Handle, context: &WindowContext) {
+        let mut paint = PaintStruct::zeroed();
+        // SAFETY: `paint` is a writable PAINTSTRUCT and `hwnd` is live.
+        let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+        if dc == NULL {
+            return;
+        }
+        // SAFETY: `dc` is live; transparent text has no background box.
+        unsafe {
+            SetBkMode(dc, 1);
+        }
+        let mut client = Rect::empty();
+        // SAFETY: `client` is writable, `hwnd` is live.
+        unsafe { GetClientRect(hwnd, &mut client) };
+        let scale = panel_scale(hwnd);
+        let theme = panel_theme();
+        let panel = &context.panel;
+        fill_rect(dc, 0, 0, client.right, client.bottom, theme.background);
+        let pad = crate::panel::PAD * scale;
+
+        // The app's ramp, not a second one: `BodyStrong` 14/600 for the title,
+        // `Caption` 12 for the state line and the footer, `Body` 14 for the names.
+        // The flyout used GDI 16/12/14, i.e. a type scale the product does not own
+        // (`docs/UI-CRITIQUE-R6.md` §2 item 3).
+        let title_font = create_font(scale, 14, 600);
+        let small_font = create_font(scale, 12, 400);
+        let body_font = create_font(scale, 14, 400);
+        let radius = PANEL_RADIUS * scale;
+        // SAFETY: fonts and DC are live; the original object is restored below.
+        let previous = unsafe { SelectObject(dc, title_font) };
+        let mut rect = Rect {
+            left: pad,
+            top: 12 * scale,
+            right: client.right - pad,
+            bottom: 20 * scale + 12 * scale,
+        };
+        draw_text(dc, "wsecret", &mut rect, theme.text);
+        // SAFETY: the small font replaces the previous selection on the live DC.
+        unsafe {
+            SelectObject(dc, small_font);
+        }
+        let mut state_rect = Rect {
+            left: pad,
+            top: 34 * scale,
+            right: client.right - pad,
+            bottom: 34 * scale + 18 * scale,
+        };
+        draw_text(dc, &panel.state_line(), &mut state_rect, theme.muted);
+
+        // Rows: 4 DIP rounded bands (the app's `R_CONTROL`), inset 2 DIP inside the
+        // 36 DIP pitch, so a hover/selection band reads as a plate and not as a
+        // square strip across the flyout.
+        unsafe {
+            SelectObject(dc, body_font);
+        }
+        // The row reads like the window's row (`docs/DEVIATIONS.md` D38): the label
+        // (name without its vault, `· TOTP` when it is one) on the left and the vault
+        // as a **muted trailing caption** on the right. Only the rendering changes —
+        // `panel.names` keeps the full store name for the copy path.
+        let gap = 8 * scale;
+        for index in panel.first..panel.first + crate::panel::VISIBLE_ROWS as usize {
+            let Some(label) = panel.row_label(index) else {
+                break;
+            };
+            let Some(caption) = panel.vault_caption(index) else {
+                break;
+            };
+            let Some((top, bottom)) = panel.row_band(index) else {
+                continue;
+            };
+            let (top, bottom) = (top * scale, bottom * scale);
+            let colour = if panel.selected == Some(index) {
+                Some(theme.selected)
+            } else if panel.hover == Some(index) {
+                Some(theme.hover)
+            } else {
+                None
+            };
+            if let Some(colour) = colour {
+                fill_round_rect(
+                    dc,
+                    pad / 2,
+                    top + 2 * scale,
+                    client.right - pad / 2,
+                    bottom - 2 * scale,
+                    radius,
+                    colour,
+                );
+            }
+            // The caption is `Caption 12` (the app's trailing vault), the name stays
+            // `Body 14`; both are measured in their own font.
+            unsafe {
+                SelectObject(dc, small_font);
+            }
+            let caption_width = text_width(dc, &caption);
+            let mut caption_rect = Rect {
+                left: client.right - pad - caption_width,
+                top,
+                right: client.right - pad,
+                bottom,
+            };
+            draw_text_aligned(
+                dc,
+                &caption,
+                &mut caption_rect,
+                theme.muted,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
+            unsafe {
+                SelectObject(dc, body_font);
+            }
+            let mut rect = Rect {
+                left: pad,
+                top,
+                // Never run under the caption: the label ellipsises inside its own cell.
+                right: (client.right - pad - caption_width - gap).max(pad + 1),
+                bottom,
+            };
+            draw_text(dc, &label, &mut rect, theme.text);
+        }
+
+        // Footer.
+        unsafe {
+            SelectObject(dc, small_font);
+        }
+        let mut footer = Rect {
+            left: pad,
+            top: client.bottom - crate::panel::FOOTER_H * scale,
+            right: client.right - pad,
+            bottom: client.bottom,
+        };
+        draw_text(dc, &panel.footer(), &mut footer, theme.muted);
+
+        // A hairline frame on all four sides (the popup has no system border, so
+        // the flyout still reads as a surface against the desktop).
+        let hair = scale.max(1);
+        fill_rect(dc, 0, 0, client.right, hair, theme.border);
+        fill_rect(
+            dc,
+            0,
+            client.bottom - hair,
+            client.right,
+            client.bottom,
+            theme.border,
+        );
+        fill_rect(dc, 0, 0, hair, client.bottom, theme.border);
+        fill_rect(
+            dc,
+            client.right - hair,
+            0,
+            client.right,
+            client.bottom,
+            theme.border,
+        );
+
+        // SAFETY: restoring the original object and deleting what we created keeps
+        // the DC's object table consistent; `EndPaint` releases the DC.
+        unsafe {
+            SelectObject(dc, previous);
+            DeleteObject(title_font);
+            DeleteObject(small_font);
+            DeleteObject(body_font);
+            EndPaint(hwnd, &paint);
+        }
+    }
+
+    /// Refresh the model from the helper, then repaint.
+    fn refresh_panel(context: &mut WindowContext) {
+        context.panel = context.events.on_panel_open();
+        if context.panel_hwnd != NULL {
+            // SAFETY: the handle is live; a null rect repaints everything.
+            unsafe {
+                InvalidateRect(context.panel_hwnd, ptr::null(), 1);
+            }
+        }
+    }
+
+    /// Whether the flyout is currently on screen (SECURITY-R5 SA-9).
+    ///
+    /// False when it has not been created yet (nothing to refresh) and false after
+    /// `hide_panel`, which is the case the status path must not refresh.
+    fn is_panel_visible(context: &WindowContext) -> bool {
+        if context.panel_hwnd == NULL {
+            return false;
+        }
+        // SAFETY: `IsWindowVisible` accepts any handle; it returns 0 for a handle
+        // that is no longer a window, which reads as "not visible" — the safe side.
+        unsafe { IsWindowVisible(context.panel_hwnd) != 0 }
+    }
+
+    /// Hide the flyout and forget the names it was showing (SECURITY-R5 SA-1).
+    fn hide_panel(hwnd: Handle, context: &mut WindowContext) {
+        // SAFETY: `hwnd` is the live panel; hiding a visible or hidden window is
+        // valid.
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        context.panel = crate::panel::PanelModel::locked();
+        // SECURITY-R5 SA-9: whatever the helper cached for the flyout goes with the
+        // names (SA-1/W-2: nothing may survive a hide).
+        context.events.on_panel_hidden();
+    }
+
+    /// Show or hide the flyout. On show it is anchored to the bottom-right of the
+    /// work area (above the taskbar) and refreshed from the helper.
+    fn toggle_panel(hwnd: Handle, context: &mut WindowContext) {
+        if context.panel_hwnd != NULL {
+            // SECURITY-R5 W-3: a posted `WM_CLOSE` destroys the panel without the
+            // tray knowing. Revalidate before use so a recycled handle is never
+            // driven, and re-create below when it is gone.
+            // SAFETY: any handle is accepted; 0 means it is no longer a window.
+            if unsafe { IsWindow(context.panel_hwnd) } == 0 {
+                context.panel_hwnd = NULL;
+            }
+        }
+        if context.panel_hwnd == NULL {
+            let class = wide(PANEL_CLASS);
+            // SAFETY: no arguments; the module handle is this process's.
+            let instance = unsafe { GetModuleHandleW(ptr::null()) };
+            // SAFETY: `LoadCursorW(NULL, IDC_ARROW)` is the documented arrow cursor.
+            let cursor = unsafe { LoadCursorW(NULL, 32512 as *const u16) };
+            let wc = WndClassW {
+                style: 0,
+                window_proc: Some(panel_proc),
+                class_extra: 0,
+                window_extra: 0,
+                instance,
+                icon: NULL,
+                cursor,
+                background: NULL,
+                menu_name: ptr::null(),
+                class_name: class.as_ptr(),
+            };
+            // SAFETY: `wc` is fully initialised and `class` outlives the call.
+            unsafe {
+                RegisterClassW(&wc);
+            }
+            let title = wide("wsecret");
+            // SAFETY: both strings are NUL-terminated and outlive the call; the
+            // panel is a tool window (no taskbar button), topmost so it sits over
+            // the taskbar area, and borderless (GDI paints the frame).
+            let panel = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    class.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    NULL,
+                    NULL,
+                    instance,
+                    ptr::null_mut(),
+                )
+            };
+            if panel == NULL {
+                context
+                    .events
+                    .on_warning("the tray panel could not be created");
+                return;
+            }
+            // SAFETY: the panel is live and `context` outlives it (the tray window
+            // owns the same context and destroys the panel first).
+            unsafe {
+                SetWindowLongPtrW(panel, GWLP_USERDATA, context as *mut WindowContext as isize);
+            }
+            // The window's own corner, exactly like the app's tray bar: a rounded
+            // OS frame over our own 4 DIP radii (`docs/UI-CRITIQUE-R6.md` §2 item
+            // 3). Cosmetic only — a build without the attribute ignores it.
+            round_panel_corner(panel);
+            context.panel_hwnd = panel;
+        }
+        let panel = context.panel_hwnd;
+        // SAFETY: `panel` is live (revalidated above).
+        let visible = unsafe { IsWindowVisible(panel) } != 0;
+        if visible {
+            hide_panel(panel, context);
+            return;
+        }
+        // SECURITY-R5 SA-9: this is a deliberate open, so the helper must re-read
+        // the store instead of serving its cached list.
+        context.events.on_panel_shown();
+        refresh_panel(context);
+        let scale = panel_scale(panel);
+        // Content-sized: the list is 300 × 460 DIP, the locked plate is only as
+        // tall as its header, one line and its footer — the state used to be a
+        // 460 DIP void with one sentence at the bottom (`docs/UI-CRITIQUE-R6.md`
+        // §2 item 3).
+        let (panel_w, panel_h) = crate::panel::panel_size(context.panel.state);
+        let width = panel_w * scale;
+        let height = panel_h * scale;
+        let mut work = Rect::empty();
+        // SAFETY: `work` is writable and the query needs no privileges.
+        let got = unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut Rect as *mut c_void, 0)
+        };
+        let (right, bottom) = if got != 0 {
+            (work.right, work.bottom)
+        } else {
+            (1280, 720)
+        };
+        let x = (right - width - 8 * scale).max(0);
+        let y = (bottom - height - 8 * scale).max(0);
+        // SAFETY: `panel` is live; the placement and show are the documented way
+        // to move and reveal a topmost popup.
+        unsafe {
+            SetWindowPos(panel, HWND_TOPMOST, x, y, width, height, 0);
+            ShowWindow(panel, SW_SHOW);
+            SetForegroundWindow(panel);
+            SetFocus(panel);
+            InvalidateRect(panel, ptr::null(), 1);
+        }
+        let _ = hwnd;
+    }
+
+    /// Whether `msg` destroys the flyout's window, so `panel_hwnd` must be
+    /// forgotten (SECURITY-R5 W-3). One posted `WM_CLOSE` used to leave a
+    /// dangling handle and kill the flyout for the rest of the process.
+    pub fn panel_message_destroys_handle(msg: u32) -> bool {
+        msg == WM_DESTROY || msg == WM_NCDESTROY
+    }
+
+    /// The flyout's window procedure.
+    ///
+    /// SAFETY: registered for `PANEL_CLASS` on the tray thread; every argument is
+    /// the message's, and the only state is the `WindowContext` in
+    /// `GWLP_USERDATA` (live, uniquely borrowed by the single-threaded loop).
+    unsafe extern "system" fn panel_proc(
+        hwnd: Handle,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        // SAFETY: see the doc comment; a null context means a pre-create message.
+        let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowContext;
+        if context.is_null() {
+            // SAFETY: forwarding to the default handler is always valid.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        // SAFETY: the pointer is live and uniquely borrowed by the message loop.
+        let context = unsafe { &mut *context };
+        if panel_message_destroys_handle(msg) {
+            // SECURITY-R5 W-3: the handle is about to be invalid. Forget it (the
+            // next toggle re-creates the panel) and detach the context so no
+            // later message on a dying window dereferences it.
+            context.panel_hwnd = NULL;
+            // SAFETY: `hwnd` is being destroyed; clearing its user data is valid
+            // and prevents a stale pointer from being used again.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            // SAFETY: forwarding a destruction message with the arguments we were
+            // given is always valid.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let scale = panel_scale(hwnd);
+        match msg {
+            WM_PAINT => {
+                paint_panel(hwnd, context);
+                0
+            }
+            WM_MOUSEMOVE => {
+                let y = ((lparam as u32) >> 16) as i16 as i32;
+                let hover = context.panel.row_at(y / scale);
+                if context.panel.hover != hover {
+                    context.panel.hover = hover;
+                    // SAFETY: `hwnd` is live.
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                // SECURITY-R5 SA-1 = W-2: never trust `lParam` — a posted message
+                // carries any coordinates and moves no pointer. Hit-test the real
+                // cursor, and only copy when the panel is visible and foreground.
+                let mut point = Point::default();
+                // SAFETY: `point` is a valid out-parameter.
+                let got = unsafe { GetCursorPos(&mut point) };
+                let row = if got != 0 {
+                    // SAFETY: `hwnd` is live and `point` is a valid in/out point.
+                    let _ = unsafe { ScreenToClient(hwnd, &mut point) };
+                    context.panel.row_at(point.y / scale)
+                } else {
+                    None
+                };
+                // SAFETY: query only.
+                let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+                // SAFETY: no arguments; returns the foreground window or NULL.
+                let foreground = unsafe { GetForegroundWindow() } == hwnd;
+                if crate::panel::should_copy(visible, foreground, row.is_some()) {
+                    if let Some(index) = row {
+                        context.panel.selected = Some(index);
+                        let name = context.panel.names.get(index).cloned().unwrap_or_default();
+                        let note = context.events.on_panel_copy(&name);
+                        context.panel.note = Some(note);
+                        // SAFETY: `hwnd` is live.
+                        unsafe {
+                            InvalidateRect(hwnd, ptr::null(), 1);
+                        }
+                    }
+                }
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as u16 as i16) as i32 / 120;
+                context.panel.scroll(-delta);
+                // SAFETY: `hwnd` is live.
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                }
+                0
+            }
+            WM_KEYDOWN => {
+                // SECURITY-R5 SA-1 = W-2: a posted key must not activate a copy.
+                // The panel must be visible, foreground and focused.
+                // SAFETY: query only.
+                let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+                // SAFETY: no arguments; returns the foreground window or NULL.
+                let foreground = unsafe { GetForegroundWindow() } == hwnd;
+                // SAFETY: no arguments; returns the focus window of this thread.
+                let focused = unsafe { GetFocus() } == hwnd;
+                let active = visible && foreground && focused;
+                if active {
+                    match wparam {
+                        VK_UP => context.panel.move_selection(-1),
+                        VK_DOWN => context.panel.move_selection(1),
+                        VK_RETURN => {
+                            let name = context.panel.activated().map(str::to_string);
+                            if crate::panel::should_copy(visible, foreground, name.is_some()) {
+                                if let Some(name) = name {
+                                    let note = context.events.on_panel_copy(&name);
+                                    context.panel.note = Some(note);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if wparam == VK_ESCAPE {
+                    // Hiding is the safe direction: accept it even without focus.
+                    hide_panel(hwnd, context);
+                    return 0;
+                }
+                if active {
+                    // SAFETY: `hwnd` is live.
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                }
+                0
+            }
+            WM_ACTIVATE => {
+                if wparam == WA_INACTIVE {
+                    // Clicking anywhere else dismisses the flyout.
+                    hide_panel(hwnd, context);
+                }
+                0
+            }
+            _ => {
+                // SAFETY: the default handler for everything else.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
     /// Create the (message-only) window, optionally add the tray icon, register for
     /// session notifications and run the message loop until `WM_QUIT`.
     pub fn run_window(events: Box<dyn WindowEvents>, with_tray: bool) -> Result<()> {
+        // The flyout is sized in DIP; without per-monitor awareness Windows would
+        // virtualise the window and the 200 % display would render it at half size.
+        // SAFETY: called before any window exists; -4 is
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 and a failure (older Windows)
+        // keeps the default, which only affects crispness.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(-4isize as Handle);
+        }
         let context = Box::into_raw(Box::new(WindowContext {
             events,
             with_tray,
+            panel: crate::panel::PanelModel::locked(),
+            panel_hwnd: NULL,
             saw_lock: false,
             warned_forgery: false,
         }));
@@ -1458,6 +2401,13 @@ mod imp {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, context as isize);
         }
+        // SECURITY-R5 SA-3: register for lock/logoff/disconnect **before** the
+        // startup unlock. The old order unlocked and pushed first, so a real lock
+        // during the store scan/KDF/push produced no notification at all.
+        // SAFETY: `hwnd` is live; NOTIFY_FOR_THIS_SESSION asks for the notifications
+        // of the session this process runs in.
+        let registered =
+            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
         // SAFETY: `context` is live and uniquely borrowed by the message loop.
         unsafe { &mut *context }.events.attach(hwnd as isize);
         // A Ctrl-C must evict the keys instead of leaving them behind.
@@ -1476,14 +2426,21 @@ mod imp {
                     .on_warning("the notification-area icon could not be added");
             }
         }
-        // SAFETY: `hwnd` is live; NOTIFY_FOR_THIS_SESSION asks for the notifications
-        // of the session this process runs in.
-        let registered =
-            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
+        // Evidence hook (documented in docs/UI-DESIGN-IMPL.md §9): show the flyout
+        // as soon as the tray exists, so it can be photographed by automation.
+        // Like the app's `--smoke`, it changes nothing but the initial visibility.
+        if std::env::var("WSECRET_SESSION_PANEL").is_ok() {
+            // SAFETY: `context` is live and uniquely borrowed by the loop.
+            toggle_panel(hwnd, unsafe { &mut *context });
+        }
         // SAFETY: `hwnd` is live and the timer id is ours; a NULL callback means the
-        // window receives WM_TIMER.
-        unsafe {
-            SetTimer(hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null());
+        // window receives WM_TIMER. The return value is 0 on failure, which
+        // SECURITY-R5 SA-6 reports below instead of running with no idle eviction.
+        let idle_timer = unsafe { SetTimer(hwnd, TIMER_IDLE, IDLE_TICK_MS, ptr::null()) };
+        // SAFETY: `context` is live and not borrowed elsewhere at this point (the
+        // startup unlock inside `attach` has returned).
+        for warning in startup_warnings(registered, idle_timer) {
+            unsafe { &mut *context }.events.on_warning(warning);
         }
 
         let mut message = Msg {
@@ -1624,10 +2581,19 @@ mod imp {
         hwnd != NULL
     }
 
+    /// The tray `HICON`, from the shared raster (`wsecret-ops`, D25). Falls back to
+    /// the stock icon if the shell refuses the bits.
+    fn tray_icon() -> Handle {
+        let icon = wsecret_ops::tray_icon::hicon(wsecret_ops::tray_icon::system_taskbar());
+        if icon != 0 {
+            return icon as Handle;
+        }
+        // SAFETY: the stock icon needs no resources and is never destroyed.
+        unsafe { LoadIconW(NULL, 32512 as *const u16) }
+    }
+
     fn add_tray_icon(hwnd: Handle, context: &WindowContext) -> bool {
-        // SAFETY: a NULL instance with IDI_APPLICATION asks for the stock
-        // application icon; no resource file is involved.
-        let icon = unsafe { LoadIconW(NULL, IDI_APPLICATION as *const u16) };
+        let icon = tray_icon();
         let mut data = NotifyIconDataW::new(hwnd);
         data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.icon = icon;
@@ -1810,6 +2776,56 @@ mod imp {
         Ok(())
     }
 
+    /// Read a `REG_DWORD` value; `Ok(None)` when the key or the value is absent.
+    pub fn registry_get_dword(key: &str, value: &str) -> Result<Option<u32>> {
+        let sub_key = wide(key);
+        let value_name = wide(value);
+        let mut handle = NULL;
+        // SAFETY: `sub_key` is NUL-terminated and outlives the call; `handle` is a
+        // valid out-parameter.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut handle,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND_STATUS {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(Error::io(
+                "opening a registry key",
+                io::Error::from_raw_os_error(status),
+            ));
+        }
+        let mut data = 0u32;
+        let mut length = 4u32;
+        let mut kind = 0u32;
+        // SAFETY: `handle` is open, `value_name` is NUL-terminated, and `data` is a
+        // four-byte out-parameter with its length in `length`.
+        let status = unsafe {
+            RegQueryValueExW(
+                handle,
+                value_name.as_ptr(),
+                ptr::null_mut(),
+                &mut kind,
+                &mut data as *mut u32 as *mut u8,
+                &mut length,
+            )
+        };
+        // SAFETY: `handle` came from RegOpenKeyExW and is not used again.
+        unsafe {
+            RegCloseKey(handle);
+        }
+        if status != 0 {
+            return Ok(None);
+        }
+        Ok(Some(data))
+    }
+
     /// Read a `REG_SZ` value; `Ok(None)` when the key or the value is absent.
     pub fn registry_get_string(key: &str, value: &str) -> Result<Option<String>> {
         let sub_key = wide(key);
@@ -1891,8 +2907,10 @@ mod imp {
             ));
         }
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .take_while(|&unit| unit != 0)
             .collect();
         Ok(Some(String::from_utf16_lossy(&units)))
@@ -2039,7 +3057,7 @@ mod imp {
         }
 
         /// Always [`Error::Unsupported`].
-        pub fn read_line(&mut self, _max: usize) -> Result<Vec<u8>> {
+        pub fn read_line(&mut self, _max: usize) -> Result<Zeroizing<Vec<u8>>> {
             unsupported("the Win32 console")
         }
     }
@@ -2094,6 +3112,11 @@ mod imp {
 
     /// Always [`Error::Unsupported`].
     pub fn registry_set_string(_key: &str, _value: &str, _data: &str) -> Result<()> {
+        unsupported("the Windows registry")
+    }
+
+    /// Always [`Error::Unsupported`].
+    pub fn registry_get_dword(_key: &str, _value: &str) -> Result<Option<u32>> {
         unsupported("the Windows registry")
     }
 
@@ -2163,6 +3186,47 @@ pub mod console {
     }
 }
 
+/// Whether a helper status change should re-fill the flyout (SECURITY-R5 SA-9).
+///
+/// Only a flyout that **exists and is on screen** is refreshed. A hidden flyout was
+/// already reset by `hide_panel` (state locked, no names, and the helper's cache is
+/// dropped with it), so refreshing it would open, unwrap and scan the store for a
+/// window nobody can see — once per status post, racing a running `wsecret set` for
+/// the file. This is the pure half of the `WM_APP_STATUS` gate, so the rule is
+/// testable without a window.
+pub fn status_refreshes_panel(panel_exists: bool, panel_visible: bool) -> bool {
+    panel_exists && panel_visible
+}
+
+/// The startup diagnostics the resident helper must report instead of running
+/// silently degraded (SECURITY-R5 SA-6).
+///
+/// Two Win32 registrations can fail without stopping the helper: the session
+/// notifications (lock/logoff/disconnect) and the idle timer. Neither is fatal —
+/// turning a permissions or OS quirk into "no logon helper at all" would be worse
+/// than a helper with a weaker eviction trigger — but both leave the tray saying
+/// "unlocked" while nothing evicts, so each failure gets one line naming its
+/// consequence. `registered` is `WTSRegisterSessionNotification`'s result and
+/// `idle_timer` is `SetTimer`'s return value (0 = failure); the return value is a
+/// list so the caller can pipe each line through [`WindowEvents::on_warning`].
+pub fn startup_warnings(registered: bool, idle_timer: usize) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if !registered {
+        warnings.push(
+            "the Windows session notifications could not be registered: a lock, logoff or \
+             disconnect will not evict the keys (only the inactivity timeout will); the helper \
+             keeps running — restart it to retry the registration",
+        );
+    }
+    if idle_timer == 0 {
+        warnings.push(
+            "the inactivity timer could not be armed: the idle timeout will not evict the keys \
+             (lock, logoff and disconnect still do); the helper keeps running",
+        );
+    }
+    warnings
+}
+
 /// Upstream `s_input`'s post-read validation, shared by the console and the stdin
 /// paths so both behave identically (`crates/wsecret-cli/src/term.rs`).
 ///
@@ -2197,6 +3261,32 @@ pub fn validate_line(raw: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
         return Err(crate::error::Error::InvalidInput);
     }
     Ok(Zeroizing::new(line.to_vec()))
+}
+
+/// Decode the UTF-16 units a console read produced into a zeroizing UTF-8 buffer.
+///
+/// SECURITY-R5 W-5: `String::from_utf16` followed by `into_bytes()` used to leave
+/// two unwiped passphrase copies behind (the UTF-16 buffer and the `Vec<u8>`).
+/// The conversion now writes straight into a [`Zeroizing`] buffer through a
+/// [`Zeroizing`] four-byte scratch that is re-zeroed after every character, and
+/// the source buffer is wiped before returning.
+pub fn decode_console_units(
+    buffer: &mut Zeroizing<Vec<u16>>,
+    read: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let units = buffer.get(..read).unwrap_or(&buffer[..]);
+    let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(read.saturating_add(2)));
+    let mut scratch: Zeroizing<[u8; 4]> = Zeroizing::new([0u8; 4]);
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let character = decoded.map_err(|_| crate::error::Error::InvalidInput)?;
+        bytes.extend_from_slice(character.encode_utf8(&mut scratch[..]).as_bytes());
+        // One character is at most four bytes; wiping after each one keeps a
+        // one-character passphrase from surviving on the stack.
+        *scratch = [0u8; 4];
+    }
+    // The UTF-16 copy is not needed any more: wipe it now, not only on drop.
+    buffer.zeroize();
+    Ok(bytes)
 }
 
 /// Read one line from stdin, byte by byte so the rest of stdin stays available for
@@ -2275,6 +3365,42 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn the_console_units_decode_into_a_wiped_zeroizing_buffer() {
+        // SECURITY-R5 W-5: the UTF-16 read buffer, the UTF-8 result and the scratch
+        // must all be wiped; the UTF-16 copy is gone before this returns.
+        let mut buffer: Zeroizing<Vec<u16>> =
+            Zeroizing::new(vec![b'p' as u16, b'w' as u16, 0x0D, 0x0A, 0, 0]);
+        let bytes = decode_console_units(&mut buffer, 4).unwrap();
+        assert_eq!(&*bytes, b"pw\r\n");
+        assert!(
+            buffer.iter().all(|&unit| unit == 0),
+            "the UTF-16 copy must be wiped, not left for the allocator"
+        );
+
+        // A lone surrogate is refused rather than replaced.
+        let mut invalid: Zeroizing<Vec<u16>> = Zeroizing::new(vec![0xD800]);
+        assert!(matches!(
+            decode_console_units(&mut invalid, 1),
+            Err(crate::error::Error::InvalidInput)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r5_w3_destroy_messages_forget_the_panel_handle() {
+        const WM_DESTROY: u32 = 0x0002;
+        const WM_NCDESTROY: u32 = 0x0082;
+        const WM_CLOSE: u32 = 0x0010;
+        const WM_LBUTTONUP: u32 = 0x0202;
+        assert!(panel_message_destroys_handle(WM_DESTROY));
+        assert!(panel_message_destroys_handle(WM_NCDESTROY));
+        // `WM_CLOSE` is only a request: the default handler turns it into
+        // `WM_DESTROY`, which is where the handle is forgotten.
+        assert!(!panel_message_destroys_handle(WM_CLOSE));
+        assert!(!panel_message_destroys_handle(WM_LBUTTONUP));
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_wts_codes_match_the_machine_module() {
@@ -2288,5 +3414,61 @@ mod tests {
                 machine::WTS_SESSION_DISCONNECT,
             ]
         );
+    }
+
+    /// SECURITY-R5 SA-9: a helper status change re-fills the flyout only while it is
+    /// on screen. A hidden flyout is already reset (`hide_panel`), so refreshing it
+    /// would unlock and scan the store for a window nobody can see — once per status
+    /// post, racing a running `wsecret set` for the file.
+    #[test]
+    fn r5_sa9_only_a_visible_flyout_is_refreshed_by_a_status_change() {
+        // Never created: nothing to refresh.
+        assert!(!status_refreshes_panel(false, false));
+        // Created and hidden (the "even while hidden" case the audit measured).
+        assert!(!status_refreshes_panel(true, false));
+        // The one case that may re-read the store.
+        assert!(status_refreshes_panel(true, true));
+        // Visible without a handle is not a state the window code can produce, but
+        // the rule is "both", never "either".
+        assert!(!status_refreshes_panel(false, true));
+    }
+
+    /// SECURITY-R5 SA-6: a failed session-notification registration (and a failed
+    /// idle timer) used to be completely silent, so the helper ran with no
+    /// lock/logoff eviction and nothing said so. Each failure now produces one line
+    /// that names its consequence, and neither is fatal.
+    #[test]
+    fn r5_sa6_a_failed_registration_and_timer_are_reported() {
+        assert!(
+            startup_warnings(true, 1).is_empty(),
+            "a healthy start must not warn"
+        );
+
+        let registration = startup_warnings(false, 1);
+        assert_eq!(registration.len(), 1);
+        let text = registration[0];
+        assert!(text.contains("session notifications"), "{text}");
+        assert!(
+            text.contains("lock, logoff or"),
+            "names what is lost: {text}"
+        );
+        assert!(text.contains("keeps running"), "non-fatal: {text}");
+
+        let timer = startup_warnings(true, 0);
+        assert_eq!(timer.len(), 1);
+        let text = timer[0];
+        assert!(text.contains("inactivity timer"), "{text}");
+        assert!(text.contains("idle timeout"), "names what is lost: {text}");
+        assert!(text.contains("keeps running"), "non-fatal: {text}");
+
+        // Both at once: two lines, and neither replaces the other.
+        let both = startup_warnings(false, 0);
+        assert_eq!(both.len(), 2);
+        assert_ne!(both[0], both[1]);
+        // No secret, no path, no key name can ever appear here.
+        for line in both {
+            assert!(!line.contains('\\'), "{line}");
+            assert!(!line.to_ascii_lowercase().contains("passphrase"), "{line}");
+        }
     }
 }

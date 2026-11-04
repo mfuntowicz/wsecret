@@ -43,6 +43,11 @@
 //! ([`Error::WrongPassphrase`]), not a silent "unlocked, 0 keys": at logon there is
 //! nobody to ask "retype it to confirm", and a helper that reports success while
 //! holding the wrong key would leave the user without keys and without a clue.
+//!
+//! Both tiers ask the same question ([`key_opens_the_store`], `SECURITY-R5 SA-5`):
+//! *does this key decrypt at least one block of a store that has blocks?* A store
+//! with no entry block cannot confirm any key — there is nothing to decrypt — so an
+//! empty store is **not** a wrong passphrase, in either tier.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -251,8 +256,41 @@ impl UnlockProvider for DpapiProvider {
                 "it was sealed for a different store; run --enrol-dpapi again",
             ));
         }
-        Ok(sealed.store_key())
+        let key = sealed.store_key();
+        // SECURITY-R5 SA-5: the same block-count question the passphrase tier asks.
+        // The blob is authenticated, but an authenticated key that opens nothing means
+        // the blob is stale (the store was re-created or re-keyed behind it), and the
+        // helper must not report "unlocked" while holding a useless key — that is the
+        // R4-05 alarm this tier was missing.
+        if !key_opens_the_store(store, &key)? {
+            return Err(Error::SealedBlob(
+                "it does not open any entry in this store; run --enrol-dpapi again",
+            ));
+        }
+        Ok(key)
     }
+}
+
+/// Whether `key` is the store's key: **one rule both tiers use** (SECURITY-R5 SA-5).
+///
+/// The rule itself lives in `wsecret_ops::store::key_opens_the_store` so the
+/// Windows Hello tier (`wsecret-ops::hello`) asks the identical question — one
+/// implementation, no drift (D25).
+///
+/// The old test was `store.count(&key)? == 0` as "the passphrase is wrong", which is
+/// true for a wrong passphrase and also for a *correct* one on a store that holds no
+/// entry yet — so enrolling (or starting on) a freshly created store always failed.
+/// The block count does not need the key, so it can tell the two apart:
+///
+/// * a store with entry blocks must yield at least one decryptable block;
+/// * a store with nothing but its header cannot confirm any key, so it is accepted
+///   (there is no secret to protect, and the app's lock screen already says "has no
+///   entries yet" for the same case).
+///
+/// The DPAPI tier calls this too: an authenticated blob whose key decrypts nothing is
+/// a stale blob, not a successful unlock.
+fn key_opens_the_store(store: &Store, key: &StoreKey) -> Result<bool> {
+    Ok(wsecret_ops::store::key_opens_the_store(store, key)?)
 }
 
 /// Something that can ask a human for a passphrase.
@@ -474,8 +512,9 @@ impl UnlockProvider for PassphraseProvider {
         }
         let key = store.unlock(&passphrase);
         // A key that decrypts nothing is a wrong passphrase as far as a helper is
-        // concerned: there is nobody to ask "retype it to confirm".
-        if store.count(&key)? == 0 {
+        // concerned: there is nobody to ask "retype it to confirm". An empty store is
+        // the one exception (SECURITY-R5 SA-5) — see [`key_opens_the_store`].
+        if !key_opens_the_store(store, &key)? {
             return Err(Error::WrongPassphrase);
         }
         Ok(key)
@@ -702,6 +741,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// SECURITY-R5 SA-5: an **empty** store is not a wrong passphrase. The old test
+    /// (`count(&key) == 0`) could not tell the two apart, so enrolling or starting on
+    /// a freshly initialised store failed with "the passphrase is wrong" forever.
+    #[test]
+    fn sa5_an_empty_store_is_not_a_wrong_passphrase() {
+        let dir = std::env::temp_dir().join("wsecret-session-unlock-sa5-empty");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.as_path()).unwrap();
+        let path = dir.join("store");
+        let mut store = Store::create(&path, wsecret_core::format::MIN_OPSLIMIT).unwrap();
+        // The store really is empty: header block only.
+        assert_eq!(store.block_count().unwrap(), 1);
+        let mut provider = PassphraseProvider::new(Box::new(
+            FakePrompter::new().with_answer(b"passphrase".to_vec()),
+        ));
+        let key = provider.unlock(&store).expect("an empty store unlocks");
+        assert_eq!(store.count(&key).unwrap(), 0);
+        // ... and one entry later, the same rule refuses a wrong passphrase again.
+        store
+            .insert(
+                &key,
+                &wsecret_core::Entry::new(b"gmail", b"hunter2").unwrap(),
+            )
+            .unwrap();
+        let mut wrong =
+            PassphraseProvider::new(Box::new(FakePrompter::new().with_answer(b"nope".to_vec())));
+        assert!(matches!(wrong.unlock(&store), Err(Error::WrongPassphrase)));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SECURITY-R5 SA-5, the DPAPI half: the blob is authenticated, but a sealed key
+    /// that decrypts nothing is a **stale blob**, not a successful unlock. The
+    /// passphrase tier's R4-05 alarm used to be missing here.
+    #[cfg(windows)]
+    #[test]
+    fn sa5_the_dpapi_tier_refuses_a_sealed_key_that_opens_nothing() {
+        let (dir, store, key) = temp_store("sa5-dpapi", b"passphrase");
+        // The right header, a key that decrypts nothing — exactly what a store that
+        // was re-keyed behind an old blob looks like.
+        let wrong_key = store.unlock(b"another passphrase");
+        let sealed = Sealed::new(store.header(), &wrong_key);
+        let cipher = sys::dpapi_protect(&sealed.encode()).unwrap();
+        let path = blob_path(store.path());
+        sys::write_private_file(&path, &cipher).unwrap();
+        let mut provider = DpapiProvider::for_store(store.path());
+        let error = provider.unlock(&store).unwrap_err();
+        assert!(matches!(error, Error::SealedBlob(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("--enrol-dpapi"), "{text}");
+        // The genuine key still unlocks, so the check is not a blanket refusal.
+        let mut good = DpapiProvider::for_store(store.path());
+        DpapiProvider::enrol(&store, &key).unwrap();
+        assert!(good.unlock(&store).is_ok());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_empty_or_missing_passphrase_is_reported() {
         let (dir, store, _) = temp_store("empty", b"passphrase");
@@ -759,5 +856,93 @@ mod tests {
         assert!(!sealed.matches(store.header()));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Plan step 5 (policy pin): the Hello tier is app/CLI only (owner decision
+    /// 3). `select` must stay DPAPI-if-blob / passphrase **forever**, even when a
+    /// `<store>.unlock.hello` sidecar exists — a logon helper that could reach
+    /// Hello would either prompt at logon (D35/SA-2/R3-M-01 forbid that) or
+    /// silently unwrap behind a gesture nobody saw.
+    #[test]
+    fn step5_the_helper_can_never_reach_the_hello_tier() {
+        let dir = std::env::temp_dir().join("wsecret-session-unlock-step5");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("store");
+        let _ = std::fs::remove_file(&store_path);
+        Store::create(&store_path, wsecret_core::format::MIN_OPSLIMIT).unwrap();
+        let prompter = || -> Box<dyn Prompter> { Box::new(FakePrompter::new()) };
+
+        // A Hello sidecar alone changes nothing: no silent tier exists, so the
+        // helper starts locked and says so (the clean state of plan §3.5).
+        let hello_path = wsecret_ops::hello::blob_path(&store_path);
+        std::fs::write(&hello_path, b"not really a hello blob").unwrap();
+        assert_eq!(select(&store_path, false, prompter()).tier(), "passphrase");
+
+        // With both sidecars the helper stays on DPAPI (weakest tier wins —
+        // which is exactly why `--enrol-hello` deletes the DPAPI one).
+        std::fs::write(blob_path(&store_path), b"not really dpapi").unwrap();
+        assert_eq!(select(&store_path, false, prompter()).tier(), "dpapi");
+        assert_eq!(select(&store_path, true, prompter()).tier(), "passphrase");
+
+        // The pin itself: nothing `select` can ever return names Hello.
+        for provider in [
+            select(&store_path, false, prompter()),
+            select(&store_path, true, prompter()),
+        ] {
+            assert_ne!(provider.tier(), "hello");
+            assert!(matches!(provider.tier(), "dpapi" | "passphrase"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Plan step 5 (policy pin), the prompt half: the resident and `--once`
+    /// paths unlock through `select`, and neither silent tier may ever prompt
+    /// (D35/SA-2/R3-M-01). The DPAPI blob is enrolled once here so the unlock
+    /// really succeeds — and the prompter still sees nothing.
+    #[cfg(windows)]
+    #[test]
+    fn step5_the_silent_tiers_never_prompt_on_a_resident_or_once_unlock() {
+        let (dir, store, key) = temp_store("step5-silent", b"passphrase");
+        DpapiProvider::enrol(&store, &key).unwrap();
+        drop(store);
+        let prompter = SharedPrompter::new(FakePrompter::new());
+        let mut provider = select(&store_path_of(&dir), false, Box::new(prompter.clone()));
+        assert_eq!(provider.tier(), "dpapi");
+        let store = Store::open(store_path_of(&dir)).unwrap();
+        let unlocked = provider.unlock(&store).expect("the DPAPI tier unlocks");
+        assert_eq!(unlocked.as_bytes(), key.as_bytes());
+        assert!(
+            prompter.prompts().is_empty(),
+            "a silent tier must never prompt"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same pin on the error side: a torn DPAPI blob fails cleanly and
+    /// still never reaches for a prompt.
+    #[test]
+    fn step5_a_broken_silent_blob_fails_without_prompting() {
+        let dir = std::env::temp_dir().join("wsecret-session-unlock-step5-torn");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("store");
+        let _ = std::fs::remove_file(&store_path);
+        Store::create(&store_path, wsecret_core::format::MIN_OPSLIMIT).unwrap();
+        std::fs::write(blob_path(&store_path), b"torn").unwrap();
+        let prompter = SharedPrompter::new(FakePrompter::new());
+        let mut provider = select(&store_path, false, Box::new(prompter.clone()));
+        let store = Store::open(&store_path).unwrap();
+        assert!(provider.unlock(&store).is_err());
+        assert!(prompter.prompts().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The store path `temp_store` created, for reopening after the fixture
+    /// dropped its `Store`.
+    fn store_path_of(dir: &Path) -> PathBuf {
+        dir.join("store")
     }
 }

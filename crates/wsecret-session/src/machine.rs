@@ -128,6 +128,21 @@ impl Event {
     }
 }
 
+/// Whether the **startup** unlock may push keys now (SECURITY-R5 SA-3).
+///
+/// The helper's core claim is "keys exist only while the session is unlocked"
+/// (`docs/SSH-ON-WINDOWS.md` §2). The startup unlock used to run before the WTS
+/// notification was registered and never asked the OS whether the workstation
+/// was locked, so a helper started by any same-user process while the screen was
+/// locked unlocked the store and pushed the keys anyway.
+///
+/// Only a WTS-verified *unlocked* session may push; `Some(true)` is the attack
+/// and `None` (the query failed) fails closed, exactly like
+/// [`accept_session_notification`].
+pub fn session_unlock_allowed(locked_now: Option<bool>) -> bool {
+    locked_now == Some(false)
+}
+
 /// Whether a `WM_WTSSESSION_CHANGE` notification may be acted on
 /// (SECURITY-R3 R3-H-01).
 ///
@@ -140,7 +155,8 @@ impl Event {
 ///
 /// There is no complete fix, but two cheap checks remove the useful attack:
 ///
-/// * the notification must name **our** session (`lParam`), and
+/// * the notification must name **our** session (`lParam`) and that session must
+///   have been identified (`own_session` is an `Option`, SA-8), and
 /// * an **unlock** is only acted on when the OS says the session is really
 ///   unlocked (`locked_now == Some(false)`) *and* a lock was observed first
 ///   (`saw_lock`), so a single posted message can no longer conjure the keys.
@@ -154,17 +170,24 @@ impl Event {
 pub fn accept_session_notification(
     event: Event,
     message_session: u32,
-    own_session: u32,
+    own_session: Option<u32>,
     locked_now: Option<bool>,
     saw_lock: bool,
 ) -> bool {
-    if message_session != own_session {
-        return false;
-    }
+    // SECURITY-R5 SA-8: `own_session` is the answer of [`crate::sys::own_session_id`],
+    // which can fail. It used to be turned into `0` by `unwrap_or`, and `lParam = 0`
+    // is a perfectly legal forged message (session 0, the services session), so a
+    // failed query let a forgery pass the identity check. An unknown own session can
+    // never *confirm* one, so an unlock is refused; an eviction is still taken,
+    // because removing keys is the safe direction and a real lock must never be
+    // dropped (the same asymmetry as `locked_now`).
+    let same_session = own_session == Some(message_session);
     match event {
-        Event::SessionUnlocked => locked_now == Some(false) && saw_lock,
+        Event::SessionUnlocked => same_session && locked_now == Some(false) && saw_lock,
         // Evicting is always safe, and a real lock must never be ignored.
-        Event::Lock | Event::Logoff | Event::Disconnect | Event::Idle => true,
+        Event::Lock | Event::Logoff | Event::Disconnect | Event::Idle => {
+            same_session || own_session.is_none()
+        }
         // Not a session notification at all.
         _ => false,
     }
@@ -413,22 +436,24 @@ mod tests {
     /// SECURITY-R3 R3-H-01: the tray window is a remote control unless the
     /// notification is checked against reality. Evictions always pass (the safe
     /// direction); an unlock needs our session, a verified unlocked state and a
-    /// lock seen first.
+    /// lock seen first. SECURITY-R5 SA-8 moved "our session" into an `Option`, so a
+    /// failed `own_session_id()` cannot turn a forged `lParam = 0` into our session.
     #[test]
     fn sec_r3_h01_a_forged_unlock_is_refused_but_a_lock_is_never_ignored() {
         let own = 7u32;
+        let ours = Some(own);
         // A real lock→unlock pair in our own session, with the OS agreeing.
         assert!(accept_session_notification(
             Event::Lock,
             own,
-            own,
+            ours,
             None,
             false
         ));
         assert!(accept_session_notification(
             Event::SessionUnlocked,
             own,
-            own,
+            ours,
             Some(false),
             true
         ));
@@ -436,7 +461,7 @@ mod tests {
         assert!(!accept_session_notification(
             Event::SessionUnlocked,
             own,
-            own,
+            ours,
             Some(false),
             false
         ));
@@ -445,7 +470,7 @@ mod tests {
         assert!(!accept_session_notification(
             Event::SessionUnlocked,
             own,
-            own,
+            ours,
             Some(true),
             true
         ));
@@ -453,7 +478,7 @@ mod tests {
         assert!(!accept_session_notification(
             Event::SessionUnlocked,
             own,
-            own,
+            ours,
             None,
             true
         ));
@@ -461,29 +486,62 @@ mod tests {
         assert!(!accept_session_notification(
             Event::SessionUnlocked,
             own + 1,
-            own,
+            ours,
             Some(false),
             true
         ));
         assert!(!accept_session_notification(
             Event::Lock,
             own + 1,
-            own,
+            ours,
             None,
             false
         ));
         // Evictions are accepted even when the state cannot be verified: a real
         // lock must never be dropped because the query failed.
         for event in [Event::Lock, Event::Logoff, Event::Disconnect, Event::Idle] {
-            assert!(accept_session_notification(event, own, own, None, false));
+            assert!(accept_session_notification(event, own, ours, None, false));
         }
         // Anything that is not a session notification is not accepted here.
         assert!(!accept_session_notification(
             Event::UnlockRequested,
             own,
-            own,
+            ours,
             Some(false),
             true
+        ));
+    }
+
+    /// SECURITY-R5 SA-8: when `own_session_id()` fails, there is no session to
+    /// compare against. A forged `lParam = 0` (session 0 — the services session) used
+    /// to pass the check because the failure was mapped to `0`; now it cannot confirm
+    /// anything, so the unlock direction is refused while evictions still run (a real
+    /// lock must never be dropped).
+    #[test]
+    fn sa8_an_unknown_own_session_never_confirms_an_unlock() {
+        for forged in [0u32, 7] {
+            assert!(
+                !accept_session_notification(
+                    Event::SessionUnlocked,
+                    forged,
+                    None,
+                    Some(false),
+                    true
+                ),
+                "a forged session {forged} must not unlock while our session is unknown"
+            );
+        }
+        // Eviction is the safe direction: still accepted with no own session.
+        for event in [Event::Lock, Event::Logoff, Event::Disconnect, Event::Idle] {
+            assert!(accept_session_notification(event, 0, None, None, false));
+        }
+        // With a known session the normal rule is unchanged (no regression).
+        assert!(!accept_session_notification(
+            Event::Lock,
+            0,
+            Some(7),
+            None,
+            false
         ));
     }
 
@@ -500,7 +558,7 @@ mod tests {
         assert!(accept_session_notification(
             Event::Lock,
             own,
-            own,
+            Some(own),
             Some(false),
             false
         ));
@@ -510,7 +568,7 @@ mod tests {
         assert!(!accept_session_notification(
             Event::SessionUnlocked,
             own,
-            own,
+            Some(own),
             Some(false),
             false
         ));
@@ -520,7 +578,7 @@ mod tests {
         assert!(accept_session_notification(
             Event::SessionUnlocked,
             own,
-            own,
+            Some(own),
             Some(false),
             true
         ));
@@ -538,6 +596,15 @@ mod tests {
         // Only `Lock` can arm it, whatever the OS says.
         assert!(!arms_lock_latch(Event::UnlockRequested, Some(true)));
         assert!(!arms_lock_latch(Event::SessionUnlocked, Some(true)));
+    }
+
+    /// SECURITY-R5 SA-3: the startup unlock must refuse while the workstation is
+    /// locked, and a failed lock-state query fails closed.
+    #[test]
+    fn r5_sa3_the_startup_unlock_requires_a_verified_unlocked_session() {
+        assert!(session_unlock_allowed(Some(false)));
+        assert!(!session_unlock_allowed(Some(true)));
+        assert!(!session_unlock_allowed(None));
     }
 
     /// REVIEW-R2 R2-1: the unattended helper refuses an absurd `opslimit` by

@@ -36,14 +36,14 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use wsecret_core::Store;
+use wsecret_core::{Store, Zeroizing};
 
 use crate::autostart;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
 use crate::keys;
 use crate::log::Logger;
-use crate::machine::{Effect, Event, Policy, SessionMachine, SessionState};
+use crate::machine::{self, Effect, Event, Policy, SessionMachine, SessionState};
 use crate::notifier::{Notifier, NullNotifier};
 use crate::push::{AgentOps, PipeAgent, PushEngine};
 use crate::sys::{self, WindowEvents};
@@ -76,6 +76,16 @@ pub struct Helper {
     /// output of `--once`. Names are only printed on stdout by that mode and only
     /// logged at `--verbose`.
     loaded: Vec<(String, Vec<u8>)>,
+    /// Refuse a push unless the OS says the session is unlocked (SECURITY-R5
+    /// SA-3). The resident tray helper sets this; `--once` does not.
+    require_unlocked_session: bool,
+    /// Bumped whenever this helper re-reads the store, so the flyout can reuse a
+    /// cached name list instead of unlocking on every status post
+    /// (SECURITY-R5 SA-9). Never printed: it is a generation number, not state.
+    panel_epoch: u64,
+    /// The state that was last reported to the tray, so `notify` knows whether
+    /// this is a real transition (see [`Helper::panel_epoch`]).
+    notified_state: SessionState,
 }
 
 impl fmt::Debug for Helper {
@@ -102,6 +112,8 @@ impl Helper {
         policy: Policy,
     ) -> Helper {
         let now = clock.now();
+        let machine = SessionMachine::new(policy, now);
+        let notified_state = machine.state();
         Helper {
             store_path,
             provider,
@@ -110,9 +122,18 @@ impl Helper {
             clock,
             log,
             notifier: Box::new(NullNotifier),
-            machine: SessionMachine::new(policy, now),
+            machine,
             loaded: Vec::new(),
+            require_unlocked_session: false,
+            panel_epoch: 0,
+            notified_state,
         }
+    }
+
+    /// Require a WTS-verified unlocked session before a push (SECURITY-R5 SA-3).
+    /// The resident tray helper turns this on; `--once` deliberately leaves it off.
+    pub fn require_unlocked_session(&mut self, required: bool) {
+        self.require_unlocked_session = required;
     }
 
     /// A helper with the real clock and the real agent, for the binary.
@@ -144,9 +165,11 @@ impl Helper {
 
     /// Allow or forbid a prompt that needs a human (SECURITY-R3 M-01).
     ///
-    /// The resident helper turns this off after its startup unlock: the prompt runs
-    /// on the window's message-loop thread, so while it waits every queued
-    /// lock/logoff notification — and the eviction it triggers — waits behind it.
+    /// The resident helper turns this off **after** its startup unlock —
+    /// `TrayApp::attach`, not `main.rs`, because switching it off earlier is what
+    /// made the passphrase tier unreachable (SECURITY-R5 SA-2). The prompt runs on
+    /// the window's message-loop thread, so while it waits every queued lock/logoff
+    /// notification — and the eviction it triggers — waits behind it.
     pub fn set_interactive(&mut self, allowed: bool) {
         self.provider.set_interactive(allowed);
     }
@@ -242,6 +265,9 @@ impl Helper {
             },
             now,
         );
+        // SECURITY-R5 SA-9: "Load keys" re-read the store, so a key that appeared
+        // since the flyout listed it must show up next time.
+        self.bump_panel_epoch();
         self.notify();
         Ok(RunReport { pushed, evicted: 0 })
     }
@@ -400,6 +426,49 @@ impl Helper {
         }
     }
 
+    /// The flyout's list: the store's entry names, behind one scoped unlock.
+    ///
+    /// The store key is dropped before this returns (the helper never sits on it,
+    /// see the module docs). Refuses to unlock on its own: a panel that could
+    /// decrypt without a user gesture would defeat the lock state, so it lists
+    /// only while the helper is unlocked.
+    pub fn panel_names(&mut self) -> Result<Vec<String>> {
+        if self.machine.state() != SessionState::Unlocked {
+            return Ok(Vec::new());
+        }
+        let store = Store::open_with_limit(&self.store_path, self.machine.policy().max_opslimit)?;
+        let key = self.provider.unlock(&store)?;
+        Ok(wsecret_ops::store::list_names(&store, &key)?.names)
+    }
+
+    /// The generation of the flyout's cached name list (SECURITY-R5 SA-9).
+    ///
+    /// Changes whenever this helper re-reads the store (an unlock, a lock, a key
+    /// reload, an explicit panel read), so the flyout can serve its cached list
+    /// until then instead of opening the store, unwrapping the DPAPI blob and
+    /// scanning every block on each status post.
+    pub fn panel_epoch(&self) -> u64 {
+        self.panel_epoch
+    }
+
+    /// Invalidate the flyout's cache: the store was read or the lock state moved.
+    fn bump_panel_epoch(&mut self) {
+        self.panel_epoch = self.panel_epoch.wrapping_add(1);
+    }
+
+    /// The flyout's copy: one entry's secret, behind the same scoped unlock.
+    pub fn panel_secret(&mut self, name: &str) -> Result<Zeroizing<String>> {
+        if self.machine.state() != SessionState::Unlocked {
+            return Err(Error::Locked);
+        }
+        let store = Store::open_with_limit(&self.store_path, self.machine.policy().max_opslimit)?;
+        let key = self.provider.unlock(&store)?;
+        let secret = wsecret_ops::store::read_secret(&store, &key, name)?;
+        Ok(Zeroizing::new(
+            String::from_utf8_lossy(&secret).into_owned(),
+        ))
+    }
+
     /// Open the store, unlock it, select the SSH keys and push them.
     fn unlock_and_push(&mut self) -> Result<usize> {
         // REVIEW-R2 R2-1: the parser has no ceiling (parity with upstream), so an
@@ -422,6 +491,15 @@ impl Helper {
             self.log.info("the store holds no SSH keys");
             self.loaded.clear();
             return Ok(0);
+        }
+        // SECURITY-R5 SA-3: re-check immediately before the push. A lock that
+        // arrives while the store is scanned and the KDF runs must not leave the
+        // keys in the machine-wide agent, even if no notification was registered
+        // for that instant. `None` fails closed.
+        if self.require_unlocked_session
+            && !crate::machine::session_unlock_allowed(sys::session_is_locked())
+        {
+            return Err(Error::SessionLocked);
         }
         let pushed = self.push.load(self.agent.as_mut(), &keys, &self.log)?;
         self.loaded = keys
@@ -485,6 +563,13 @@ impl Helper {
 
     fn notify(&mut self) {
         let status = self.status();
+        // SECURITY-R5 SA-9: the flyout's cached name list is only valid for one
+        // generation. A real lock/unlock transition changes what the flyout may
+        // show, so the cache must not survive it; a mere key count change does not.
+        if status.state != self.notified_state {
+            self.notified_state = status.state;
+            self.panel_epoch = self.panel_epoch.wrapping_add(1);
+        }
         self.notifier.status(&status);
     }
 }
@@ -511,6 +596,10 @@ pub struct TrayApp {
     hwnd: isize,
     autostart_value: String,
     unlock_on_start: bool,
+    /// The flyout's list, valid for one helper generation (SECURITY-R5 SA-9).
+    /// Cleared whenever the flyout is shown or hidden, so a name never survives a
+    /// hide and a deliberate open always re-reads the store.
+    panel_cache: Option<(u64, crate::panel::PanelModel)>,
 }
 
 impl fmt::Debug for TrayApp {
@@ -526,11 +615,16 @@ impl fmt::Debug for TrayApp {
 impl TrayApp {
     /// Wrap a helper in the tray application.
     pub fn new(helper: Helper) -> TrayApp {
+        let mut helper = helper;
+        // SECURITY-R5 SA-3: the resident helper's keys exist only while the
+        // session is unlocked. `--once` (which also uses `Helper`) is not gated.
+        helper.require_unlocked_session(true);
         TrayApp {
             helper,
             hwnd: 0,
             autostart_value: autostart::VALUE_NAME.to_string(),
             unlock_on_start: true,
+            panel_cache: None,
         }
     }
 
@@ -557,6 +651,52 @@ impl TrayApp {
     /// The helper inside, mutably.
     pub fn helper_mut(&mut self) -> &mut Helper {
         &mut self.helper
+    }
+
+    /// The startup unlock (the logon case), gated on a WTS-verified unlocked
+    /// session (SECURITY-R5 SA-3).
+    fn startup_unlock(&mut self) {
+        // A locked session — or one whose lock state cannot be verified — must not
+        // unlock or push, exactly like the notification path (`None` fails closed).
+        if !machine::session_unlock_allowed(sys::session_is_locked()) {
+            self.report("startup unlock", Err(Error::SessionLocked));
+            return;
+        }
+        let result = self.helper.unlock();
+        let pushed = result.is_ok();
+        self.report("startup unlock", result);
+        // The unregister-before-attach race (SA-3 facet 2): the session may have
+        // locked while the store was scanned and the keys were pushed. The helper
+        // itself re-checks right before the push; this second query closes the
+        // window after it and evicts unconditionally.
+        if pushed && !machine::session_unlock_allowed(sys::session_is_locked()) {
+            let result = self.helper.lock();
+            self.report(
+                "startup unlock: the session locked during the unlock",
+                result,
+            );
+            self.helper
+                .notifier
+                .message("the workstation locked during the startup unlock; the keys were evicted");
+        }
+    }
+
+    /// The footer note after a copy, plus the immediate clear when the 30 s timer
+    /// could not be armed (SECURITY-R5 W-6).
+    fn finish_copy(&mut self, stamp: [u8; 20], timer_armed: bool) -> String {
+        wsecret_ops::clipboard::remember_pending(stamp);
+        if timer_armed {
+            return "✓ copied".to_string();
+        }
+        // No timer means no 30 s clear ever: clear now instead of leaving the
+        // secret on the clipboard until the process exits.
+        match wsecret_ops::clipboard::clear_pending() {
+            Some(wsecret_ops::clipboard::ClearOutcome::Cleared) => {
+                "copied, then cleared immediately: the clear timer could not be armed".to_string()
+            }
+            Some(outcome) => format!("copied, then {}", outcome.message()),
+            None => "the clipboard clear timer could not be armed".to_string(),
+        }
     }
 
     /// Toggle the `HKCU\…\Run` value (the tray's "Autostart" item).
@@ -628,13 +768,70 @@ impl WindowEvents for TrayApp {
         // unlock now. A failure (no console, wrong passphrase, agent stopped) is
         // reported and leaves the tray "locked" — the user can retry from the menu.
         if self.unlock_on_start {
-            let result = self.helper.unlock();
-            self.report("startup unlock", result);
+            self.startup_unlock();
         }
+        // SECURITY-R5 SA-2 (and R3-M-01): the startup unlock above may ask for a
+        // passphrase — that is the only moment the resident helper can, because it
+        // runs before the message loop. From here on a prompt would block the
+        // window procedure, and with it every queued lock/logoff notification and
+        // the eviction it triggers, so prompts are refused with a truthful error.
+        self.helper.set_interactive(false);
     }
 
     fn status(&self) -> TrayStatus {
         self.helper.status()
+    }
+
+    /// SECURITY-R5 SA-9: the flyout used to re-open, re-unwrap and re-scan the
+    /// whole store on every status post and every copy, even while hidden — one
+    /// store unlock per tray repaint, and a scan racing every `wsecret set`. The
+    /// list is now cached per helper generation and the cache is dropped whenever
+    /// the flyout is shown or hidden, so a deliberate open still reads the store
+    /// and no name survives a hide (D24/SA-1).
+    fn on_panel_open(&mut self) -> crate::panel::PanelModel {
+        let epoch = self.helper.panel_epoch();
+        if let Some((cached_epoch, model)) = &self.panel_cache {
+            if *cached_epoch == epoch {
+                return model.clone();
+            }
+        }
+        let model = match self.helper.panel_names() {
+            Ok(names) if !names.is_empty() => crate::panel::PanelModel::unlocked(names),
+            Ok(_) => crate::panel::PanelModel::locked(),
+            Err(_) => crate::panel::PanelModel::locked(),
+        };
+        self.panel_cache = Some((self.helper.panel_epoch(), model.clone()));
+        model
+    }
+
+    fn on_panel_shown(&mut self) {
+        // A show is a deliberate "refresh now": an entry written by the CLI since
+        // the last open must appear without restarting the helper.
+        self.panel_cache = None;
+    }
+
+    fn on_panel_hidden(&mut self) {
+        // No name survives a hide (SECURITY-R5 SA-1/W-2's rule, kept here because
+        // the cache would otherwise outlive the window's own reset).
+        self.panel_cache = None;
+    }
+
+    fn on_panel_copy(&mut self, name: &str) -> String {
+        let secret = match self.helper.panel_secret(name) {
+            Ok(secret) => secret,
+            Err(_) => return "could not read that entry".to_string(),
+        };
+        match wsecret_ops::clipboard::copy(&secret) {
+            Ok(stamp) => {
+                let armed = sys::arm_clipboard_timer(self.hwnd).is_ok();
+                self.finish_copy(stamp, armed)
+            }
+            Err(_) => "the clipboard is busy".to_string(),
+        }
+    }
+
+    fn on_clipboard_timer(&mut self) {
+        let _ = wsecret_ops::clipboard::clear_pending();
     }
 
     fn autostart(&self) -> bool {
@@ -693,6 +890,11 @@ impl WindowEvents for TrayApp {
         // else will evict them.
         let result = self.helper.lock();
         self.report("shutdown", result);
+        // SECURITY-R5 W-6/SA-4: the same teardown clear the app runs. A secret
+        // copied less than 30 s before quit/logoff must not outlive the process.
+        if let Some(outcome) = wsecret_ops::clipboard::clear_pending() {
+            self.helper.log.info(&outcome.message());
+        }
     }
 }
 
@@ -1279,6 +1481,185 @@ mod tests {
             "the count must not claim a partial load"
         );
         fixture.cleanup();
+    }
+
+    /// SECURITY-R5 W-6/SA-4: the session must run the shared teardown clear, so a
+    /// copy made less than 30 s before quit does not outlive the process.
+    #[cfg(windows)]
+    #[test]
+    fn r5_w6_teardown_runs_the_shared_clipboard_clear() {
+        use wsecret_ops::clipboard;
+        let _guard = clipboard::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let fixture = Fixture::new("clip-teardown", 0, 0);
+        let path = fixture.path.clone();
+        let mut app = TrayApp::new(fixture.helper);
+        let Ok(stamp) = clipboard::copy("wsecret-session teardown probe") else {
+            println!("skipping: clipboard unavailable in this session");
+            return;
+        };
+        clipboard::remember_pending(stamp);
+        app.on_destroy();
+        assert!(
+            clipboard::clear_pending().is_none(),
+            "on_destroy must have run the pending clear"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+    }
+
+    /// SECURITY-R5 W-6/SA-4: a failed `SetTimer` used to mean no 30 s clear ever;
+    /// the copy is now cleared immediately instead.
+    #[cfg(windows)]
+    #[test]
+    fn r5_w6_a_failed_clear_timer_clears_the_copy_immediately() {
+        use wsecret_ops::clipboard;
+        let _guard = clipboard::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let fixture = Fixture::new("clip-timer", 0, 0);
+        let path = fixture.path.clone();
+        let mut app = TrayApp::new(fixture.helper);
+        let Ok(stamp) = clipboard::copy("wsecret-session timer probe") else {
+            println!("skipping: clipboard unavailable in this session");
+            return;
+        };
+        let note = app.finish_copy(stamp, false);
+        assert!(note.contains("cleared"), "{note}");
+        assert!(
+            clipboard::clear_pending().is_none(),
+            "a copy without a timer must not stay pending"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+    }
+
+    /// SECURITY-R5 SA-2: the resident helper must be able to ask for the passphrase
+    /// during its **startup** unlock (before the message loop exists) and must never
+    /// ask afterwards (REVIEW-R3 M-01, because a prompt inside the window procedure
+    /// blocks every queued lock/logoff eviction). Before the fix `main.rs` switched
+    /// prompts off *before* `attach`, so the passphrase tier could not unlock at all.
+    #[test]
+    fn r5_sa2_the_startup_unlock_may_prompt_and_later_ones_may_not() {
+        let fixture = Fixture::new("sa2", 1, 0);
+        let prompter = Rc::clone(&fixture.prompter);
+        let notifier = Rc::clone(&fixture.notifier);
+        let path = fixture.path.clone();
+        let mut app = TrayApp::new(fixture.helper);
+        app.attach(0);
+
+        // The startup unlock is the one moment a prompt is allowed. Whether it
+        // actually runs depends on the workstation really being unlocked, which a
+        // test cannot force.
+        let session_unlocked = crate::machine::session_unlock_allowed(sys::session_is_locked());
+        let prompts_at_startup = prompter.prompts().len();
+        if session_unlocked {
+            assert_eq!(prompts_at_startup, 1, "the startup unlock must prompt");
+            assert_eq!(app.status(), TrayStatus::unlocked(1));
+        } else {
+            println!("skipping the prompt half: this session is locked");
+            assert_eq!(prompts_at_startup, 0);
+        }
+
+        // Afterwards the prompt is off: a tray "Unlock" that would need one fails
+        // with the truthful error instead of blocking the message loop.
+        app.helper_mut()
+            .set_notifier(Box::new(NotifierHandle(notifier.clone())));
+        app.on_command(MENU_LOCK);
+        app.on_command(MENU_UNLOCK);
+        assert_eq!(
+            prompter.prompts().len(),
+            prompts_at_startup,
+            "no prompt may run inside the message loop"
+        );
+        let messages = notifier.borrow().messages.clone();
+        assert!(
+            messages.iter().any(|text| text.contains("startup unlock")),
+            "the refusal names the one unlock that could have prompted: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|text| text.contains("tray's")),
+            "it must not advise the blocked tray path: {messages:?}"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+    }
+
+    /// SECURITY-R5 SA-9: the flyout's list is cached for one helper generation, so a
+    /// status post no longer opens, unwraps and scans the whole store. A deliberate
+    /// open (show) and a hide both drop the cache, so an entry written by the CLI
+    /// still appears and no name survives a hide.
+    #[test]
+    fn r5_sa9_the_flyout_list_is_cached_per_generation() {
+        let fixture = Fixture::new("sa9", 0, 2);
+        let prompter = Rc::clone(&fixture.prompter);
+        let path = fixture.path.clone();
+        let mut app = TrayApp::new(fixture.helper);
+        app.helper_mut().unlock().unwrap();
+        let after_unlock = prompter.prompts().len();
+
+        let first = app.on_panel_open();
+        assert_eq!(first.state, crate::panel::PanelState::Unlocked);
+        assert_eq!(first.names.len(), 2);
+        let after_first_list = prompter.prompts().len();
+        assert_eq!(
+            after_first_list,
+            after_unlock + 1,
+            "listing opens the store once"
+        );
+
+        // The status post path: the same generation, so the cached list is served
+        // and the store is not unlocked again.
+        for _ in 0..3 {
+            let again = app.on_panel_open();
+            assert_eq!(again.names, first.names);
+        }
+        assert_eq!(
+            prompter.prompts().len(),
+            after_first_list,
+            "a status refresh must not re-unlock the store"
+        );
+
+        // A show is a deliberate "refresh now".
+        app.on_panel_shown();
+        let shown = app.on_panel_open();
+        assert_eq!(shown.names, first.names);
+        assert_eq!(
+            prompter.prompts().len(),
+            after_first_list + 1,
+            "showing the flyout re-reads the store"
+        );
+
+        // A hide drops the cache with the names (SA-1/W-2).
+        app.on_panel_hidden();
+        assert_eq!(app.on_panel_open().names.len(), 2);
+        assert_eq!(prompter.prompts().len(), after_first_list + 2);
+
+        // A lock/unlock transition invalidates the cache even without a show: the
+        // first refresh after it must not serve a stale "unlocked" list.
+        let listed = prompter.prompts().len();
+        app.helper_mut().lock().unwrap();
+        assert_eq!(app.on_panel_open().state, crate::panel::PanelState::Locked);
+        assert_eq!(
+            prompter.prompts().len(),
+            listed,
+            "a locked helper lists nothing without touching the store"
+        );
+        app.helper_mut().unlock().unwrap();
+        assert_eq!(app.on_panel_open().names.len(), 2);
+        assert_eq!(
+            prompter.prompts().len(),
+            listed + 2,
+            "the unlock itself and the listing that follows both open the store"
+        );
+        // …and the list is cached again for the new generation.
+        let after = prompter.prompts().len();
+        assert_eq!(app.on_panel_open().names.len(), 2);
+        assert_eq!(prompter.prompts().len(), after);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
     }
 
     #[test]

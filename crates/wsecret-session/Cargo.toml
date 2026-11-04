@@ -10,12 +10,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Zero dependencies beyond the two workspace crates: the Win32 layer is declared
-# by hand in `src/sys.rs` (`docs/DEVIATIONS.md` D8/D9). Do not add a crate here —
-# this is the process that holds key material.
+# No third-party dependencies: the Win32 layer is declared by hand in `src/sys.rs`
+# (`docs/DEVIATIONS.md` D8/D9). Workspace crates only (`wsecret-ops` is our own,
+# zero-dependency shared code — D25) — this is the process that holds key material.
 [dependencies]
 wsecret-core = { workspace = true }
 wsecret-ssh = { workspace = true }
+# Shared store reads + the verified-clear clipboard (no third-party deps).
+wsecret-ops = { workspace = true }
 
 [lib]
 name = "wsecret_session"

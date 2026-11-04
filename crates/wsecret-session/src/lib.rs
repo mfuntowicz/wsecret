@@ -71,6 +71,7 @@ pub mod keys;
 pub mod log;
 pub mod machine;
 pub mod notifier;
+pub mod panel;
 pub mod push;
 #[allow(unsafe_code)]
 pub mod sys;

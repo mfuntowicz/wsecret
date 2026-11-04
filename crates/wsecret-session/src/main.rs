@@ -13,11 +13,18 @@
 //! | `--no-tray` | same, without the notification-area icon (headless, tests, CI) |
 //! | `--once` | unlock, push, print the status, evict, exit (smoke test) |
 //! | `--enrol-dpapi` | seal the store key with DPAPI for a silent logon unlock |
+//! | `--enrol-hello` | wrap the store key behind Windows Hello (deletes `<store>.unlock.dpapi`) |
+//! | `--hello-status` / `--hello-remove` | the Windows Hello enrolment's state / undo it |
 //! | `--install-autostart` / `--uninstall-autostart` / `--autostart-status` | the `HKCU\…\Run` value |
 //!
 //! `--passphrase` forces the prompt even when a DPAPI blob exists; without it the
 //! tier is chosen by the presence of `<store>.unlock.dpapi`
 //! ([`wsecret_session::unlock::select`]).
+//!
+//! The Windows Hello tier (`docs/DEVIATIONS.md` D40) is **app/CLI only**: these
+//! three flags enrol, inspect and remove it, and [`wsecret_session::unlock::select`]
+//! is unchanged — the logon helper can never reach Hello (owner decision 3: no
+//! prompts at logon, D35/SA-2/R3-M-01).
 //!
 //! # Exit codes
 //!
@@ -31,11 +38,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use wsecret_core::Store;
+use wsecret_ops::hello;
 use wsecret_session::autostart;
 use wsecret_session::helper::{Helper, TrayApp};
 use wsecret_session::machine::Policy;
@@ -55,6 +63,9 @@ Usage: wsecret-session [OPTIONS]
   --idle-timeout SECS      evict after SECS without keyboard/mouse input (default 900, 0 disables)
   --max-opslimit N         refuse a store whose opslimit is above N (default 16777216, 0 = no ceiling)
   --enrol-dpapi            seal the store key with DPAPI so logon unlocks silently
+  --enrol-hello            wrap the store key behind Windows Hello (deletes <store>.unlock.dpapi)
+  --hello-status           print the Windows Hello enrolment state
+  --hello-remove           delete the Windows Hello key and blob (back to the passphrase)
   --install-autostart      add the HKCU\\...\\Run value (no elevation needed)
   --uninstall-autostart    remove it
   --autostart-status       print whether it is installed
@@ -64,6 +75,7 @@ Usage: wsecret-session [OPTIONS]
   --help                   this text
 
 Unlock tiers: DPAPI when <store>.unlock.dpapi exists, passphrase otherwise.
+Windows Hello: enrolled with --enrol-hello; the app unlock uses it, the logon helper never does.
 ";
 
 fn main() -> ExitCode {
@@ -102,6 +114,9 @@ struct Options {
     no_tray: bool,
     once: bool,
     enrol_dpapi: bool,
+    enrol_hello: bool,
+    hello_status: bool,
+    hello_remove: bool,
 }
 
 impl Options {
@@ -119,6 +134,9 @@ impl Options {
             no_tray: false,
             once: false,
             enrol_dpapi: false,
+            enrol_hello: false,
+            hello_status: false,
+            hello_remove: false,
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
@@ -150,6 +168,9 @@ impl Options {
                 "--no-tray" => options.no_tray = true,
                 "--once" => options.once = true,
                 "--enrol-dpapi" => options.enrol_dpapi = true,
+                "--enrol-hello" => options.enrol_hello = true,
+                "--hello-status" => options.hello_status = true,
+                "--hello-remove" => options.hello_remove = true,
                 "--help" | "-h" => {
                     print!("{USAGE}");
                     return Err(Error::Usage(String::new()));
@@ -222,6 +243,15 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<u8> {
     }
     if options.autostart_status {
         return autostart_status();
+    }
+    if options.enrol_hello {
+        return enrol_hello(&options, log);
+    }
+    if options.hello_status {
+        return hello_status(&options);
+    }
+    if options.hello_remove {
+        return hello_remove(&options, log);
     }
     if options.enrol_dpapi {
         return enrol_dpapi(&options, log);
@@ -308,6 +338,204 @@ fn enrol_dpapi(options: &Options, log: Logger) -> Result<u8> {
          delete the file above to go back to the passphrase prompt",
     );
     Ok(0)
+}
+
+/// `--enrol-hello`: unlock with the passphrase and wrap the store key behind
+/// Windows Hello (`docs/WINDOWS-HELLO-PLAN.md` §2.A, `docs/DEVIATIONS.md` D40).
+///
+/// The five owner decisions, as implemented: the sidecar is
+/// `<store>.unlock.hello` beside the store (1); a successful enrolment warns and
+/// deletes `<store>.unlock.dpapi` (2 — the Hello gesture only bites once the
+/// silent tier is gone); the prompt happens here, at the CLI, never in the
+/// logon helper (3); this is a flag, not a verb group (4); and enrolment is
+/// **refused** unless the created key proves a per-use gate (5 — see
+/// [`hello::gate_proven`], no consent-only mode).
+fn enrol_hello(options: &Options, log: Logger) -> Result<u8> {
+    enrol_hello_with(
+        &options.store,
+        log,
+        Box::new(ConsolePrompter::from_env()),
+        hello::MS_NGC_KEY_STORAGE_PROVIDER,
+        &hello::GateCheck::RequirePerUse,
+    )
+}
+
+/// [`enrol_hello`] with its prompter, provider and gate injectable — the tests
+/// run this against the silent software KSP and never block on a UI.
+fn enrol_hello_with(
+    store_path: &Path,
+    log: Logger,
+    prompter: Box<dyn unlock::Prompter>,
+    provider_name: &str,
+    gate: &hello::GateCheck,
+) -> Result<u8> {
+    let store = Store::open(store_path)?;
+    let mut provider = unlock::PassphraseProvider::new(prompter);
+    let key = provider.unlock(&store)?;
+    let enrolment = match hello::enrol(provider_name, &store, &key, gate) {
+        Ok(enrolment) => enrolment,
+        Err(error) => {
+            // A refused enrolment changes nothing (plan §2.A: the half-made key
+            // is deleted inside `hello::enrol`), and the DPAPI sidecar stays —
+            // decision 2 deletes it only once Hello really took over.
+            log.info(
+                "nothing was changed: no Hello key and no blob were left behind, and \
+                 <store>.unlock.dpapi (if any) was left in place",
+            );
+            return Err(error.into());
+        }
+    };
+    let path = hello::blob_path(store_path);
+    sys::write_private_file(&path, &enrolment.blob)?;
+    out(&format!("wrote {}", path.display()));
+    // Length and fingerprint are the only form of a blob this may print.
+    out(&format!(
+        "hello key: scheme {}, wrapped {} bytes, fingerprint {}",
+        enrolment.scheme.name(),
+        enrolment.wrapped_len,
+        hello::fingerprint_hex(&enrolment.fingerprint)
+    ));
+    delete_dpapi_sidecar(store_path, &log)?;
+    log.info(
+        "warning: every unlock now needs the Windows Hello gesture (face recognition \
+         approves by itself when you look at the camera), and the logon helper never \
+         prompts — without the DPAPI blob it starts locked. Delete the file above or \
+         run --hello-remove to go back to the passphrase",
+    );
+    Ok(0)
+}
+
+/// Owner decision 2: warn, then delete `<store>.unlock.dpapi`, and print what
+/// happened — the Hello tier buys nothing while the silent tier coexists
+/// (weakest tier wins, plan §6.4).
+fn delete_dpapi_sidecar(store_path: &Path, log: &Logger) -> Result<()> {
+    let dpapi = unlock::blob_path(store_path);
+    if dpapi.is_file() {
+        log.info(&format!(
+            "warning: deleting {} — with the silent DPAPI unlock gone, the logon helper \
+             starts locked and the Hello gesture (or the passphrase) opens the store",
+            dpapi.display()
+        ));
+        std::fs::remove_file(&dpapi)
+            .map_err(|error| Error::io("deleting the DPAPI unlock blob", error))?;
+        out(&format!("deleted {}", dpapi.display()));
+    } else {
+        out(&format!("no {} to delete", dpapi.display()));
+    }
+    Ok(())
+}
+
+/// `--hello-status`: what the sidecar and the Hello KSP say right now.
+///
+/// No passphrase is needed (the store header is plaintext) and nothing here can
+/// prompt. Exit 0 whenever the question was answered — a script reads the
+/// `usable:` line.
+fn hello_status(options: &Options) -> Result<u8> {
+    hello_status_with(&options.store, hello::MS_NGC_KEY_STORAGE_PROVIDER)
+}
+
+/// [`hello_status`] with its provider injectable (the tests use the software
+/// KSP, which never blocks on a UI).
+fn hello_status_with(store_path: &Path, provider_name: &str) -> Result<u8> {
+    let store = Store::open(store_path)?;
+    let path = hello::blob_path(store_path);
+    let bytes = std::fs::read(&path).ok();
+    let status = hello::status(provider_name, store.header(), bytes.as_deref());
+    match &status.blob {
+        hello::BlobStatus::Missing => out(&format!("blob: missing ({})", path.display())),
+        hello::BlobStatus::Unusable(reason) => out(&format!("blob: unusable ({reason})")),
+        hello::BlobStatus::Usable(info) => out(&format!(
+            "blob: scheme {}, wrapped {} bytes, fingerprint {}, binds this store: {}",
+            info.scheme.name(),
+            info.wrapped_len,
+            hello::fingerprint_hex(&info.fingerprint),
+            if info.binds_store { "yes" } else { "NO" }
+        )),
+    }
+    match &status.key {
+        hello::KeyStatus::Gone => out("key: gone"),
+        hello::KeyStatus::Unavailable => out("key: Windows Hello is not available on this device"),
+        hello::KeyStatus::Present { gate, fingerprint } => {
+            out(&format!(
+                "key: present, gate NgcCacheType={} PinCacheIsGestureRequired={} \
+                 key-usage-import={}",
+                option_u32(gate.ngc_cache_type),
+                option_u32(gate.pin_cache_is_gesture_required),
+                match gate.key_usage {
+                    Some(usage) if usage & hello::NCRYPT_ALLOW_KEY_IMPORT_FLAG == 0 => "no",
+                    Some(_) => "YES",
+                    None => "?",
+                }
+            ));
+            if let Some(current) = fingerprint {
+                out(&format!(
+                    "key fingerprint: {}",
+                    hello::fingerprint_hex(current)
+                ));
+            }
+        }
+    }
+    match status.fingerprint_matches() {
+        Some(true) => out("fingerprint: matches the blob"),
+        Some(false) => out(
+            "fingerprint: DOES NOT MATCH the blob (the key was replaced; \
+             run --hello-remove then --enrol-hello)",
+        ),
+        None => {}
+    }
+    out(&format!(
+        "usable: {}",
+        if status.usable() { "yes" } else { "no" }
+    ));
+    if !status.usable() {
+        out("the passphrase still opens this store");
+    }
+    Ok(0)
+}
+
+/// A gate value for the status line; `?` when the property did not read back.
+fn option_u32(value: Option<u32>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "?".to_string(),
+    }
+}
+
+/// `--hello-remove`: delete the Hello key and the sidecar — the way back to the
+/// passphrase must work whatever the KSP says (plan §2.C).
+fn hello_remove(options: &Options, log: Logger) -> Result<u8> {
+    hello_remove_with(&options.store, log, hello::MS_NGC_KEY_STORAGE_PROVIDER)
+}
+
+/// [`hello_remove`] with its provider injectable (tests use the software KSP).
+fn hello_remove_with(store_path: &Path, log: Logger, provider_name: &str) -> Result<u8> {
+    let mut key_failed = false;
+    let store = Store::open(store_path)?;
+    match hello::remove(provider_name, store.header()) {
+        Ok(hello::Removed::Deleted) => out("hello key deleted"),
+        Ok(hello::Removed::AlreadyGone) => out("no hello key to delete"),
+        Err(error) => {
+            key_failed = true;
+            eprintln!(
+                "wsecret-session: the hello key could not be deleted ({error}); \
+                 removing the blob anyway"
+            );
+        }
+    }
+    drop(store);
+    let path = hello::blob_path(store_path);
+    if path.is_file() {
+        std::fs::remove_file(&path)
+            .map_err(|error| Error::io("deleting the Hello unlock blob", error))?;
+        out(&format!("deleted {}", path.display()));
+    } else {
+        out(&format!("no {} to delete", path.display()));
+    }
+    log.info(
+        "the store unlocks with the passphrase; run --enrol-hello to enrol Windows Hello \
+         again",
+    );
+    Ok(u8::from(key_failed))
 }
 
 /// `--once`: unlock, push, print the status, evict, exit.
@@ -423,12 +651,13 @@ fn resident(options: &Options, log: Logger) -> Result<u8> {
         options.store.display(),
         provider.tier()
     ));
-    let mut helper = Helper::for_process(options.store.clone(), provider, log, options.policy());
-    // SECURITY-R3 M-01: after the startup unlock, a prompt would run inside the
-    // window procedure and block every queued lock/logoff notification (and the
-    // eviction they trigger) for as long as nobody types. From here on an unlock
-    // that would need a prompt fails with an actionable error instead.
-    helper.set_interactive(false);
+    let helper = Helper::for_process(options.store.clone(), provider, log, options.policy());
+    // SECURITY-R3 M-01 + SECURITY-R5 SA-2: the startup unlock may ask for a
+    // passphrase, and every unlock after it may not — a prompt inside the message
+    // loop would block every queued lock/logoff notification (and the eviction they
+    // trigger) for as long as nobody types. The switch lives in
+    // `TrayApp::attach`, *after* the startup unlock, so the passphrase tier is
+    // reachable instead of failing with `PromptBlocked` on every start.
     let app = TrayApp::new(helper);
     // `run_window` owns the event sink until the message loop ends; the mutex is
     // held for the whole time, so a second helper exits cleanly.
@@ -496,6 +725,22 @@ mod tests {
         assert!(parse(&["--autostart-status"]).unwrap().autostart_status);
     }
 
+    /// The three Hello flags (owner decision 4: flags beside `--enrol-dpapi`,
+    /// no verb group).
+    #[test]
+    fn the_hello_flags_are_recognised() {
+        let options = parse(&["--store", "x", "--enrol-hello"]).unwrap();
+        assert!(options.enrol_hello);
+        assert!(!options.hello_status);
+        assert!(!options.hello_remove);
+        let options = parse(&["--store", "x", "--hello-status"]).unwrap();
+        assert!(options.hello_status);
+        assert!(!options.enrol_hello);
+        let options = parse(&["--store", "x", "--hello-remove"]).unwrap();
+        assert!(options.hello_remove);
+        assert!(!options.enrol_hello);
+    }
+
     /// REVIEW-R2 R2-1: the unattended helper refuses an absurd `opslimit` by
     /// default; `--max-opslimit` moves the ceiling and `0` removes it.
     #[test]
@@ -555,5 +800,126 @@ mod tests {
         assert!(line.starts_with("ssh-ed25519 AAAA"), "{line}");
         // Garbage still renders instead of panicking.
         assert!(public_line(b"\x00").starts_with("ssh-ed25519 "));
+    }
+
+    /// The Hello enrol flow, end to end against the silent software KSP — these
+    /// tests never block on a UI (plan step 4's gates).
+    #[cfg(windows)]
+    mod hello_flow {
+        #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+        use super::*;
+        use wsecret_ops::hello::{GateCheck, GateState, NCRYPT_ALLOW_DECRYPT_FLAG};
+
+        /// The gate the Hello KSP would prove; the software KSP has none, so the
+        /// positive flow injects it (the seam `wsecret-ops::hello` documents).
+        fn gate_ok() -> GateCheck {
+            GateCheck::Injected(GateState {
+                ngc_cache_type: Some(1),
+                pin_cache_is_gesture_required: Some(1),
+                key_usage: Some(NCRYPT_ALLOW_DECRYPT_FLAG),
+            })
+        }
+
+        fn fixture(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("wsecret-session-hello-{tag}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("store");
+            let mut store = Store::create(&path, wsecret_core::format::MIN_OPSLIMIT).unwrap();
+            let key = store.unlock(b"passphrase");
+            store
+                .insert(
+                    &key,
+                    &wsecret_core::Entry::new(b"gmail", b"hunter2").unwrap(),
+                )
+                .unwrap();
+            path
+        }
+
+        fn prompt() -> Box<dyn unlock::Prompter> {
+            Box::new(unlock::FakePrompter::new().with_answer(b"passphrase".to_vec()))
+        }
+
+        #[test]
+        fn enrol_hello_enrols_deletes_the_dpapi_sidecar_and_round_trips_status_and_remove() {
+            let store_path = fixture("enrol");
+            std::fs::write(unlock::blob_path(&store_path), b"dpapi").unwrap();
+            let code = enrol_hello_with(
+                &store_path,
+                Logger::quiet(),
+                prompt(),
+                hello::MS_KEY_STORAGE_PROVIDER,
+                &gate_ok(),
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            // Owner decision 1: the sidecar binds this store.
+            let bytes = std::fs::read(hello::blob_path(&store_path)).unwrap();
+            let store = Store::open(&store_path).unwrap();
+            assert!(hello::Blob::decode(&bytes).unwrap().matches(store.header()));
+            drop(store);
+            // Owner decision 2: the DPAPI sidecar is gone (and that was printed).
+            assert!(!unlock::blob_path(&store_path).exists());
+            // Status and remove work over the software KSP without any UI.
+            assert_eq!(
+                hello_status_with(&store_path, hello::MS_KEY_STORAGE_PROVIDER).unwrap(),
+                0
+            );
+            assert_eq!(
+                hello_remove_with(
+                    &store_path,
+                    Logger::silent(),
+                    hello::MS_KEY_STORAGE_PROVIDER
+                )
+                .unwrap(),
+                0
+            );
+            assert!(!hello::blob_path(&store_path).exists());
+            let _ = std::fs::remove_dir_all(store_path.parent().unwrap());
+        }
+
+        /// The scripted negative (plan step 4): without a proven per-use gate
+        /// the enrolment is refused cleanly (owner decision 5) — nothing is
+        /// written and the DPAPI sidecar survives (decision 2 fires only on a
+        /// successful enrolment).
+        #[test]
+        fn enrol_hello_refuses_cleanly_without_the_gate_and_keeps_dpapi() {
+            let store_path = fixture("refuse");
+            std::fs::write(unlock::blob_path(&store_path), b"dpapi").unwrap();
+            let error = enrol_hello_with(
+                &store_path,
+                Logger::silent(),
+                prompt(),
+                hello::MS_KEY_STORAGE_PROVIDER,
+                &GateCheck::RequirePerUse,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::Hello(hello::Error::Gate(_))),
+                "{error:?}"
+            );
+            // Every error text names the fallback (plan step 4's gate).
+            assert!(error.to_string().contains("passphrase"));
+            assert!(!hello::blob_path(&store_path).exists());
+            assert!(unlock::blob_path(&store_path).exists());
+            let _ = std::fs::remove_dir_all(store_path.parent().unwrap());
+        }
+
+        /// `--hello-remove` clears the way back to the passphrase even when no
+        /// enrolment exists at all.
+        #[test]
+        fn hello_remove_is_clean_when_nothing_is_enrolled() {
+            let store_path = fixture("remove");
+            let code = hello_remove_with(
+                &store_path,
+                Logger::silent(),
+                hello::MS_KEY_STORAGE_PROVIDER,
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            assert!(!hello::blob_path(&store_path).exists());
+            let _ = std::fs::remove_dir_all(store_path.parent().unwrap());
+        }
     }
 }
