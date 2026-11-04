@@ -205,6 +205,35 @@ pub const WINDOW_MIN_WIDTH: f64 = 360.0;
 pub const WINDOW_MIN_HEIGHT: f64 = 560.0;
 
 // ---------------------------------------------------------------------------
+// Header logo (`docs/LOGO-HEADER.md` §3): one row between the caption band and
+// the screen, fixed across themes so nothing moves when the mark swaps.
+// ---------------------------------------------------------------------------
+
+/// The header row's fixed box height. The row is the **same** on the locked
+/// screen and the unlocked workspace, and never changes with the theme
+/// (`docs/LOGO-HEADER.md` §3): a theme flip swaps the bitmap in place, and a
+/// fixed box means the swap cannot move anything below it.
+pub const HEADER_H: f64 = 52.0;
+/// The black header's display height — 6 DIP shorter than the white one on
+/// purpose. The two PNGs carry **inconsistent** transparent padding (ink is
+/// 57.0 % vs 49.9 % of the canvas, `docs/LOGO-HEADER.md` §1), so a uniform
+/// height would make the mark visibly resize on every theme flip; at 46/52
+/// both inks render ≈ 26 DIP tall — the spec's R3 pixel-stable swap.
+pub const HEADER_H_BLACK: f64 = 46.0;
+/// The white header's display height: the full [`HEADER_H`] box.
+pub const HEADER_H_WHITE: f64 = 52.0;
+/// The black header's box width: 2172/724 × [`HEADER_H`] = 3.0 × 52
+/// (`docs/LOGO-HEADER.md` §3). `Stretch::Uniform` fits the PNG inside the box
+/// at its own ratio (138 × 46 rendered), so the ratio is preserved regardless.
+pub const HEADER_W_BLACK: f64 = 156.0;
+/// The white header's box width: 2048/768 × [`HEADER_H`] = 2.667 × 52 = 138.7
+/// (`docs/LOGO-HEADER.md` §3, rounded to the tenth).
+pub const HEADER_W_WHITE: f64 = 138.7;
+/// The gap between the header row and the screen below (0 above — the ink box
+/// carries its own transparent margin, the caption band is the separation).
+pub const HEADER_GAP: f64 = SPACE_2;
+
+// ---------------------------------------------------------------------------
 // Motion (`UI-REDESIGN` §1 decision 7): two durations and one scale.
 // ---------------------------------------------------------------------------
 

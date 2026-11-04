@@ -14,9 +14,9 @@
 use std::path::Path;
 
 use windows_reactor::{
-    Border, Brush, ChildrenControl, Color, ColorScheme, ContentControl, CornerRadius, FontIcon,
-    Grid, GridChildExt, GridLength, HorizontalAlignment, KeyedView, LayoutControl, Orientation,
-    Rectangle, StackPanel, TextBlock, TextWrapping, VerticalAlignment, View,
+    Border, Brush, ChildrenControl, Color, ColorScheme, ContentControl, CornerRadius, EncodedImage,
+    FontIcon, Grid, GridChildExt, GridLength, HorizontalAlignment, Image, KeyedView, LayoutControl,
+    Orientation, Rectangle, StackPanel, Stretch, TextBlock, TextWrapping, VerticalAlignment, View,
 };
 
 use super::tokens::{
@@ -368,6 +368,69 @@ pub fn glyph(code: &str) -> View {
         .height(ICON)
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// The header logo (`docs/LOGO-HEADER.md`): symbol + lowercase wordmark,
+// embedded in the exe and swapped in place when the theme flips.
+// ---------------------------------------------------------------------------
+
+/// The black header — ink for a light UI (`assets/README.txt`). Embedded with
+/// `include_bytes!`, so the single exe `scripts/dist.sh` ships carries its own
+/// mark and nothing can go missing at run time (`docs/LOGO-HEADER.md` §2).
+static HEADER_BLACK_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/wsecret-header-black.png"
+));
+
+/// The white header — ink for a dark UI, never white-on-white
+/// (`assets/README.txt`).
+static HEADER_WHITE_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/wsecret-header-white.png"
+));
+
+/// The header's source bytes and display box for one scheme — the whole swap
+/// rule (`docs/LOGO-HEADER.md` §4): `ColorScheme::Light` takes the black mark,
+/// `Dark` the white one, keyed on the scheme **only**, never on the backdrop.
+/// The box heights differ (46 vs 52) so the ink stays the same size across the
+/// swap (the spec's R3 pixel-stable remedy); the widths carry each PNG's ratio.
+fn header_fit(scheme: ColorScheme) -> (&'static [u8], f64, f64) {
+    match scheme {
+        ColorScheme::Light => (
+            HEADER_BLACK_PNG,
+            tokens::HEADER_W_BLACK,
+            tokens::HEADER_H_BLACK,
+        ),
+        ColorScheme::Dark => (
+            HEADER_WHITE_PNG,
+            tokens::HEADER_W_WHITE,
+            tokens::HEADER_H_WHITE,
+        ),
+    }
+}
+
+/// Symbol + wordmark header: black ink for the light UI, white ink for the dark
+/// one (`assets/README.txt` — "ne pas utiliser une version blanche sur un fond
+/// blanc"). The image is stretched **uniformly** inside an explicit box, so
+/// every PNG keeps its own ratio (the README's rule); the per-theme display
+/// heights make the ink pixel-stable across a theme flip
+/// (`docs/LOGO-HEADER.md` R3). A source that fails to decode leaves the element
+/// empty — no crash, no fallback art.
+pub fn header(scheme: ColorScheme) -> View {
+    let (bytes, width, height) = header_fit(scheme);
+    Image::new()
+        .source_data(EncodedImage::from_static(bytes))
+        .stretch(Some(Stretch::Uniform))
+        .width(width)
+        .height(height)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        // The toolkit reports a failed decode here and renders the element
+        // empty (`docs/LOGO-HEADER.md` §2); acknowledging it keeps the failure
+        // a blank mark, never a crash. Unreachable with compile-time bytes.
+        .on_failed(|| {})
         .into()
 }
 
@@ -854,5 +917,114 @@ mod tests {
         // the native selection chrome paints the state.
         assert_eq!(surface_phase(true, true, true), SurfacePhase::Selected);
         assert_eq!(surface_phase(false, false, true), SurfacePhase::Selected);
+    }
+
+    // -- the header logo (`docs/LOGO-HEADER.md`) ---------------------------
+
+    /// A PNG's pixel size, read from the IHDR chunk (bytes 16..24, big-endian).
+    /// The stdlib has no image decoder and the repo takes no dependency for two
+    /// constants — the same stdlib trick `docs/LOGO-HEADER.md` §1 measured the
+    /// assets with, kept here so the numbers stay reproducible.
+    fn png_size(bytes: &[u8]) -> (u32, u32) {
+        let word = |at: usize| {
+            bytes[at..at + 4]
+                .iter()
+                .fold(0u32, |acc, byte| (acc << 8) | u32::from(*byte))
+        };
+        (word(16), word(20))
+    }
+
+    /// The swap rule (`docs/LOGO-HEADER.md` §4): light takes the **black**
+    /// source, dark the **white** one, never the other way round — pinned to the
+    /// real asset pixels (2172×724 black, 2048×768 white), not to a filename.
+    /// The two sources are distinct statics (the "no cross" half), and the box
+    /// follows the scheme's display height.
+    #[test]
+    fn the_theme_swap_picks_one_header_and_never_the_other() {
+        for (scheme, want_pixels, want_box) in [
+            (ColorScheme::Light, (2172, 724), (156.0, 46.0)),
+            (ColorScheme::Dark, (2048, 768), (138.7, 52.0)),
+        ] {
+            let (bytes, width, height) = header_fit(scheme);
+            assert_eq!(
+                png_size(bytes),
+                want_pixels,
+                "{scheme:?} must take its own asset"
+            );
+            assert_eq!((width, height), want_box, "{scheme:?} display box");
+        }
+        let (light, ..) = header_fit(ColorScheme::Light);
+        let (dark, ..) = header_fit(ColorScheme::Dark);
+        assert_ne!(
+            light.as_ptr(),
+            dark.as_ptr(),
+            "one source per theme — never both, never swapped"
+        );
+    }
+
+    /// The README rule ("préserver le ratio des images") enforced from the
+    /// **real header pixels**: each box width is that PNG's own ratio at the row
+    /// height (2172/724 × 52 = 156.0; 2048/768 × 52 = 138.7, rounded to the
+    /// tenth as `docs/LOGO-HEADER.md` §3 pins it). And the 46/52 display-height
+    /// step is what makes the swap pixel-stable: both ink boxes render the same
+    /// ≈ 26 DIP height despite the inconsistent transparent padding (§1's
+    /// measured ink: 413/724 and 383/768 of the canvas — the R3 remedy).
+    #[test]
+    fn the_display_boxes_follow_the_real_header_pixels() {
+        for (bytes, want, name) in [
+            (HEADER_BLACK_PNG, tokens::HEADER_W_BLACK, "black"),
+            (HEADER_WHITE_PNG, tokens::HEADER_W_WHITE, "white"),
+        ] {
+            let (pixels_w, pixels_h) = png_size(bytes);
+            let expected = f64::from(pixels_w) / f64::from(pixels_h) * tokens::HEADER_H;
+            assert!(
+                (want - expected).abs() < 0.05,
+                "{name}: box width {want} vs the PNG's own ratio at 52 DIP: {expected}"
+            );
+        }
+        let ink_black = tokens::HEADER_H_BLACK * 413.0 / 724.0;
+        let ink_white = tokens::HEADER_H_WHITE * 383.0 / 768.0;
+        assert!(
+            (ink_black - ink_white).abs() < 0.5,
+            "the ink resizes on a theme flip: {ink_black} vs {ink_white} DIP"
+        );
+        assert_eq!(tokens::HEADER_GAP, tokens::SPACE_2);
+    }
+
+    /// The ratio rule is structural, not a convention: the header image must be
+    /// stretched uniformly (any other stretch would crop or letterbox the mark),
+    /// pinned by source scan the way `wsecret-core::totp` pins its buffers. The
+    /// needles are assembled at run time so this test's own text cannot satisfy
+    /// (or trip) the scan. `views.rs` is scanned from the other side: it must
+    /// route the mark through this module's builder, keyed on the scheme, and
+    /// never build or stretch an image of its own.
+    #[test]
+    fn the_header_source_scan_pins_uniform_stretch() {
+        const HERE: &str = include_str!("widgets.rs");
+        const VIEWS: &str = include_str!("views.rs");
+        let uniform = format!("stretch(Some({}{}))", "Stretch::", "Uniform");
+        assert!(
+            HERE.contains(&uniform),
+            "the header must keep its ratio: {uniform}"
+        );
+        for variant in ["Fill", "UniformToFill", "None"] {
+            let forbidden = format!("Stretch::{}", variant);
+            assert!(
+                !HERE.contains(&forbidden),
+                "a forbidden stretch would distort the mark: {forbidden}"
+            );
+        }
+        assert!(
+            VIEWS.contains("w::header(self.scheme)"),
+            "the header comes from the one builder, keyed on the scheme"
+        );
+        assert!(
+            !VIEWS.contains("Stretch::"),
+            "no stretch outside the builder (assets/README.txt ratio rule)"
+        );
+        assert!(
+            !VIEWS.contains("Image::"),
+            "no image construction outside the builder"
+        );
     }
 }

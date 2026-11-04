@@ -1921,3 +1921,69 @@ Residue (reasons in `docs/UI-QA-R6.md` §8): `Esc` unbindable, click/`Enter` unp
 `Member { name, role }` totp32 corner, `Security-PIN` wording, the entry-level count line naming
 the group only, the uniform one-row entry list of a singleton, and the padlock on the true empty
 states.
+
+## D42 — the header logo on every screen (owner spec `docs/LOGO-HEADER.md`)
+
+The symbol + lowercase-wordmark PNGs (`assets/wsecret-header-{black,white}.png`) embedded in
+`wsecret-app` and rendered as one 52 DIP header row under the caption band, at the identical
+position on the locked screen and the unlocked workspace (`Shell::root()` rows
+`[Auto, Auto, STAR, Auto]`, child 1). Only `crates/wsecret-app/src/ui/{tokens,widgets,views}.rs`
+changed; no new dependency (the PNGs are `include_bytes!` bytes, not a build step), `assets/` is
+untouched, `wsecret-core`/`-cli`/`-import`/`-ops`/`-session` are untouched, and the Hello plate,
+the grouping, the chrome band and the detail-card cap are exactly as they were. Gates:
+`cargo test --workspace`, clippy `-D warnings`, `fmt --all --check` green;
+`scripts/dist.sh` ships `wsecret-app.exe` at **2,720,256 B** (budget 3,000,000, ≈ 91 % — the
+spec predicted ≈ 2.69 MB).
+
+### The element and the swap (`docs/LOGO-HEADER.md` §2/§4, checklist §5)
+
+One builder, `widgets::header(scheme)`: `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),
+"/../../assets/…"))` → `Image::source_data(EncodedImage::from_static(...))`, explicit width and
+height, `Stretch::Uniform`, centred — the exact construction the spec verified in the pinned
+toolkit (`windows-reactor` 0.100.0). `ColorScheme::Light` takes the black mark and `Dark` the
+white one (`assets/README.txt`: black ink for a light UI, white for a dark one, never
+white-on-white), keyed on `Shell::scheme` **only** — never on the backdrop, which is irrelevant
+by §4's four measured classes. `Msg::ColorSchemeChanged` re-renders and the toolkit's diff swaps
+the bitmap in place (`SetProperty(ImageSource)`), so `--theme`, `WSECRET_SMOKE_THEME` and
+`forced_theme` need no special case. A bad source is `ImageImageFailed` → `on_failed` (wired to
+a no-op) and an **empty element**, never a crash — unreachable with compile-time bytes.
+
+### The two decisions the brief locked (and one measurement correction)
+
+1. **R3's pixel-stable swap shipped first, not "uniform first".** The spec's §6 R3 remedy:
+   `HEADER_H_BLACK = 46` / `HEADER_H_WHITE = 52` display heights, because the two PNGs carry
+   inconsistent transparent padding (ink 57.0 % vs 49.9 % of the canvas). Measured on the
+   evidence: ink **52 px = 26.0 DIP in both themes** (uniform 52 would render 59 vs 52 px — the
+   mark visibly resizing on every flip); ink widths 125.0/121.5 DIP against R3's 123.7/121.6
+   estimate. The box *widths* are the spec's §3 numbers (156.0 / 138.7, each PNG's ratio at
+   52 DIP) and `Stretch::Uniform` fits the PNG inside at its own ratio (black renders 138×46 in
+   its 156-wide box) — the `assets/README.txt` ratio rule holds by construction, pinned by
+   source scan in `widgets::tests`.
+2. **The row is a fixed box.** The wrapper `Border` pins `HEADER_H + HEADER_GAP`, so the 46/52
+   swap and the async decode (one blank frame at most) cannot move anything below the row
+   (`docs/LOGO-HEADER.md` R4). Measured cost: **exactly 60.0 DIP** — the chrome band's top edge
+   moved 65 → 185 px against the pre-change `after-none.png`. The lock form keeps its centring
+   in the space below; the workspace keeps its chips-or-back 32 + search 32 + count 16, its
+   40 DIP row pitch (plate 36 measured) and its detail card at 150 DIP measured ≤ the untouched
+   `DETAIL_MAX_HEIGHT` 200. Rows survive at both levels of the list: 5/5 groups, 2/2 entries
+   beside the card (≈ 3 rows at the worst-case card — the spec's estimate).
+3. **Measurement correction to the spec's §3 budget**: the caption band (`TitleBar`'s `Tall`
+   option) renders **32.5 DIP** on this build, not the 48 §3 assumed — it always has (the
+   pre-change shots show the chrome band at the same 32.5 DIP). The screen below the header row
+   is therefore 533/505 DIP (489 with status), not 517/489; nothing in the change depends on
+   the figure.
+
+### Tests and evidence
+
+Three tests in `ui::widgets::tests` on top of the 99: `the_theme_swap_picks_one_header_and_never_the_other`
+(light → the 2172×724 black source, dark → 2048×768 white, distinct statics, no cross — sizes
+read from the embedded bytes' IHDR, not from the docs);
+`the_display_boxes_follow_the_real_header_pixels` (box widths = each PNG's own ratio at
+`HEADER_H`, expected computed from the real pixels; the 46/52 pair renders equal ink);
+`the_header_source_scan_pins_uniform_stretch` (source scan in the `wsecret-core::totp` manner:
+the header build must be `Stretch::Uniform`, no other stretch may appear, and `views.rs` must
+route through the builder, keyed on `self.scheme`). Evidence: `docs/evidence-ui-after/logo-*` —
+lock and workspace in both themes, one groups-level shot, and a 4× header crop
+(`logo-header-zoom.png`: clean downscale at 200 % DPI, no glow — R1/R2), all captured with
+`spike/ui-probe/shotstate.ps1` (wake + `shotbytitle.ps1`, display-idle re-shoots not needed).
+Full measurements in `docs/LOGO-HEADER.md` §8 and `docs/evidence-ui-after/README.md`.

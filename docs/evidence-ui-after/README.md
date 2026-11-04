@@ -160,6 +160,39 @@ The plate's and the note's tooltips are invisible in a screenshot by definition;
 by `the_hello_plate_tooltip_names_the_enrol_command` and
 `the_unlock_note_is_always_discoverable` (`src/ui/widgets.rs` tests).
 
+## The header logo (`docs/LOGO-HEADER.md`, `DEVIATIONS.md` D42)
+
+The `logo-*` files capture the embedded symbol + wordmark header — one 52 DIP box under the
+caption band, identical on the locked screen and the unlocked workspace, swapped in place when
+the theme flips (`ColorScheme::Light` → black mark, `Dark` → white). Same capture recipe as the
+batch above (`shotstate.ps1`, which wakes the display and grabs by exact title),
+`WSECRET_SMOKE_THEME=light|dark` for the theme.
+
+| File | State | What it proves |
+|---|---|---|
+| `logo-lock-dark.png` | lock screen, dark | the white mark on the dark page (never white-on-white), centred under the caption; the form below keeps its centring |
+| `logo-lock-light.png` | lock screen, `WSECRET_SMOKE_THEME=light` | the black mark on the light page, same position, same ink size — the R3 pixel-stable swap (ink 52 px = 26.0 DIP in **both** shots, measured by stdlib PNG decode; widths 125.0/121.5 DIP, centres x 419.5/420.0 of 840) |
+| `logo-workspace-dark.png` | workspace, `gmail` entry selected, dark | the row is at the identical position on the unlocked screen; chrome band (48 + 1 seam), rows and the detail card are unchanged below it |
+| `logo-workspace-light.png` | same, light | the swap on the workspace; the detail card measures 150 DIP ≤ the untouched 200 DIP cap (y 918..1217 px), rows region 186.5 DIP ≈ 4 row pitches (≈ 3 at the worst-case card) |
+| `logo-groups-dark.png` | groups level, nothing selected | the list keeps its rows at the **other** level too: 5/5 groups at the 40 DIP pitch with the chips row, search and count line |
+| `logo-header-zoom.png` | 4× nearest-neighbour crop of the header in `logo-lock-dark.png` | R1 downscale quality at 200 % DPI (clean 2–4 px antialiasing) and R2: the white ink carries no baked glow over the page |
+
+The row's cost is measured against the pre-change batch: the chrome band's top edge moved
+65 → 185 px (`after-none.png` → `logo-workspace-dark.png`) = exactly 60.0 DIP (`HEADER_H` 52 +
+`HEADER_GAP` 8). The caption band above it measures 32.5 DIP on this build — that is unchanged
+and pre-dates the logo (`TitleBar`'s `Tall` option renders 32 here, not the 48 the spec's budget
+assumed).
+
+### Header-logo verification re-shoot (`docs/UI-QA-R8.md`)
+
+The independent verifier re-took every logo state into `r8/r8-logo-*.png` (same recipe, run
+**sequentially** — two parallel `shotstate.ps1` runs collide on the shared `wsecret` window
+title and cross-capture) and reproduced the numbers above pixel-for-pixel: ink 243/250 px ×
+52 px, centres x 420.5/420.0 of 840, row cost 60.0 DIP (chrome top 65 → 185 px), card
+150 DIP. `r8-logo-groups-light.png` adds the groups level in the light column;
+`r8-logo-hello-usable-dark.png` shows the untouched Hello plate beside the header. Full table
+and measurements in `docs/UI-QA-R8.md`.
+
 ## Not captured, and why
 
 | Missing | Reason |

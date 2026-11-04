@@ -140,7 +140,8 @@ fn surface_plate(
 }
 
 impl Shell {
-    /// The window's root: the caption identity, one screen, the status bar.
+    /// The window's root: the caption identity, the header mark, one screen,
+    /// the status bar.
     pub(super) fn root(&self, context: &mut ViewContext<Self>) -> View {
         let screen = if self.session.is_some() {
             self.workspace(context)
@@ -153,11 +154,30 @@ impl Shell {
             self.unlock_screen(context)
         };
         Grid::new()
-            .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .rows([
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Auto,
+            ])
             .children((
                 Border::new().grid_row(0).content(self.caption_bar()),
-                Border::new().grid_row(1).content(screen),
-                Border::new().grid_row(2).content(self.status_bar()),
+                // The header row (`docs/LOGO-HEADER.md` §3): one fixed 52 DIP
+                // box under the caption band and above the screen, at the same
+                // place on the locked screen and the unlocked workspace (one
+                // insertion point covers every screen). The row's height is
+                // pinned to box + gap so a theme swap — which exchanges the
+                // mark's bitmap in place — cannot move anything below it; the
+                // black mark centres in the box at 46 DIP and the white one
+                // fills it at 52, so the ink itself never changes size
+                // (`docs/LOGO-HEADER.md` R3/R4).
+                Border::new()
+                    .grid_row(1)
+                    .height(t::HEADER_H + t::HEADER_GAP)
+                    .padding(Thickness::new(0.0, 0.0, 0.0, t::HEADER_GAP))
+                    .content(w::header(self.scheme)),
+                Border::new().grid_row(2).content(screen),
+                Border::new().grid_row(3).content(self.status_bar()),
             ))
     }
 

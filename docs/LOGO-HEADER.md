@@ -113,3 +113,66 @@ pub fn header_logo(scheme: ColorScheme) -> View {
 4. `WSECRET_SMOKE_NOFX=1` lock screen, dark + light — header over the opaque fallback.
 5. `scripts/dist.sh` output (subsystem + size budget lines) after the change.
 6. Re-run of the §1 stdlib ink-box script — keeps the measurement reproducible.
+
+## 8. Implemented (`DEVIATIONS.md` D42)
+
+Built as §5 specifies, with one ordering change: the R3 remedy shipped **first** (the executor
+brief locked the pixel-stable swap), so the §3 uniform-52 variant was never displayed. Numbers
+below are stdlib PNG decodes of the captured shots at 200 % DPI (2 px = 1 DIP), the same
+measurement method as §1.
+
+**What matched the spec**
+
+* §5.1 tokens: `HEADER_H = 52`, `HEADER_W_BLACK = 156.0`, `HEADER_W_WHITE = 138.7`,
+  `HEADER_GAP = SPACE_2`, plus the R3 pair `HEADER_H_BLACK = 46.0` / `HEADER_H_WHITE = 52.0`.
+* §5.2 construction verbatim: `include_bytes!` via
+  `concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/…")` →
+  `Image::source_data(EncodedImage::from_static(...))`, explicit width **and** height,
+  `HorizontalAlignment::Center`, `Stretch::Uniform` — all behind one builder,
+  `widgets::header(scheme)` (the brief's name; §5.2 drafted `header_logo`).
+* §5.3 placement: `Shell::root()` rows `[Auto, Auto, STAR, Auto]`, child 1 = `Border` with
+  `padding(0, 0, 0, HEADER_GAP)` over `w::header(self.scheme)` — one insertion point, so locked,
+  unlocked and no-store screens carry the row at the identical position.
+* §4 swap rule: keyed on `Shell::scheme` only (never the backdrop), swapped in place on
+  `Msg::ColorSchemeChanged` through the toolkit's `SetProperty(ImageSource)` diff; `--theme` and
+  `WSECRET_SMOKE_THEME` funnel into `scheme` and need no special case.
+* §2 failure mode: a bad source is `ImageImageFailed` → `on_failed` (wired to a no-op) and an
+  **empty element**, never a crash; with `include_bytes!` constants the failure is unreachable.
+* R4: one fixed box — the wrapper `Border` pins `HEADER_H + HEADER_GAP`, so the 46/52 swap and
+  the async decode cannot move anything below the row (one blank frame at most).
+* §5.4/§5.6: no new dependencies, `assets/` untouched, the square logos stay out.
+
+**What deviated (recorded as `DEVIATIONS.md` D42)**
+
+* **R3 remedy first.** The box *widths* are the §3 numbers (156.0 / 138.7, each PNG's ratio at
+  52 DIP); the *display heights* are 46 / 52, so `Stretch::Uniform` renders black at 138×46
+  inside its 156-wide box and white at 138.7×52 — every PNG keeps its own ratio (README rule)
+  and the ink never changes size on a theme flip. Uniform-52 was never shipped (the brief's
+  gate).
+* Evidence lives in `docs/evidence-ui-after/logo-*.png` + `logo-header-zoom.png`, not §7.1's
+  `docs/evidence-logo/` (the brief's location). §7.3's theme-swap ink measurement is folded
+  into the two lock shots; §7.4's `WSECRET_SMOKE_NOFX` pair was not re-shot (the swap rule is
+  backdrop-independent by construction and by §4's four measured classes).
+
+**Measured on the evidence (840 × 1250 px = 420 × 625 DIP client)**
+
+| item | dark → white mark | light → black mark | spec predicted |
+|---|---|---|---|
+| ink box (`alpha` threshold) | 243×52 px = 121.5×**26.0** DIP | 250×52 px = 125.0×**26.0** DIP | 121.6/26.0 and 123.7/26.0 (R3) |
+| ink centre | x 420.0 px | x 419.5 px | ±2 px (§1) |
+
+* **Pixel-stable swap holds**: ink height 52 px (26.0 DIP) in both themes (uniform 52 would
+  have been 59 vs 52 px); widths are within 1.3 DIP of R3's estimate. Zoom crop
+  (`logo-header-zoom.png`, 4×) shows clean 2–4 px antialiasing and no glow (R1/R2).
+* **Vertical budget — the row costs exactly 60.0 DIP**: the chrome band's top edge moved
+  65 → 185 px against the pre-change `after-none.png` (+120 px = `HEADER_H` 52 + `HEADER_GAP`
+  8). The caption band measures **32.5 DIP** on this build (it always did — §3's budget
+  assumed 48, so the screen below the row is 533/505 DIP, not 517/489); chrome 48 + seam 1 and
+  the body's 483.5 DIP are unchanged.
+* **Rows at both levels**: groups 5/5 at the 40 DIP pitch (`logo-groups-dark.png`), entries 2/2
+  beside the card (`logo-workspace-*.png`). The rows region with a card measures 186.5 DIP
+  ≈ 4 pitches and ≈ 136 DIP ≈ 3 rows at the 200 DIP worst case — §3's "128 ≈ 3 rows".
+* **Detail card** 150 DIP (y 918..1217 px) ≤ `DETAIL_MAX_HEIGHT` 200 — the cap and the D-10
+  one-pitch row reserve are untouched.
+* **`scripts/dist.sh`**: `wsecret-app.exe` **2,720,256 B** vs the 3,000,000 B budget (≈ 91 %;
+  §5.5 predicted ≈ 2.69 MB), subsystem GUI, all artifacts valid.
