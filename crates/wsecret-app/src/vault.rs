@@ -190,6 +190,70 @@ pub fn hello_unlock_simulated(path: &Path, passphrase: &[u8]) -> Result<Session,
     Ok(session)
 }
 
+/// Enrol this already-unlocked store for persistent Windows Hello unlock.
+///
+/// The new key is created in the per-user Passport KSP and wrapped with the
+/// store key. Before reporting success, this performs a private-key unwrap and
+/// verifies that it opens the current store. Only then is the DPAPI silent tier
+/// removed; no plaintext passphrase is retained anywhere.
+pub fn enrol_hello(session: &Session, hwnd: Option<isize>) -> Result<hello::Enrolment, String> {
+    let store = Store::open(&session.path).map_err(|error| describe_open(&session.path, &error))?;
+    let enrolment = hello::enrol(
+        HELLO_PROVIDER,
+        &store,
+        &session.key,
+        &GateCheck::RequirePerUse,
+    )
+    .map_err(|error| hello_failure(&error))?;
+    let path = hello::blob_path(&session.path);
+    wsecret_ops::private_file::write_private_file(&path, &enrolment.blob)
+        .map_err(|error| format!("could not protect the Hello unlock file: {error}"))?;
+    if let Err(error) = hello::unlock(
+        HELLO_PROVIDER,
+        &store,
+        &enrolment.blob,
+        &GateCheck::RequirePerUse,
+        hwnd,
+    ) {
+        let _ = hello::remove(HELLO_PROVIDER, store.header());
+        let _ = std::fs::remove_file(&path);
+        return Err(hello_failure(&error));
+    }
+    let dpapi_path = wsecret_session_unlock_blob_path(&session.path);
+    if dpapi_path.is_file() {
+        std::fs::remove_file(&dpapi_path)
+            .map_err(|error| format!("could not remove the older silent unlock file: {error}"))?;
+    }
+    Ok(enrolment)
+}
+
+/// Delete only this application's Hello enrollment for the current vault.
+///
+/// The sidecar is removed even when the KSP key cannot be deleted. Other apps'
+/// Hello credentials are never touched. If the vault header changed, the blob's
+/// original header identifies the key to remove instead of leaving it behind.
+pub fn remove_hello(session: &Session) -> Result<hello::Removed, String> {
+    let store = Store::open(&session.path).map_err(|error| describe_open(&session.path, &error))?;
+    let path = hello::blob_path(&session.path);
+    let header = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| hello::Blob::decode(&bytes).ok())
+        .map(|blob| wsecret_core::format::Header::new(blob.master, blob.opslimit))
+        .unwrap_or_else(|| store.header().clone());
+    let result = hello::remove(HELLO_PROVIDER, &header).map_err(|error| hello_failure(&error));
+    if path.is_file() {
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("could not delete the Hello unlock file: {error}"))?;
+    }
+    result
+}
+
+fn wsecret_session_unlock_blob_path(store_path: &Path) -> PathBuf {
+    let mut name = store_path.as_os_str().to_os_string();
+    name.push(".unlock.dpapi");
+    PathBuf::from(name)
+}
+
 /// The human voice for a failed Hello unlock (`docs/WINDOWS-HELLO-PLAN.md`
 /// §3.6): one sentence naming the reason, the passphrase path, and the re-enrol
 /// hint where it applies. Never a dead end — the passphrase form stays usable.
@@ -230,6 +294,10 @@ pub fn hello_failure(error: &hello::Error) -> String {
         hello::Error::Ncrypt { what, status } => format!(
             "Windows Hello did not unlock — {what} failed (status {status:#010x}); type the \
              passphrase to open the vault."
+        ),
+        hello::Error::Sid { what, status } => format!(
+            "Windows Hello could not identify the current user — {what} failed (Windows error \
+             {status:#010x}); type the passphrase to open the vault."
         ),
         hello::Error::Core(error) => format!(
             "Windows Hello did not unlock — secret store: {error}; type the passphrase to open \
@@ -307,6 +375,16 @@ fn require(session: &Session, name: &str) -> Result<Entry, String> {
             }
             other => format!("could not decrypt the entry: {other}"),
         })
+}
+
+/// Raw secret bytes for the Codes runtime, returned in a wiped buffer.
+///
+/// This deliberately reads the stored entry rather than a display string: the
+/// latter may be lossy UTF-8 or an already-generated code. Call only on a
+/// background thread and keep the result inside the Codes runtime while unlocked.
+pub fn secret_bytes(session: &Session, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let entry = require(session, name)?;
+    Ok(Zeroizing::new(entry.secret().to_vec()))
 }
 
 /// One TOTP reading for an entry that has one.
@@ -571,6 +649,34 @@ fn validate_new_name(name: &str) -> Result<(), String> {
         .map_err(|error| format!("that name cannot be stored: {error}"))
 }
 
+pub(crate) fn insert_password_entry(
+    session: &Session,
+    name: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    insert_entry(session, name, body)
+}
+
+pub(crate) fn replace_password_entry(
+    session: &Session,
+    old_name: &str,
+    new_name: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    let mut store = Store::open_rw(&session.path).map_err(|error| {
+        format!(
+            "could not open {} for writing: {}",
+            session.path.display(),
+            describe_open(&session.path, &error)
+        )
+    })?;
+    let entry = Entry::new(new_name.as_bytes(), body)
+        .map_err(|error| format!("could not build the entry: {error}"))?;
+    store
+        .replace_at(&session.key, old_name.as_bytes(), &entry)
+        .map_err(|error| format!("could not update the entry: {error}"))
+}
+
 fn insert_entry(session: &Session, name: &str, body: &[u8]) -> Result<(), String> {
     let mut store = Store::open_rw(&session.path).map_err(|error| {
         format!(
@@ -792,9 +898,11 @@ mod tests {
         let path = scratch("opslimit-warning");
         let session = session_for(&path);
         assert_eq!(session.opslimit(), wsecret_core::format::MIN_OPSLIMIT);
-        let warning = session.opslimit_warning().expect("100 is not the default");
+        let warning = session
+            .opslimit_warning()
+            .expect("10000 is not the default");
         assert!(warning.starts_with("warning: "), "{warning}");
-        assert!(warning.contains("100"), "{warning}");
+        assert!(warning.contains("10000"), "{warning}");
         // A real unlock of a store written with the default value reports nothing.
         let default_path = scratch("opslimit-default");
         let mut store =

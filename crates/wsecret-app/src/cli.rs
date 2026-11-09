@@ -12,16 +12,28 @@ use std::path::PathBuf;
 
 use wsecret_core::Zeroizing;
 
+use crate::ui::PrototypeOptions;
+
 /// Printed by `--help` and on a usage error.
 pub const USAGE: &str = "\
 wsecret-app — WinUI 3 front end for the wsecret store
 
 Usage:
-  wsecret-app [--store <path>]
+  wsecret-app [--store <path>] [--prototype]
+             [--size <width>x<height>] [--state <state>] [--hold-ms <ms>]
+
+By default, the app opens the production vault and asks for its passphrase.
+Use --prototype for the isolated fictional in-memory demo. Prototype options
+cannot be combined with a real store or --smoke.
 
 Options:
-  --store <path>       Store file to open (default: $SECRET_STORE, else
-                       %USERPROFILE%\\.secret)
+  --store <path>       Open the production store UI at this path (otherwise:
+                       $SECRET_STORE, else %USERPROFILE%\\.secret)
+  --prototype          Explicitly select the fictional prototype instead of
+                       unlocking the real wsecret store
+  --size <size>        Prototype client size in DIPs (default: 1440x900)
+  --state <state>      Prototype state: initial, detail, editor, or locked
+  --hold-ms <ms>       Close the prototype automatically after this delay
   --smoke              Headless check: open the window, run the list query,
                        print SMOKE lines and exit 0 after ~2 s. Only ever point
                        this at a throwaway store.
@@ -52,6 +64,9 @@ pub struct Options {
     pub smoke: bool,
     /// Passphrase for the smoke path (already resolved to the default).
     pub passphrase: Zeroizing<Vec<u8>>,
+    /// Full-window Passwords configuration; `demo` selects fictional fixtures.
+    /// `None` is reserved for legacy smoke automation of the old tray shell.
+    pub prototype: Option<PrototypeOptions>,
 }
 
 /// What the command line asked for.
@@ -72,6 +87,8 @@ impl Options {
         let mut store: Option<PathBuf> = None;
         let mut smoke = false;
         let mut passphrase: Option<Zeroizing<Vec<u8>>> = None;
+        let mut prototype = PrototypeOptions::default();
+        let mut prototype_options = false;
 
         let mut index = 0;
         while index < args.len() {
@@ -104,6 +121,49 @@ impl Options {
                     passphrase = Some(Zeroizing::new(value.as_bytes().to_vec()));
                     index += 1;
                 }
+                "--prototype" => {
+                    prototype_options = true;
+                }
+                "--size" => {
+                    prototype_options = true;
+                    prototype.screen_relative = false;
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| "--size needs WIDTHxHEIGHT".to_string())?;
+                    let (width, height) = value
+                        .split_once(['x', 'X'])
+                        .ok_or_else(|| "--size needs WIDTHxHEIGHT".to_string())?;
+                    prototype.width = width.parse().map_err(|_| "invalid window width")?;
+                    prototype.height = height.parse().map_err(|_| "invalid window height")?;
+                    if prototype.width < 720.0 || prototype.height < 640.0 {
+                        return Err("minimum window size is 720x640 DIPs".to_string());
+                    }
+                    index += 1;
+                }
+                "--state" => {
+                    prototype_options = true;
+                    prototype.demo_state = match args.get(index + 1).map(String::as_str) {
+                        Some("initial") => crate::ui::DemoState::Initial,
+                        Some("detail") => crate::ui::DemoState::Detail,
+                        Some("editor") => crate::ui::DemoState::Editor,
+                        Some("locked") => crate::ui::DemoState::Locked,
+                        _ => {
+                            return Err(
+                                "--state must be initial, detail, editor, or locked".to_string()
+                            )
+                        }
+                    };
+                    index += 1;
+                }
+                "--hold-ms" => {
+                    prototype_options = true;
+                    prototype.hold_ms = args
+                        .get(index + 1)
+                        .ok_or_else(|| "--hold-ms needs milliseconds".to_string())?
+                        .parse()
+                        .map_err(|_| "invalid --hold-ms value")?;
+                    index += 1;
+                }
                 other => return Err(format!("unknown argument {other:?}")),
             }
             index += 1;
@@ -118,10 +178,22 @@ impl Options {
             (false, None) => Zeroizing::new(Vec::new()),
         };
 
+        if smoke && prototype_options {
+            return Err("--prototype options cannot be used with --smoke".to_string());
+        }
+        if store.is_some() && prototype_options {
+            return Err("--prototype options cannot be used with --store".to_string());
+        }
+
+        prototype.demo = prototype_options && !smoke && store.is_none();
+        prototype.store_path = store.clone();
         Ok(Parsed::Run(Options {
             store,
             smoke,
             passphrase,
+            // Only legacy smoke automation enters the old tray shell. Every
+            // interactive launch uses the full-window Passwords component.
+            prototype: (!smoke).then_some(prototype),
         }))
     }
 }
@@ -187,5 +259,70 @@ mod tests {
         // A passphrase without the smoke flag would be a secret on a command line
         // for no reason, so it is refused instead of ignored.
         assert!(parse(&["--passphrase", "hunter2"]).is_err());
+    }
+
+    #[test]
+    fn no_store_defaults_to_the_real_passwords_unlock_flow() {
+        let Parsed::Run(options) = parse(&[]).unwrap() else {
+            panic!("expected Run");
+        };
+        let passwords = options
+            .prototype
+            .expect("full-window Passwords is the default");
+        assert!(!passwords.demo);
+        assert!(passwords.store_path.is_none());
+    }
+
+    #[test]
+    fn explicit_prototype_selects_the_fictional_demo() {
+        let Parsed::Run(options) = parse(&["--prototype"]).unwrap() else {
+            panic!("expected Run");
+        };
+        let prototype = options.prototype.unwrap();
+        assert_eq!(prototype.width, 1440.0);
+        assert_eq!(prototype.height, 900.0);
+        assert_eq!(prototype.demo_state, crate::ui::DemoState::Initial);
+        assert!(prototype.demo);
+        assert!(prototype.store_path.is_none());
+        assert!(prototype.screen_relative);
+    }
+
+    #[test]
+    fn an_explicit_store_selects_the_real_passwords_ui() {
+        let Parsed::Run(options) = parse(&["--store", "fixture"]).unwrap() else {
+            panic!("expected Run");
+        };
+        let passwords = options
+            .prototype
+            .expect("real store uses full-window Passwords");
+        assert!(!passwords.demo);
+        assert_eq!(passwords.store_path, Some(PathBuf::from("fixture")));
+    }
+
+    #[test]
+    fn prototype_capture_options_are_parsed() {
+        let Parsed::Run(options) = parse(&[
+            "--size",
+            "900x720",
+            "--state",
+            "detail",
+            "--hold-ms",
+            "2500",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        let prototype = options.prototype.unwrap();
+        assert_eq!(prototype.width, 900.0);
+        assert_eq!(prototype.height, 720.0);
+        assert_eq!(prototype.demo_state, crate::ui::DemoState::Detail);
+        assert_eq!(prototype.hold_ms, 2500);
+        assert!(!prototype.screen_relative);
+    }
+
+    #[test]
+    fn prototype_options_cannot_mix_with_a_real_store() {
+        assert!(parse(&["--store", "fixture", "--prototype"]).is_err());
+        assert!(parse(&["--smoke", "--state", "editor"]).is_err());
     }
 }

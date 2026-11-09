@@ -169,6 +169,8 @@ pub struct ShellInput {
     pub store_path: PathBuf,
     /// Run the headless smoke path.
     pub smoke: bool,
+    /// Optional fictional in-memory prototype configuration.
+    pub prototype: Option<crate::ui::passwords::PrototypeOptions>,
 }
 
 /// One-shot hand-off of the `--smoke --passphrase` value (SECURITY-R4 R4-06).
@@ -366,7 +368,7 @@ pub struct WindowReady {
 
 /// The whole application state.
 pub(super) struct Shell {
-    input: ShellInput,
+    pub(super) input: ShellInput,
     pub(super) store_path: PathBuf,
 
     /// The lock screen's note about the silent-unlock tier.
@@ -1670,11 +1672,71 @@ impl Shell {
     }
 }
 
+fn base_shell(
+    input: &ShellInput,
+    started: Instant,
+    forced_theme: Option<ColorScheme>,
+    hello_forced: Option<HelloPlate>,
+    store_present: bool,
+) -> Shell {
+    Shell {
+        input: input.clone(),
+        store_path: input.store_path.clone(),
+        store_present,
+        silent: String::new(),
+        hello: hello_forced.unwrap_or(HelloPlate::Hidden),
+        hello_forced,
+        started,
+        window_ready: None,
+        epoch: 0,
+        tick_serial: 0,
+        passphrase: wsecret_core::Zeroizing::new(
+            take_smoke_passphrase()
+                .map(|secret| String::from_utf8_lossy(secret.as_bytes()).into_owned())
+                .unwrap_or_default(),
+        ),
+        unlock_error: None,
+        unlocking: false,
+        session: None,
+        locking: false,
+        names: Vec::new(),
+        vaults: Vec::new(),
+        vault_filter: None,
+        corrupt: 0,
+        search: String::new(),
+        selected: None,
+        group_selected: None,
+        group: None,
+        totp: None,
+        totp_name: None,
+        totp_error: None,
+        hover: None,
+        press: None,
+        scheme: forced_theme.unwrap_or(ColorScheme::Dark),
+        forced_theme,
+        page: Page::Vault,
+        ssh: SshState::default(),
+        clipboard_stamp: None,
+        clipboard_note: None,
+        clipboard_left: None,
+        clip_serial: 0,
+        status: String::new(),
+        search_focus: ElementRef::new(),
+        refreshed_for_show: false,
+        shown_at: None,
+        hidden: false,
+        smoke_reported: false,
+    }
+}
+
 impl Component for Shell {
     type Input = ShellInput;
     type Message = Msg;
 
     fn create(input: &ShellInput, context: &ComponentContext<Self>) -> Self {
+        if input.prototype.is_some() {
+            return base_shell(input, Instant::now(), None, None, false);
+        }
         let started = Instant::now();
         // The unlock-tier probe (D41): the Hello status decides the plate and
         // the note. A probe, never an unlock — the Hello gesture happens only on
@@ -1716,56 +1778,7 @@ impl Component for Shell {
         } else {
             None
         };
-        let mut shell = Self {
-            input: input.clone(),
-            store_path: input.store_path.clone(),
-            store_present,
-            // Until the probe answers, `w::unlock_note` shows the standing
-            // fallback — the probe replaces it within milliseconds.
-            silent: String::new(),
-            hello: hello_forced.unwrap_or(HelloPlate::Hidden),
-            hello_forced,
-            started,
-            window_ready: None,
-            epoch: 0,
-            tick_serial: 0,
-            passphrase: wsecret_core::Zeroizing::new(
-                take_smoke_passphrase()
-                    .map(|secret| String::from_utf8_lossy(secret.as_bytes()).into_owned())
-                    .unwrap_or_default(),
-            ),
-            unlock_error: None,
-            unlocking: false,
-            session: None,
-            locking: false,
-            names: Vec::new(),
-            vaults: Vec::new(),
-            vault_filter: None,
-            corrupt: 0,
-            search: String::new(),
-            selected: None,
-            group_selected: None,
-            group: None,
-            totp: None,
-            totp_name: None,
-            totp_error: None,
-            hover: None,
-            press: None,
-            scheme: forced_theme.unwrap_or(ColorScheme::Dark),
-            forced_theme,
-            page: Page::Vault,
-            ssh: SshState::default(),
-            clipboard_stamp: None,
-            clipboard_note: None,
-            clipboard_left: None,
-            clip_serial: 0,
-            status: String::new(),
-            search_focus: ElementRef::new(),
-            refreshed_for_show: false,
-            shown_at: None,
-            hidden: false,
-            smoke_reported: false,
-        };
+        let mut shell = base_shell(input, started, forced_theme, hello_forced, store_present);
         shell.seed_key_gone();
         if !store_present && !input.smoke {
             shell.schedule_auto_hide(context);
@@ -2038,7 +2051,10 @@ impl Component for Shell {
         }
     }
 
-    fn view(&self, _input: &ShellInput, context: &mut ViewContext<Self>) -> View {
+    fn view(&self, input: &ShellInput, context: &mut ViewContext<Self>) -> View {
+        if let Some(options) = &input.prototype {
+            return View::component::<crate::ui::passwords::PasswordsApp>(options.clone());
+        }
         context.window_title(MAIN_TITLE);
         // The plate tones are theme-adaptive: the observation fires once at
         // start-up with the real scheme and again on every theme change.
@@ -2331,19 +2347,28 @@ pub fn run(options: Options) -> Result<u8, String> {
         store,
         smoke,
         passphrase,
+        mut prototype,
     } = options;
-    let store_path = match &store {
-        Some(path) => path.clone(),
-        None => wsecret_core::store::default_path()
+    let store_path = match (&store, prototype.as_ref()) {
+        (Some(path), _) => path.clone(),
+        (None, Some(options)) if options.demo => PathBuf::new(),
+        _ => wsecret_core::store::default_path()
             .map_err(|error| format!("no store path: {error}"))?,
     };
+    if let Some(options) = prototype.as_mut().filter(|options| !options.demo) {
+        options.store_path = Some(store_path.clone());
+    }
     if smoke {
         // Parked for `Shell::create`, which empties the cell; the buffer below is
         // wiped by its `Zeroizing` drop right away.
         park_smoke_passphrase(passphrase.to_vec());
     }
     drop(passphrase);
-    let input = ShellInput { store_path, smoke };
+    let input = ShellInput {
+        store_path,
+        smoke,
+        prototype,
+    };
     let outcome = App::run_component::<Shell>(input);
     // REVIEW-R3 R3-11: the 30-second clear is a sleeping task, so closing the
     // window first would leave the secret on the clipboard for good. Run the same
@@ -2384,6 +2409,7 @@ mod tests {
             input: ShellInput {
                 store_path: PathBuf::from("store"),
                 smoke: false,
+                prototype: None,
             },
             store_path: PathBuf::from("store"),
             silent: String::new(),
@@ -2488,8 +2514,8 @@ mod tests {
     #[test]
     fn the_totp_reason_drops_only_the_vault_preamble() {
         assert_eq!(
-            totp_reason("this TOTP secret cannot be read: Invalid base32 character."),
-            "Invalid base32 character."
+            totp_reason("this TOTP secret cannot be read: Invalid secret"),
+            "Invalid secret"
         );
         assert_eq!(
             totp_reason("select an entry first"),

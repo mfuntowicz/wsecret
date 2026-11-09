@@ -15,10 +15,16 @@
 //! | `reveal.rs` | the separate reveal window and its capture guard |
 
 mod grouping;
+mod passwords;
 mod reveal;
 mod shell;
 pub(crate) mod tokens;
 mod views;
 mod widgets;
 
-pub use shell::run;
+pub use passwords::{DemoState, PrototypeOptions};
+
+/// Run either the isolated fictional prototype or the production store UI.
+pub fn run(options: crate::cli::Options) -> Result<u8, String> {
+    shell::run(options)
+}
