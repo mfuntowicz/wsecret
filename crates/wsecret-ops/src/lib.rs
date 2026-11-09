@@ -32,6 +32,10 @@
 pub mod clipboard;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod hello;
+#[cfg_attr(windows, allow(unsafe_code))]
+pub mod preferences;
+#[cfg_attr(windows, allow(unsafe_code))]
+pub mod private_file;
 pub mod store;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod tray_icon;

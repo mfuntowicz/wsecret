@@ -115,7 +115,6 @@ mod imp {
     };
     use std::ffi::c_void;
     use std::io;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::path::PathBuf;
     use std::ptr;
 
@@ -132,13 +131,6 @@ mod imp {
     const FILE_SHARE_READ: u32 = 0x1;
     const FILE_SHARE_WRITE: u32 = 0x2;
     const OPEN_EXISTING: u32 = 3;
-    const CREATE_NEW: u32 = 1;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    /// `MOVEFILE_REPLACE_EXISTING`: `MoveFileExW` overwrites the destination.
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    /// `MOVEFILE_WRITE_THROUGH`: the move does not return until it is on disk.
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
 
     const ERROR_SHARING_VIOLATION: u32 = 32;
@@ -150,11 +142,6 @@ mod imp {
 
     const SDDL_REVISION_1: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-
-    /// `D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)` — the owner-only descriptor from
-    /// `docs/DEVIATIONS.md` D14: the creating user, `SYSTEM` and `Administrators`,
-    /// and no inheritance from a shared or synced directory.
-    const PRIVATE_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
 
     const GWLP_USERDATA: i32 = -21;
     const HWND_MESSAGE: Handle = -3isize as Handle;
@@ -211,7 +198,7 @@ mod imp {
             name: *const u16,
             access: u32,
             share: u32,
-            attributes: *const SecurityAttributes,
+            attributes: *const c_void,
             disposition: u32,
             flags: u32,
             template: Handle,
@@ -351,12 +338,6 @@ mod imp {
 
     #[link(name = "advapi32")]
     extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl: *const u16,
-            revision: u32,
-            descriptor: *mut *mut c_void,
-            size: *mut u32,
-        ) -> i32;
         fn RegCreateKeyExW(
             key: Handle,
             sub_key: *const u16,
@@ -428,17 +409,9 @@ mod imp {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
         fn GetCurrentProcessId() -> u32;
         fn ProcessIdToSessionId(process: u32, session: *mut u32) -> i32;
-        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
     }
 
     // ---- structures --------------------------------------------------------
-
-    #[repr(C)]
-    struct SecurityAttributes {
-        n_length: u32,
-        descriptor: *const c_void,
-        inherit_handle: i32,
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -684,85 +657,8 @@ mod imp {
     /// applies: a security descriptor passed to `CreateFileW` is only used when the
     /// file is created, so an existing file could keep a looser DACL.
     pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-        let mut temp_name = path.as_os_str().to_os_string();
-        temp_name.push(".tmp");
-        let temp = std::path::PathBuf::from(temp_name);
-        let _ = std::fs::remove_file(&temp);
-        let name = wide(&temp.to_string_lossy());
-        let sddl = wide(PRIVATE_SDDL);
-        let mut descriptor: *mut c_void = ptr::null_mut();
-        let mut size = 0u32;
-        // SAFETY: `sddl` is a NUL-terminated UTF-16 string and both out-parameters
-        // are valid; the returned descriptor is ours and released with LocalFree.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                &mut size,
-            )
-        };
-        if ok == 0 {
-            return Err(last_error("building the owner-only DACL"));
-        }
-        let attributes = SecurityAttributes {
-            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-            descriptor: descriptor.cast(),
-            inherit_handle: 0,
-        };
-        // SAFETY: `name` is NUL-terminated and outlives the call; `attributes`
-        // lives on the stack for the call and its descriptor is valid until it is
-        // freed below.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                &attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                NULL,
-            )
-        };
-        // SAFETY: the descriptor came from a successful conversion and is not used
-        // again; LocalFree is its documented release.
-        unsafe {
-            LocalFree(descriptor);
-        }
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(last_error("creating the DPAPI unlock blob"));
-        }
-        // SAFETY: `handle` is a valid, owned kernel handle and the `File` becomes
-        // its sole owner, so it is closed exactly once when `file` drops.
-        let mut file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
-        use std::io::Write;
-        let written = file
-            .write_all(bytes)
+        wsecret_ops::private_file::write_private_file(path, bytes)
             .map_err(|error| Error::io("writing the DPAPI unlock blob", error))
-            .and_then(|()| {
-                file.sync_all()
-                    .map_err(|error| Error::io("flushing the DPAPI unlock blob", error))
-            });
-        drop(file);
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-        // SAFETY: both names are NUL-terminated and outlive the call; the flag is
-        // the documented "replace an existing file" one.
-        let moved = unsafe {
-            MoveFileExW(
-                wide(&temp.to_string_lossy()).as_ptr(),
-                wide(&path.to_string_lossy()).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if moved == 0 {
-            let error = last_error("moving the DPAPI unlock blob into place");
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-        Ok(())
     }
 
     /// The DACL of `path` as SDDL.
