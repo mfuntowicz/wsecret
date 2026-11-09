@@ -1,0 +1,562 @@
+﻿[
+    {
+        "Name":  "Non Client Input Sink Window",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  340,
+        "Y":  208,
+        "Width":  1774,
+        "Height":  104
+    },
+    {
+        "Name":  "AppWindow Custom Title Bar",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  1838,
+        "Y":  208,
+        "Width":  276,
+        "Height":  64
+    },
+    {
+        "Name":  "Minimize",
+        "AutomationId":  "Minimize",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1838,
+        "Y":  208,
+        "Width":  92,
+        "Height":  64
+    },
+    {
+        "Name":  "Maximize",
+        "AutomationId":  "Maximize",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1930,
+        "Y":  208,
+        "Width":  92,
+        "Height":  64
+    },
+    {
+        "Name":  "Close",
+        "AutomationId":  "Close",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  2022,
+        "Y":  208,
+        "Width":  92,
+        "Height":  64
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  340,
+        "Y":  209,
+        "Width":  1774,
+        "Height":  1426
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  340,
+        "Y":  209,
+        "Width":  1774,
+        "Height":  1426
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.TitleBar",
+        "IsEnabled":  true,
+        "X":  340,
+        "Y":  213,
+        "Width":  1774,
+        "Height":  104
+    },
+    {
+        "Name":  "Passwords",
+        "AutomationId":  "app-logo",
+        "ControlType":  "ControlType.Group",
+        "IsEnabled":  true,
+        "X":  368,
+        "Y":  213,
+        "Width":  1066,
+        "Height":  96
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Image",
+        "IsEnabled":  true,
+        "X":  895,
+        "Y":  213,
+        "Width":  277,
+        "Height":  96
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  356,
+        "Y":  329,
+        "Width":  110,
+        "Height":  1160
+    },
+    {
+        "Name":  "All vaults",
+        "AutomationId":  "All vaults",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  329,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Default — Legacy records",
+        "AutomationId":  "Default — Legacy records",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  433,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Default — Mapped vault",
+        "AutomationId":  "Default — Mapped vault",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  537,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Private, selected",
+        "AutomationId":  "Private",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  641,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "All items, selected",
+        "AutomationId":  "All items",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  745,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Favorites",
+        "AutomationId":  "Favorites",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  849,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Codes",
+        "AutomationId":  "Codes",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  953,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Secrets",
+        "AutomationId":  "Secrets",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  1057,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Settings",
+        "AutomationId":  "Settings",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  373,
+        "Y":  1523,
+        "Width":  84,
+        "Height":  96
+    },
+    {
+        "Name":  "Back",
+        "AutomationId":  "Back",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  500,
+        "Y":  329,
+        "Width":  112,
+        "Height":  88
+    },
+    {
+        "Name":  "Back",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  522,
+        "Y":  351,
+        "Width":  68,
+        "Height":  43
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  484,
+        "Y":  435,
+        "Width":  1630,
+        "Height":  1200
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  484,
+        "Y":  435,
+        "Width":  1630,
+        "Height":  1200
+    },
+    {
+        "Name":  "",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Pane",
+        "IsEnabled":  true,
+        "X":  548,
+        "Y":  499,
+        "Width":  1502,
+        "Height":  88
+    },
+    {
+        "Name":  "All vaults",
+        "AutomationId":  "breadcrumb-All vaults",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  548,
+        "Y":  499,
+        "Width":  177,
+        "Height":  88
+    },
+    {
+        "Name":  "All vaults",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  570,
+        "Y":  521,
+        "Width":  133,
+        "Height":  43
+    },
+    {
+        "Name":  "Private",
+        "AutomationId":  "breadcrumb-Private",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  781,
+        "Y":  499,
+        "Width":  145,
+        "Height":  88
+    },
+    {
+        "Name":  "Private",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  803,
+        "Y":  521,
+        "Width":  101,
+        "Height":  43
+    },
+    {
+        "Name":  "GitHub",
+        "AutomationId":  "breadcrumb-GitHub",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  982,
+        "Y":  499,
+        "Width":  148,
+        "Height":  88
+    },
+    {
+        "Name":  "GitHub",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  1004,
+        "Y":  521,
+        "Width":  104,
+        "Height":  43
+    },
+    {
+        "Name":  "SSH",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  1186,
+        "Y":  522,
+        "Width":  59,
+        "Height":  43
+    },
+    {
+        "Name":  "SSH folder",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Group",
+        "IsEnabled":  true,
+        "X":  548,
+        "Y":  648,
+        "Width":  80,
+        "Height":  80
+    },
+    {
+        "Name":  "SSH",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  660,
+        "Y":  627,
+        "Width":  1390,
+        "Height":  75
+    },
+    {
+        "Name":  "2 records · 0 folders",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  660,
+        "Y":  710,
+        "Width":  1390,
+        "Height":  38
+    },
+    {
+        "Name":  "Items",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  548,
+        "Y":  788,
+        "Width":  1502,
+        "Height":  54
+    },
+    {
+        "Name":  "Private/GitHub/SSH/id_ed25519, Secret, Private/GitHub/SSH · Secret; Secret: value hidden, Personal, selected",
+        "AutomationId":  "Private/GitHub/SSH/id_ed25519, Secret, Private/GitHub/SSH · Secret; Secret: value hidden, Personal",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  548,
+        "Y":  866,
+        "Width":  1094,
+        "Height":  128
+    },
+    {
+        "Name":  "Private/GitHub/SSH/id_ed25519, Secret",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Group",
+        "IsEnabled":  true,
+        "X":  570,
+        "Y":  890,
+        "Width":  80,
+        "Height":  80
+    },
+    {
+        "Name":  "Private/GitHub/SSH/id_ed25519",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  674,
+        "Y":  885,
+        "Width":  922,
+        "Height":  43
+    },
+    {
+        "Name":  "Private/GitHub/SSH · Secret; Secret: value hidden",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  674,
+        "Y":  936,
+        "Width":  922,
+        "Height":  38
+    },
+    {
+        "Name":  "Copy secret: Private/GitHub/SSH/id_ed25519",
+        "AutomationId":  "Copy secret: Private/GitHub/SSH/id_ed25519",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1658,
+        "Y":  886,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Show secret: Private/GitHub/SSH/id_ed25519",
+        "AutomationId":  "Show secret: Private/GitHub/SSH/id_ed25519",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1754,
+        "Y":  886,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Edit: Private/GitHub/SSH/id_ed25519",
+        "AutomationId":  "Edit: Private/GitHub/SSH/id_ed25519",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1850,
+        "Y":  886,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Add Private/GitHub/SSH/id_ed25519 to favorites",
+        "AutomationId":  "Add Private/GitHub/SSH/id_ed25519 to favorites",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1946,
+        "Y":  886,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Private/GitHub/SSH/id_rsa, Secret, Private/GitHub/SSH · Secret; Secret: value hidden, Personal",
+        "AutomationId":  "Private/GitHub/SSH/id_rsa, Secret, Private/GitHub/SSH · Secret; Secret: value hidden, Personal",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  548,
+        "Y":  1010,
+        "Width":  1094,
+        "Height":  128
+    },
+    {
+        "Name":  "Private/GitHub/SSH/id_rsa, Secret",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Group",
+        "IsEnabled":  true,
+        "X":  570,
+        "Y":  1034,
+        "Width":  80,
+        "Height":  80
+    },
+    {
+        "Name":  "Private/GitHub/SSH/id_rsa",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  674,
+        "Y":  1029,
+        "Width":  922,
+        "Height":  43
+    },
+    {
+        "Name":  "Private/GitHub/SSH · Secret; Secret: value hidden",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  674,
+        "Y":  1080,
+        "Width":  922,
+        "Height":  38
+    },
+    {
+        "Name":  "Copy secret: Private/GitHub/SSH/id_rsa",
+        "AutomationId":  "Copy secret: Private/GitHub/SSH/id_rsa",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1658,
+        "Y":  1030,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Show secret: Private/GitHub/SSH/id_rsa",
+        "AutomationId":  "Show secret: Private/GitHub/SSH/id_rsa",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1754,
+        "Y":  1030,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Edit: Private/GitHub/SSH/id_rsa",
+        "AutomationId":  "Edit: Private/GitHub/SSH/id_rsa",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1850,
+        "Y":  1030,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Add Private/GitHub/SSH/id_rsa to favorites",
+        "AutomationId":  "Add Private/GitHub/SSH/id_rsa to favorites",
+        "ControlType":  "ControlType.Button",
+        "IsEnabled":  true,
+        "X":  1946,
+        "Y":  1030,
+        "Width":  88,
+        "Height":  88
+    },
+    {
+        "Name":  "Auto-lock: 5 minutes.",
+        "AutomationId":  "",
+        "ControlType":  "ControlType.Text",
+        "IsEnabled":  true,
+        "X":  548,
+        "Y":  1178,
+        "Width":  1502,
+        "Height":  32
+    },
+    {
+        "Name":  "Passwords",
+        "AutomationId":  "TitleBar",
+        "ControlType":  "ControlType.TitleBar",
+        "IsEnabled":  true,
+        "X":  340,
+        "Y":  221,
+        "Width":  1774,
+        "Height":  45
+    },
+    {
+        "Name":  "System Menu Bar",
+        "AutomationId":  "SystemMenuBar",
+        "ControlType":  "ControlType.MenuBar",
+        "IsEnabled":  true,
+        "X":  340,
+        "Y":  221,
+        "Width":  44,
+        "Height":  44
+    },
+    {
+        "Name":  "System",
+        "AutomationId":  "Item 1",
+        "ControlType":  "ControlType.MenuItem",
+        "IsEnabled":  true,
+        "X":  340,
+        "Y":  221,
+        "Width":  44,
+        "Height":  44
+    }
+]

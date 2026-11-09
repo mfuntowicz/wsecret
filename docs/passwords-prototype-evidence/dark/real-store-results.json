@@ -1,0 +1,37 @@
+﻿[
+    {
+        "Name":  "real passphrase receives initial focus",
+        "Passed":  true,
+        "Evidence":  "name=\u0027Passphrase\u0027 id=\u0027Passphrase\u0027 type=\u0027ControlType.Edit\u0027"
+    },
+    {
+        "Name":  "real passphrase remains a native password field",
+        "Passed":  true,
+        "Evidence":  "ControlType.Edit IsPassword=True supportedPatterns=[ValuePatternIdentifiers.Pattern,TextPatternIdentifiers.Pattern,ScrollItemPatternIdentifiers.Pattern]"
+    },
+    {
+        "Name":  "neutral wording: real lock screen",
+        "Passed":  true,
+        "Evidence":  "scanned 14 visible named UIA elements; matches=0"
+    },
+    {
+        "Name":  "Windows Hello readiness action",
+        "Passed":  true,
+        "Evidence":  "probe did not expose a usable Hello action for this unenrolled throwaway store; gesture intentionally not invoked"
+    },
+    {
+        "Name":  "real passphrase Enter unlocks",
+        "Passed":  true,
+        "Evidence":  "Enter unlocked the throwaway encrypted store and selected its real entry"
+    },
+    {
+        "Name":  "real unlocked selection accessibility",
+        "Passed":  true,
+        "Evidence":  "real entry ListItem SelectionItem.IsSelected=true"
+    },
+    {
+        "Name":  "real store initially masks password",
+        "Passed":  true,
+        "Evidence":  "real credential value is not exposed before explicit reveal"
+    }
+]

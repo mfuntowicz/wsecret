@@ -38,8 +38,10 @@ be shared or synced").
 Scheme: **RSA-2048 in the "Microsoft Passport Key Storage Provider"; wrap the 32-byte `StoreKey`
 with `NCryptEncrypt` (silent), unwrap with `NCryptDecrypt` (Hello gesture).** Padding: probe
 OAEP-SHA256 at enrolment, fall back to PKCS#1 v1.5 (proven; KSP OAEP support **unverified**), record
-the choice in the blob. Key name `L"wsecret//<id>"`, `<id>` = 32 hex of SHA-256(store header[1..33]);
-per-user, never `NCRYPT_MACHINE_KEY_FLAG`. ECDH→HKDF→AES-GCM rejected (ECDH **unverified**, 6 extra
+the choice in the blob. Key name `<SID>//wsecret//<id>`, `<SID>` = current token user's string SID,
+`<id>` = 32 hex of SHA-256(store header[1..33]); per-user, never `NCRYPT_MACHINE_KEY_FLAG`. The SID
+qualification is mandatory: the original unqualified name failed natively with `0x80070539`
+(`ERROR_INVALID_SID`). ECDH→HKDF→AES-GCM rejected (ECDH **unverified**, 6 extra
 bcrypt decls); sign-derive rejected (above). Hand-declared `extern "system"` over `ncrypt.dll` only —
 no `windows` crate (PROJECT.md §2.1); the surface is `WINDOWS-HELLO-API.md` §3 (10 functions +
 `NCRYPT_UI_POLICY` + constants).
@@ -143,7 +145,7 @@ proof. Total ≈ one agent-day (L + M + 3×S) plus owner verification.
    silent and the key substitutable. *Mitigation:* readback at enrol **and** every unlock, fail
    closed to passphrase; `HELLO_VERSION` lets the gate change. *Residual:* an update can disable the
    tier (DoS) or skip prompts in a live session until the next unlock's readback catches it.
-2. **Key substitution** (Angelelz/SecurityTests) — a same-user process recreates `wsecret//<id>`
+2. **Key substitution** (Angelelz/SecurityTests) — a same-user process recreates `<SID>//wsecret//<id>`
    with an importable weak key. *Mitigation:* the §2.A readback (`Key Usage` without
    `NCRYPT_ALLOW_KEY_IMPORT_FLAG`, `NgcCacheType==1`) + `matches` + `key_opens_the_store`.
    *Residual:* substitution still buys the attacker denial of service; confidentiality holds.

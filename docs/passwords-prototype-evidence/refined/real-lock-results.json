@@ -1,0 +1,27 @@
+﻿[
+    {
+        "Name":  "real locked passphrase native password field",
+        "Passed":  true,
+        "Evidence":  "ControlType.Edit and IsPassword=True"
+    },
+    {
+        "Name":  "real locked passphrase focus",
+        "Passed":  true,
+        "Evidence":  "name=\u0027Passphrase\u0027 id=\u0027Passphrase\u0027 type=\u0027ControlType.Edit\u0027"
+    },
+    {
+        "Name":  "real locked store hides vault",
+        "Passed":  true,
+        "Evidence":  "no list or detail is exposed before unlock"
+    },
+    {
+        "Name":  "real locked store hides generic Secret",
+        "Passed":  true,
+        "Evidence":  "masked/locked native UIA tree contains none of the synthetic secret values"
+    },
+    {
+        "Name":  "real locked fixture remains intact",
+        "Passed":  true,
+        "Evidence":  "encrypted value matches after native lock inspection; value not logged"
+    }
+]

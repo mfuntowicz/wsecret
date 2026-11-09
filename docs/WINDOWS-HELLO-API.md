@@ -27,8 +27,11 @@ stability and shows lock-out regressions after Windows updates; do not copy it).
 
 ## 2. Call sequences
 
-Key name: `L"wsecret//<id>"` where `<id>` = first 32 hex chars of SHA-256(store header[1..33]) —
-binds the key to one store file. Per-user (never `NCRYPT_MACHINE_KEY_FLAG`). Add `L"HWND Handle"`
+Key name: `<SID>//wsecret//<id>` where `<SID>` is the current token user's string SID and `<id>` =
+first 32 hex chars of SHA-256(store header[1..33]) — binds the key to one store file. The Passport
+KSP requires the SID qualification: native enrolment without it failed at `NCryptCreatePersistedKey`
+with `0x80070539` (`ERROR_INVALID_SID`); KeePassWinHello uses the same `<SID>//<domain>/…` shape.
+Per-user (never `NCRYPT_MACHINE_KEY_FLAG`). Add `L"HWND Handle"`
 (`NCRYPT_WINDOW_HANDLE_PROPERTY`) and `L"Use Context"` (`NCRYPT_USE_CONTEXT_PROPERTY`, UTF-16 + NUL,
 byte length incl. NUL) before any op that may prompt.
 

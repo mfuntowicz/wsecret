@@ -1,0 +1,297 @@
+﻿[
+    {
+        "Name":  "default outer width is 80 percent",
+        "Passed":  true,
+        "Evidence":  "2616 px vs expected 2616 px"
+    },
+    {
+        "Name":  "default outer height is 80 percent",
+        "Passed":  true,
+        "Evidence":  "1667 px vs expected 1667 px"
+    },
+    {
+        "Name":  "default outer window centered",
+        "Passed":  true,
+        "Evidence":  "center deltas X=0 Y=0.5 physical px"
+    },
+    {
+        "Name":  "native selected-row accessibility",
+        "Passed":  true,
+        "Evidence":  "Work email ListItem SelectionItem.IsSelected=true"
+    },
+    {
+        "Name":  "known creation timestamp retains 2026",
+        "Passed":  true,
+        "Evidence":  "en-US native metadata uses the fixture\u0027s actual 2026 date"
+    },
+    {
+        "Name":  "known modification timestamp retains 2026",
+        "Passed":  true,
+        "Evidence":  "en-US native metadata uses the fixture\u0027s actual 2026 date"
+    },
+    {
+        "Name":  "known usage timestamp retains 2026",
+        "Passed":  true,
+        "Evidence":  "en-US native metadata uses the fixture\u0027s actual 2026 date"
+    },
+    {
+        "Name":  "hover target does not create a second selection",
+        "Passed":  true,
+        "Evidence":  "exactly one native selected Work email row while the pointer is over Cloud storage"
+    },
+    {
+        "Name":  "LIMITATION: keyboard focus ownership",
+        "Passed":  true,
+        "Evidence":  "Developer account received a visible native focus ring, but Windows FocusedElement remains outside the app: name=\u0027Lock Screen\u0027 id=\u0027InvokableLockContentControl\u0027 type=\u0027ControlType.Pane\u0027"
+    },
+    {
+        "Name":  "selection hover focus geometry remains stable",
+        "Passed":  true,
+        "Evidence":  "selected and hovered row rectangles are unchanged"
+    },
+    {
+        "Name":  "navigation paint matches UIA selection: selection-hover-focus.png",
+        "Passed":  true,
+        "Evidence":  "All items RGB=(41,63,93); Settings RGB=(32,35,48); expected selected=(41,63,93) unselected=(32,35,48)"
+    },
+    {
+        "Name":  "navigation contains All items",
+        "Passed":  true,
+        "Evidence":  "visible native action with stable AutomationId"
+    },
+    {
+        "Name":  "navigation contains Favorites",
+        "Passed":  true,
+        "Evidence":  "visible native action with stable AutomationId"
+    },
+    {
+        "Name":  "navigation contains Passkeys",
+        "Passed":  true,
+        "Evidence":  "visible native action with stable AutomationId"
+    },
+    {
+        "Name":  "navigation contains Secrets",
+        "Passed":  true,
+        "Evidence":  "visible native action with stable AutomationId"
+    },
+    {
+        "Name":  "navigation contains Settings",
+        "Passed":  true,
+        "Evidence":  "visible native action with stable AutomationId"
+    },
+    {
+        "Name":  "removed navigation/action: Secure notes",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "removed navigation/action: Secure Notes",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "removed navigation/action: Personal",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "removed navigation/action: Work",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "removed navigation/action: Vault health",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "removed navigation/action: Alex",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "removed navigation/action: Lock vault",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "removed navigation/action: Lock now",
+        "Passed":  true,
+        "Evidence":  "no visible native Button with the removed identity"
+    },
+    {
+        "Name":  "packaged logo native host",
+        "Passed":  true,
+        "Evidence":  "app-logo Group named Passwords contains one visible native Image"
+    },
+    {
+        "Name":  "title has no shield or lock action",
+        "Passed":  true,
+        "Evidence":  "logo subtree has no Button and no shield/lock accessibility name"
+    },
+    {
+        "Name":  "native Dark title colors",
+        "Passed":  true,
+        "Evidence":  "darkMode=0x00000001 caption=unavailable(HRESULT=0x80070057) text=unavailable(HRESULT=0x80070057) border=unavailable(HRESULT=0x80070057); unreadable optional colors require visual inspection"
+    },
+    {
+        "Name":  "neutral wording: main Dark",
+        "Passed":  true,
+        "Evidence":  "scanned 86 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "neutral wording: empty state",
+        "Passed":  true,
+        "Evidence":  "scanned 37 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "neutral wording: revealed credential value",
+        "Passed":  true,
+        "Evidence":  "scanned 84 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "neutral wording: editor",
+        "Passed":  true,
+        "Evidence":  "scanned 99 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "neutral wording: passkey dialog",
+        "Passed":  true,
+        "Evidence":  "scanned 89 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "saved edit establishes theme-preservation canary",
+        "Passed":  true,
+        "Evidence":  "edited fixture remains one selected record with six total rows"
+    },
+    {
+        "Name":  "neutral wording: Settings Dark",
+        "Passed":  true,
+        "Evidence":  "scanned 40 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "System is default Theme selection",
+        "Passed":  true,
+        "Evidence":  "native Theme ComboBox selection is System"
+    },
+    {
+        "Name":  "reduced motion can be enabled",
+        "Passed":  true,
+        "Evidence":  "native ToggleState=On"
+    },
+    {
+        "Name":  "reduced motion restored off",
+        "Passed":  true,
+        "Evidence":  "native ToggleState=Off"
+    },
+    {
+        "Name":  "native Light title colors",
+        "Passed":  true,
+        "Evidence":  "darkMode=0x00000000 caption=unavailable(HRESULT=0x80070057) text=unavailable(HRESULT=0x80070057) border=unavailable(HRESULT=0x80070057); unreadable optional colors require visual inspection"
+    },
+    {
+        "Name":  "neutral wording: Settings Light",
+        "Passed":  true,
+        "Evidence":  "scanned 40 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "All items navigation selection: main Light",
+        "Passed":  true,
+        "Evidence":  "All items UIA name=\u0027All items, selected\u0027; Settings UIA name=\u0027Settings\u0027"
+    },
+    {
+        "Name":  "packaged logo native host",
+        "Passed":  true,
+        "Evidence":  "app-logo Group named Passwords contains one visible native Image"
+    },
+    {
+        "Name":  "title has no shield or lock action",
+        "Passed":  true,
+        "Evidence":  "logo subtree has no Button and no shield/lock accessibility name"
+    },
+    {
+        "Name":  "neutral wording: main Light",
+        "Passed":  true,
+        "Evidence":  "scanned 83 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "navigation paint matches UIA selection: light.png",
+        "Passed":  true,
+        "Evidence":  "All items RGB=(223,234,252); Settings RGB=(248,247,245); expected selected=(223,234,252) unselected=(248,247,245)"
+    },
+    {
+        "Name":  "native Dark title colors",
+        "Passed":  true,
+        "Evidence":  "darkMode=0x00000001 caption=unavailable(HRESULT=0x80070057) text=unavailable(HRESULT=0x80070057) border=unavailable(HRESULT=0x80070057); unreadable optional colors require visual inspection"
+    },
+    {
+        "Name":  "neutral wording: Settings returned Dark",
+        "Passed":  true,
+        "Evidence":  "scanned 40 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "All items navigation selection: returned Dark",
+        "Passed":  true,
+        "Evidence":  "All items UIA name=\u0027All items, selected\u0027; Settings UIA name=\u0027Settings\u0027"
+    },
+    {
+        "Name":  "packaged logo native host",
+        "Passed":  true,
+        "Evidence":  "app-logo Group named Passwords contains one visible native Image"
+    },
+    {
+        "Name":  "title has no shield or lock action",
+        "Passed":  true,
+        "Evidence":  "logo subtree has no Button and no shield/lock accessibility name"
+    },
+    {
+        "Name":  "navigation paint matches UIA selection: default-dark.png",
+        "Passed":  true,
+        "Evidence":  "All items RGB=(41,63,93); Settings RGB=(32,35,48); expected selected=(41,63,93) unselected=(32,35,48)"
+    },
+    {
+        "Name":  "navigation paint matches UIA selection: system.png",
+        "Passed":  true,
+        "Evidence":  "All items RGB=(41,63,93); Settings RGB=(32,35,48); expected selected=(41,63,93) unselected=(32,35,48)"
+    },
+    {
+        "Name":  "exactly one visible creation action",
+        "Passed":  true,
+        "Evidence":  "one labeled native New item button across list and detail"
+    },
+    {
+        "Name":  "clear search accessible name",
+        "Passed":  true,
+        "Evidence":  "native Edit is named Search vault items"
+    },
+    {
+        "Name":  "sort accessible name includes current direction",
+        "Passed":  true,
+        "Evidence":  "Sort vault items. Current sort: Title (A–Z)"
+    },
+    {
+        "Name":  "vault rows retain 84 DIP geometry",
+        "Passed":  true,
+        "Evidence":  "native row heights in DIP: 84"
+    },
+    {
+        "Name":  "navigation paint matches UIA selection: large-desktop.png",
+        "Passed":  true,
+        "Evidence":  "All items RGB=(41,63,93); Settings RGB=(32,35,48); expected selected=(41,63,93) unselected=(32,35,48)"
+    },
+    {
+        "Name":  "neutral wording: lock screen",
+        "Passed":  true,
+        "Evidence":  "scanned 15 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    },
+    {
+        "Name":  "native Dark title colors",
+        "Passed":  true,
+        "Evidence":  "darkMode=0x00000001 caption=unavailable(HRESULT=0x80070057) text=unavailable(HRESULT=0x80070057) border=unavailable(HRESULT=0x80070057); unreadable optional colors require visual inspection"
+    },
+    {
+        "Name":  "neutral wording: unlocked after lock",
+        "Passed":  true,
+        "Evidence":  "scanned 85 visible named UIA elements; forbidden demo/fictional/simulated matches=0"
+    }
+]

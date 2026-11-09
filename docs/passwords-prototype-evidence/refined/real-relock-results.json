@@ -1,0 +1,17 @@
+﻿[
+    {
+        "Name":  "initial real unlock for relock check",
+        "Passed":  true,
+        "Evidence":  "one record loaded"
+    },
+    {
+        "Name":  "real relock surface",
+        "Passed":  true,
+        "Evidence":  "Lock now returns to Passphrase"
+    },
+    {
+        "Name":  "second native Enter unlock",
+        "Passed":  false,
+        "Evidence":  "real vault list returns after Settings Lock now"
+    }
+]

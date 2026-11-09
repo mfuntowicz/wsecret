@@ -1,0 +1,462 @@
+﻿[
+    {
+        "Name":  "real passphrase initial focus",
+        "Passed":  true,
+        "Evidence":  "name=\u0027Passphrase\u0027 id=\u0027Passphrase\u0027 type=\u0027ControlType.Edit\u0027"
+    },
+    {
+        "Name":  "real passphrase native password field",
+        "Passed":  true,
+        "Evidence":  "ControlType.Edit and IsPassword=True"
+    },
+    {
+        "Name":  "real Enter unlock and record count",
+        "Passed":  true,
+        "Evidence":  "eight generic records loaded"
+    },
+    {
+        "Name":  "Secrets filter count",
+        "Passed":  true,
+        "Evidence":  "all eight real records included"
+    },
+    {
+        "Name":  "generic records are not passkey-inferred",
+        "Passed":  true,
+        "Evidence":  "Passkeys has no results for flat name+secret fixtures"
+    },
+    {
+        "Name":  "URL-shaped generic secret selection",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "URL-shaped generic secret selection: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "URL-shaped generic secret selection: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "generic Secret Value mask",
+        "Passed":  true,
+        "Evidence":  "URL-shaped name gains a Value field, not Password"
+    },
+    {
+        "Name":  "generic Show secret action",
+        "Passed":  true,
+        "Evidence":  "Secret terminology is used"
+    },
+    {
+        "Name":  "generic Copy secret action",
+        "Passed":  true,
+        "Evidence":  "Secret copy action exists"
+    },
+    {
+        "Name":  "URL-shaped name is not content-inferred",
+        "Passed":  true,
+        "Evidence":  "no Website, Username, Open website, or Password UI"
+    },
+    {
+        "Name":  "generic secret initially masked",
+        "Passed":  true,
+        "Evidence":  "masked/locked native UIA tree contains none of the synthetic secret values"
+    },
+    {
+        "Name":  "explicit generic reveal",
+        "Passed":  true,
+        "Evidence":  "Hide secret replaces Show secret"
+    },
+    {
+        "Name":  "revealed generic value faithful",
+        "Passed":  true,
+        "Evidence":  "synthetic value matches exactly after deliberate reveal"
+    },
+    {
+        "Name":  "generic secret re-masked",
+        "Passed":  true,
+        "Evidence":  "masked/locked native UIA tree contains none of the synthetic secret values"
+    },
+    {
+        "Name":  "native clipboard sentinel roundtrip",
+        "Passed":  true,
+        "Evidence":  "harness can write and read a synthetic clipboard value before invoking app Copy"
+    },
+    {
+        "Name":  "Secret copied confirmation",
+        "Passed":  true,
+        "Evidence":  "nonmodal confirmation uses Secret terminology"
+    },
+    {
+        "Name":  "masked Copy secret uses exact stored value",
+        "Passed":  true,
+        "Evidence":  "Win32 clipboard equals the synthetic fixture within a bounded readback wait; value not logged"
+    },
+    {
+        "Name":  "generic editor opens",
+        "Passed":  true,
+        "Evidence":  "Edit item dialog exists"
+    },
+    {
+        "Name":  "generic editor full title",
+        "Passed":  true,
+        "Evidence":  "full URL-shaped identifier is retained in Title"
+    },
+    {
+        "Name":  "generic editor Secret type",
+        "Passed":  true,
+        "Evidence":  "Item type selection remains Secret"
+    },
+    {
+        "Name":  "generic editor supported fields only",
+        "Passed":  true,
+        "Evidence":  "Secret field present; Website and Username absent"
+    },
+    {
+        "Name":  "generic editor Cancel",
+        "Passed":  true,
+        "Evidence":  "editor closes without mutation"
+    },
+    {
+        "Name":  "same-parent search count",
+        "Passed":  true,
+        "Evidence":  "Alpha/One and Alpha/Two remain separate records"
+    },
+    {
+        "Name":  "first same-parent record",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "first same-parent record: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "first same-parent record: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "slash parent breadcrumb",
+        "Passed":  true,
+        "Evidence":  "parent segment is shown as hierarchy"
+    },
+    {
+        "Name":  "second same-parent record independently selectable",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "second same-parent record independently selectable: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "second same-parent record independently selectable: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "leaf segment search",
+        "Passed":  true,
+        "Evidence":  "leaf search finds Alpha/One"
+    },
+    {
+        "Name":  "full slash-name search",
+        "Passed":  true,
+        "Evidence":  "full identifier finds the exact independent record"
+    },
+    {
+        "Name":  "accented long slash-name",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "accented long slash-name: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "accented long slash-name: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "accented parent hierarchy",
+        "Passed":  true,
+        "Evidence":  "full accented parent is exposed"
+    },
+    {
+        "Name":  "accented parent segment search",
+        "Passed":  true,
+        "Evidence":  "parent segment matches the full original title"
+    },
+    {
+        "Name":  "accented full-name search",
+        "Passed":  true,
+        "Evidence":  "complete Unicode identifier matches"
+    },
+    {
+        "Name":  "long-title actions reachable",
+        "Passed":  true,
+        "Evidence":  "Edit remains visible and enabled"
+    },
+    {
+        "Name":  "long revealed value wraps in detail",
+        "Passed":  true,
+        "Evidence":  "long synthetic value stays within native detail bounds"
+    },
+    {
+        "Name":  "unknown real metadata record",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "unknown real metadata record: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "unknown real metadata record: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "unknown metadata omitted: Created",
+        "Passed":  true,
+        "Evidence":  "no fabricated date or epoch is exposed"
+    },
+    {
+        "Name":  "unknown metadata omitted: Updated",
+        "Passed":  true,
+        "Evidence":  "no fabricated date or epoch is exposed"
+    },
+    {
+        "Name":  "unknown metadata omitted: Last used",
+        "Passed":  true,
+        "Evidence":  "no fabricated date or epoch is exposed"
+    },
+    {
+        "Name":  "unavailable history differs from confirmed non-use",
+        "Passed":  true,
+        "Evidence":  "Not used yet is absent for a real backend record"
+    },
+    {
+        "Name":  "stale-action fixture count",
+        "Passed":  true,
+        "Evidence":  "two adjacent generic records visible"
+    },
+    {
+        "Name":  "stale Copy cannot copy prior selection",
+        "Passed":  true,
+        "Evidence":  "clipboard does not contain the prior row\u0027s synthetic value"
+    },
+    {
+        "Name":  "stale Edit ignored after selection",
+        "Passed":  true,
+        "Evidence":  "old action did not open an editor"
+    },
+    {
+        "Name":  "selection after stale actions",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "selection after stale actions: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "selection after stale actions: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "rapid adjacent native selection",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "rapid adjacent native selection: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "rapid adjacent native selection: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "rename editor opens",
+        "Passed":  true,
+        "Evidence":  "editor ready for Rename/First"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/First",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/First: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/First: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "rename keeps record count",
+        "Passed":  true,
+        "Evidence":  "eight records remain after Rename/First"
+    },
+    {
+        "Name":  "rename editor opens",
+        "Passed":  true,
+        "Evidence":  "editor ready for Rename/Second"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/Second",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/Second: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/Second: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "rename keeps record count",
+        "Passed":  true,
+        "Evidence":  "eight records remain after Rename/Second"
+    },
+    {
+        "Name":  "rename editor opens",
+        "Passed":  true,
+        "Evidence":  "editor ready for Rename/Final"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/Final",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/Final: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "immediate repeated rename to Rename/Final: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "rename keeps record count",
+        "Passed":  true,
+        "Evidence":  "eight records remain after Rename/Final"
+    },
+    {
+        "Name":  "repeated renames leave one record",
+        "Passed":  true,
+        "Evidence":  "no duplicate rows or tombstones"
+    },
+    {
+        "Name":  "final rename identity",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "final rename identity: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "final rename identity: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "old rename identities removed",
+        "Passed":  true,
+        "Evidence":  "previous titles are absent"
+    },
+    {
+        "Name":  "renames preserve stored secret value",
+        "Passed":  true,
+        "Evidence":  "final record still copies the original synthetic value"
+    },
+    {
+        "Name":  "reveal before lock",
+        "Passed":  true,
+        "Evidence":  "generic value deliberately revealed"
+    },
+    {
+        "Name":  "Settings Lock now locks real store",
+        "Passed":  true,
+        "Evidence":  "real passphrase surface returns"
+    },
+    {
+        "Name":  "locked real store hides secret values",
+        "Passed":  true,
+        "Evidence":  "masked/locked native UIA tree contains none of the synthetic secret values"
+    },
+    {
+        "Name":  "locked real store hides vault",
+        "Passed":  true,
+        "Evidence":  "list and detail are absent"
+    },
+    {
+        "Name":  "real store re-unlocks after Lock now",
+        "Passed":  true,
+        "Evidence":  "native vault surface and records reload with the prior search preserved"
+    },
+    {
+        "Name":  "real re-unlock record count",
+        "Passed":  true,
+        "Evidence":  "all eight records are present after clearing the preserved search"
+    },
+    {
+        "Name":  "post-lock generic selection",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "post-lock generic selection: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "post-lock generic selection: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "mask resets after lock",
+        "Passed":  true,
+        "Evidence":  "generic value is masked after a fresh unlock"
+    },
+    {
+        "Name":  "post-lock initial mask",
+        "Passed":  true,
+        "Evidence":  "masked/locked native UIA tree contains none of the synthetic secret values"
+    },
+    {
+        "Name":  "all encrypted store values unchanged",
+        "Passed":  true,
+        "Evidence":  "CLI dump equality passed for all eight records without logging secret values"
+    },
+    {
+        "Name":  "encrypted store names and count after renames",
+        "Passed":  true,
+        "Evidence":  "exactly eight names; only final rename identity remains"
+    }
+]

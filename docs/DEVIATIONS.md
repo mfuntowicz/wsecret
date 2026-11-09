@@ -86,28 +86,26 @@ appends after the last *whole* block (`Store::append_offset`), overwriting the t
 Necessity: the alternative is silent, permanent corruption of every entry written after one crash.
 No legitimate store is affected (a store is always a whole number of blocks).
 
-## D13 — `opslimit` has upstream's floor, no ceiling in the parser, and a *policy* ceiling for
-unattended callers
+## D13 — `opslimit` has upstream 0.21's floor, no parser ceiling, and caller policy limits
 
 `opslimit` lives in the plaintext header of a shareable file, so whoever can write the file chooses
 it. Upstream derives with it unbounded: `2^64-1` hangs every unlock for ~10^11 years, and `0`/`1`
 turns the KDF into microseconds per passphrase guess (SECURITY-R1 H-01, measured).
 
-**The floor is upstream's, exactly.** `argz_ull opslimit.min = 100` in `upstream/secret.c`, so no
-store upstream can create carries less. `Header::parse` and `Store::create` refuse `< 100` with a
-typed error before any derivation (`format::MIN_OPSLIMIT`). This kills the `0`/`1` downgrade.
+**The floor and default are upstream 0.21's, exactly.** `s_header()` refuses values below 10 000;
+upstream `init` defaults to 100 000. `Header::parse` delegates that validation and `Store::create`
+uses the same `format::MIN_OPSLIMIT`. Older stores below 10 000 are rejected just as current
+upstream rejects them.
 
 **There is no ceiling in the parser, because upstream has none.** `argz_ull` has no `.max`, so
 `secret init opslimit 50000000` creates a legitimate store that the upstream binary reads happily.
-An earlier revision of this deviation capped the value at `2^24` in `Header::parse` and claimed "no
-legitimate store or `init` value is refused" — that claim was false, and the cap made wsecret refuse
-a store upstream had just created (REVIEW-R2 R2-1). The parser now accepts any `u64 >= 100`.
+The parser accepts every `u64 >= 10000`; policy checks happen before derivation, not while parsing.
 
-**What replaces the cap** (three pieces, all visible to the user):
+**What replaces a parser cap** (three pieces, all visible to the user):
 
 | where | behaviour |
 |---|---|
-| `wsecret` (interactive) | no *numeric* ceiling; a **wall-clock budget** of 60 s for one derivation (D19) refuses a header it could never unlock in time, and any `opslimit` other than 10 000 is announced on stderr (R4-05, `format::opslimit_warning`) |
+| `wsecret` (interactive) | no *numeric* ceiling; a **wall-clock budget** of 60 s for one derivation (D19) refuses a header it could never unlock in time, and any `opslimit` other than 100 000 is announced on stderr (R4-05, `format::opslimit_warning`) |
 | `wsecret --max-opslimit N` / `WSECRET_MAX_OPSLIMIT=N` | explicit opt-in numeric ceiling for scripted use; above it the command fails with `the store's opslimit is above the configured limit of N; refusing to derive a key (raise it with --max-opslimit …)`. Naming a number replaces the time budget with that number; `0` means "no numeric ceiling" in both binaries (R4-16), and then the time budget stays in force |
 | `wsecret-session` (unattended) | `Policy::max_opslimit` defaults to `2^24` (`format::DEFAULT_MAX_OPSLIMIT`); `--max-opslimit N` moves it, `0` removes it. The helper refuses with exit 1 and the same actionable message |
 
@@ -117,9 +115,8 @@ provides, and it is what the interop contract (`PROJECT.md` §1) needs. The gold
 `master/opslimit = 10000` value is unchanged, and no store format byte moved.
 
 Residual, stated plainly because it is parity-forced: an attacker who can swap the store file can
-still set `opslimit = 100`, which is 100× cheaper per passphrase guess than the default 10 000. The
-floor blocks the downgrade *to nothing*, not every downgrade; refusing 100 would refuse stores
-upstream creates.
+still set `opslimit = 10000`, ten times cheaper per passphrase guess than the default 100 000.
+Refusing that value would refuse stores upstream creates.
 
 ## D14 — `init` creates the store with an explicit owner-only DACL
 Upstream creates the file `0600`. Windows has no mode bits, and an inherited ACL from a synced or
@@ -206,7 +203,7 @@ exactly that store.
 So the interactive front ends bound the **wall-clock cost** instead:
 
 * `format::KDF_NANOS_PER_ITERATION = 152` — measured on this machine with the shipped binary
-  (1.52 ms per 10 000 iterations, i.e. the default; 7.6 s for 50 000 000). The KDF is a plain
+  (1.52 ms per 10 000 iterations; 7.6 s for 50 000 000). The KDF is a plain
   iteration count with no memory hardness, so cost is linear and the estimate is honest.
 * `format::DEFAULT_KDF_BUDGET = 60 s` — about 394 million iterations. `format::check_kdf_budget`
   (via `Store::check_kdf_budget` / `Header::check_budget`) refuses anything above it with
@@ -1987,3 +1984,16 @@ lock and workspace in both themes, one groups-level shot, and a 4× header crop
 (`logo-header-zoom.png`: clean downscale at 200 % DPI, no glow — R1/R2), all captured with
 `spike/ui-probe/shotstate.ps1` (wake + `shotbytitle.ps1`, display-idle re-shoots not needed).
 Full measurements in `docs/LOGO-HEADER.md` §8 and `docs/evidence-ui-after/README.md`.
+
+## D43 — Passport key names are SID-qualified
+
+The first native Settings enrolment reached `NCryptCreatePersistedKey` and failed with
+`0x80070539` (`ERROR_INVALID_SID`). D40's `wsecret//<id>` name omitted the qualifier required by
+the Passport KSP; KeePassWinHello's persistent-key shape is `<current-SID>//<domain>/…`, matching
+the `SID/…` names already measured in `certutil` on this host. Production now derives
+`<SID>//wsecret//<id>` from `TokenUser` via `GetTokenInformation` and `ConvertSidToStringSidW`, and
+uses that same result for create, open, status and delete. SID lookup failures are explicit
+`Error::Sid` values and fall back to the passphrase; they are never misreported as `SECURITY_STATUS`.
+The frozen sidecar bytes are unchanged. The correction reached the real Windows Security dialog on
+the next native run; the separate lifecycle evidence records enrollment, restart, unlock and removal
+without treating the presence of a prompt as proof of success.

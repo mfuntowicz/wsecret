@@ -1,0 +1,67 @@
+﻿[
+    {
+        "Name":  "real passphrase receives initial focus",
+        "Passed":  true,
+        "Evidence":  "name=\u0027Passphrase\u0027 id=\u0027Passphrase\u0027 type=\u0027ControlType.Edit\u0027"
+    },
+    {
+        "Name":  "real passphrase remains a native password field",
+        "Passed":  true,
+        "Evidence":  "ControlType.Edit IsPassword=True supportedPatterns=[ValuePatternIdentifiers.Pattern,TextPatternIdentifiers.Pattern,ScrollItemPatternIdentifiers.Pattern]"
+    },
+    {
+        "Name":  "neutral wording: real lock screen",
+        "Passed":  true,
+        "Evidence":  "scanned 15 visible named UIA elements; matches=0"
+    },
+    {
+        "Name":  "Windows Hello readiness action",
+        "Passed":  true,
+        "Evidence":  "probe did not expose a usable Hello action for this unenrolled throwaway store; gesture intentionally not invoked"
+    },
+    {
+        "Name":  "passphrase width is fixed while typing",
+        "Passed":  true,
+        "Evidence":  "width=844 before, 844 after"
+    },
+    {
+        "Name":  "real passphrase Enter unlocks",
+        "Passed":  true,
+        "Evidence":  "Enter unlocked the throwaway encrypted store and selected its real entry"
+    },
+    {
+        "Name":  "root coalesces first-component groups",
+        "Passed":  true,
+        "Evidence":  "Github=4, Other=1, Standalone=1"
+    },
+    {
+        "Name":  "group count is visible",
+        "Passed":  true,
+        "Evidence":  "three groups replace the flat item list"
+    },
+    {
+        "Name":  "Passkeys navigation is removed and Codes is present",
+        "Passed":  true,
+        "Evidence":  "left navigation contains Codes and no Passkeys"
+    },
+    {
+        "Name":  "Github group contains the right items",
+        "Passed":  true,
+        "Evidence":  "email, password, username and totp32 are grouped together"
+    },
+    {
+        "Name":  "open group offers return to all groups",
+        "Passed":  true,
+        "Evidence":  "All groups action is available"
+    },
+    {
+        "Name":  "Codes contains only OTP groups",
+        "Passed":  true,
+        "Evidence":  "Github/totp32 and Other/totp remain; standalone is excluded"
+    },
+    {
+        "Name":  "Codes group contains only the OTP item",
+        "Passed":  true,
+        "Evidence":  "Github/totp32 is present without Github/password"
+    }
+]

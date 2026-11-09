@@ -1,0 +1,423 @@
+﻿{
+    "SchemaVersion":  1,
+    "StartedUtc":  "2026-11-09T22:10:52.5022192Z",
+    "CompletedUtc":  "2026-11-09T22:12:08.4660900Z",
+    "Application":  "C:\\Users\\mfuntowicz\\workspace\\wsecret\\target\\debug\\wsecret-app.exe",
+    "Cli":  "C:\\Users\\mfuntowicz\\workspace\\wsecret\\target\\debug\\wsecret.exe",
+    "EvidenceDirectory":  "C:\\Users\\mfuntowicz\\workspace\\wsecret\\docs\\passwords-prototype-evidence\\hierarchy",
+    "FixtureRemoved":  true,
+    "MappingValueRemoved":  true,
+    "Failed":  0,
+    "Limited":  0,
+    "Error":  null,
+    "Results":  [
+                    {
+                        "Name":  "throwaway encrypted fixture created",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Eleven synthetic records were written only to the isolated temporary store"
+                    },
+                    {
+                        "Name":  "fixture retains eleven exact raw record names",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "CLI list returned eleven original names before native UI launch"
+                    },
+                    {
+                        "Name":  "real encrypted store uses a native password field",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "ControlType.Edit and IsPassword are exposed"
+                    },
+                    {
+                        "Name":  "real passphrase unlocks the actual application",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The native vault folder list appeared in the fixture process"
+                    },
+                    {
+                        "Name":  "All items navigation count",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Native navigation exposes 11 for All items"
+                    },
+                    {
+                        "Name":  "Secrets navigation count",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Native navigation exposes 7 for Secrets"
+                    },
+                    {
+                        "Name":  "Codes navigation count",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Native navigation exposes 4 for Codes"
+                    },
+                    {
+                        "Name":  "Passkeys navigation remains absent",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Codes is present and Passkeys has no visible navigation row"
+                    },
+                    {
+                        "Name":  "duplicate GitHub containers keep distinct vault identities",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "All vaults shows exactly two GitHub rows with Default and Private secondary labels"
+                    },
+                    {
+                        "Name":  "legacy GitHub recursive count",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Default/GitHub summarizes two entries"
+                    },
+                    {
+                        "Name":  "value-bearing GitHub recursive count and direct folder count",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Private/GitHub summarizes six recursive entries and one direct folder"
+                    },
+                    {
+                        "Name":  "capture safety: 00-all-vaults.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "virtual Default contains GitHub",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "GitHub is projected under virtual Default"
+                    },
+                    {
+                        "Name":  "virtual Default contains Other",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Other is projected under virtual Default"
+                    },
+                    {
+                        "Name":  "virtual Default contains Ungrouped",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Ungrouped is projected under virtual Default"
+                    },
+                    {
+                        "Name":  "virtual and named Default are not merged",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Imported belongs only to the real named Default vault"
+                    },
+                    {
+                        "Name":  "capture safety: 01-default-normalized.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "raw Default root maps to the named Default vault",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Default/Imported/password appears as Imported under the named Default choice"
+                    },
+                    {
+                        "Name":  "named Default excludes virtual Default records",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Ungrouped and legacy GitHub are absent"
+                    },
+                    {
+                        "Name":  "capture safety: 02-named-default.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "capture safety: 03-private-github-debug.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "value-bearing GitHub renders its masked payload",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Opening Private/GitHub exposes a masked value while retaining children"
+                    },
+                    {
+                        "Name":  "selected GitHub detail exposes recursive and direct-folder counts",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The detail heading summarizes six records and one direct folder separated by the native count delimiter"
+                    },
+                    {
+                        "Name":  "GitHub direct entries remain visible beside its payload",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Private/GitHub/password is present"
+                    },
+                    {
+                        "Name":  "capture safety: 03-private-github-value.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "GitHub has a separate compact Folders section",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The native ScrollItem pattern brought Folders and the direct SSH child into view"
+                    },
+                    {
+                        "Name":  "capture safety: 04-private-github-folders.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "nested SSH navigation lists its exact records",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "id_ed25519 and id_rsa are visible below Private/GitHub/SSH"
+                    },
+                    {
+                        "Name":  "nested SSH exposes its parent context",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Back plus Private and GitHub breadcrumb actions are visible below Private/GitHub/SSH"
+                    },
+                    {
+                        "Name":  "capture safety: 05-private-github-ssh.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "container Back restores the GitHub payload",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The parent container\u0027s masked value is restored"
+                    },
+                    {
+                        "Name":  "container Back returns to value-bearing GitHub",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "SSH folder is visible again after Back"
+                    },
+                    {
+                        "Name":  "Codes returns to the Private container root",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The Private/GitHub folder is visible after selecting Codes"
+                    },
+                    {
+                        "Name":  "Codes root stays scoped to the Private vault",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Only Private/GitHub has matching code descendants; Default/Other and legacy GitHub are absent"
+                    },
+                    {
+                        "Name":  "Codes stays scoped to Private/GitHub",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Valid and invalid Private/GitHub code records remain visible, including invalid configuration"
+                    },
+                    {
+                        "Name":  "scoped Codes excludes other vaults and containers",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Exactly two Private/GitHub code rows are present; legacy GitHub and Other codes are absent"
+                    },
+                    {
+                        "Name":  "scoped ready code renders digits and remaining seconds",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The Private/GitHub/totp32 source exposes a ready live-code panel"
+                    },
+                    {
+                        "Name":  "capture safety: 06-codes-private-github-live.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "ready code and countdown are visible",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "One six-digit code and a numeric remaining-seconds label are exposed"
+                    },
+                    {
+                        "Name":  "live shared code countdown advances",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "remaining=22 -\u003e 21; countdown decreased within one code interval; code values omitted"
+                    },
+                    {
+                        "Name":  "ready code exposes an enabled Copy action",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The current ready code can be copied"
+                    },
+                    {
+                        "Name":  "Copy code places ungrouped digits on the native clipboard",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Clipboard changed from the sentinel to exactly six digits; copied value omitted"
+                    },
+                    {
+                        "Name":  "code source action selects the original raw source record",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Show in vault selects Private/GitHub/totp32 in All items, exposes its exact source path, and restores the three direct entries; seed material remains masked"
+                    },
+                    {
+                        "Name":  "capture safety: 07-code-source-record.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "Codes returns to the Private container root",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The Private/GitHub folder is visible after selecting Codes"
+                    },
+                    {
+                        "Name":  "Codes root stays scoped to the Private vault",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Only Private/GitHub has matching code descendants; Default/Other and legacy GitHub are absent"
+                    },
+                    {
+                        "Name":  "Codes stays scoped to Private/GitHub",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Valid and invalid Private/GitHub code records remain visible, including invalid configuration"
+                    },
+                    {
+                        "Name":  "scoped Codes excludes other vaults and containers",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Exactly two Private/GitHub code rows are present; legacy GitHub and Other codes are absent"
+                    },
+                    {
+                        "Name":  "invalid code configuration stays visible with an error",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The malformed synthetic Base32 record is not discarded or rendered as ready"
+                    },
+                    {
+                        "Name":  "invalid code has no enabled Copy action",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The malformed record\u0027s own row action is disabled; no copyable placeholder is offered"
+                    },
+                    {
+                        "Name":  "invalid code panel omits the ready Copy action",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The selected invalid panel has no ready-panel Copy code action; the other valid row remains independently usable"
+                    },
+                    {
+                        "Name":  "invalid code has no fabricated code or countdown",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "No ready six-digit/remaining-seconds pair is shown for the selected invalid record"
+                    },
+                    {
+                        "Name":  "capture safety: 08-code-invalid-configuration.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "native narrow window resize",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "SetWindowPos requested an outer size derived from 900x720 DIP at DPI 192"
+                    },
+                    {
+                        "Name":  "narrow layout uses a real compact client area",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "client=887x713.5 DIP at DPI 192"
+                    },
+                    {
+                        "Name":  "narrow layout retains nested container navigation",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The native list remains available in SSH at the compact width"
+                    },
+                    {
+                        "Name":  "capture safety: 09-narrow-ssh-list.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "narrow record detail provides shell Back",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Selecting id_ed25519 opens a compact detail route with Back"
+                    },
+                    {
+                        "Name":  "narrow detail does not show a second list pane",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The vault list is not simultaneously visible"
+                    },
+                    {
+                        "Name":  "narrow detail preserves the exact selected SSH record",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The Private/GitHub/SSH/id_ed25519 container entry is visibly selected; no payload reveal is requested"
+                    },
+                    {
+                        "Name":  "capture safety: 10-narrow-ssh-detail.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "narrow shell Back restores the nested list",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "The compact list route is visible again"
+                    },
+                    {
+                        "Name":  "narrow Back preserves the SSH container scope",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Both SSH records remain in the restored list; navigation did not jump to a root"
+                    },
+                    {
+                        "Name":  "capture safety: 11-narrow-ssh-back.png",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Visible UIA names and IDs contain no fixture secret or token seed; offending elements=0"
+                    },
+                    {
+                        "Name":  "native UI leaves all raw record names unchanged",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "CLI list after shutdown has the same eleven exact names; no rename or projection was persisted"
+                    },
+                    {
+                        "Name":  "native UI leaves encrypted store bytes unchanged",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "SHA-256 equality passed; hash values are omitted from the log"
+                    },
+                    {
+                        "Name":  "throwaway root mapping removed",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Only the unique store-fingerprint mapping value was targeted; shared preferences were retained"
+                    },
+                    {
+                        "Name":  "throwaway encrypted fixture removed",
+                        "Passed":  true,
+                        "Status":  "Passed",
+                        "Evidence":  "Temporary store and directory removal=True"
+                    }
+                ]
+}

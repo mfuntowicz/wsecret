@@ -23,7 +23,7 @@ A flat sequence of 512-byte blocks. No header/footer counts, no metadata block.
 block 0 (plaintext header, 512 B):
   [0]       version          = 0
   [1..33]   master key       32 B random, PLAINTEXT (this is what makes the file shareable)
-  [33..41]  opslimit         u64 LE, default 10000 (init argument)
+  [33..41]  opslimit         u64 LE, default 100000 (init argument)
   [41..512] zero
 block N (encrypted entry, 512 B):
   [0..36]   secretbox header: 20 B SIV + 16 B MAC
@@ -55,7 +55,8 @@ plaintext (476 B):
 
 ### 1.3 Crypto
 
-Only libhydrogen, via `crates/hydrogen-sys` (vendored C, pinned to upstream `6c58976`).
+Only libhydrogen and the `angt/secret` 0.21 shared primitives, via `crates/hydrogen-sys`
+(vendored C: libhydrogen `6c58976`, secret `bc582b032b4c3b9420968936f251ba4d89bd3403`).
 Golden value that must keep passing:
 `master = 00..1f`, `opslimit = 10000`, `"correct horse battery staple"` →
 `8bf57b3e8a755a10ac458f932aaacbfd0d5dc2c5c18ac973cbe6bf3f5722af96`.
@@ -66,7 +67,7 @@ Golden value that must keep passing:
 
 | Crate | Responsibility | Status |
 |---|---|---|
-| `crates/hydrogen-sys` | vendored libhydrogen + reviewed `extern` decls (done, 5 tests) | **fixed — do not edit without review** |
+| `crates/hydrogen-sys` | vendored libhydrogen + angt/secret 0.21 shared primitives, safe serialized FFI | pinned native boundary |
 | `crates/wsecret-core` | store format, entry codec, key derivation, name rules, TOTP, zeroizing buffers | implement |
 | `crates/wsecret-ssh` | SSH agent client (named pipe), OpenSSH wire/container format, key generation | implement |
 | `crates/wsecret-ops` | store reads + the verified-clear clipboard shared by the two binaries (`DEVIATIONS.md` D25) | implement |

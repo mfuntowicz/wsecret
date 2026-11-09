@@ -1,0 +1,47 @@
+﻿[
+    {
+        "Name":  "234-record real-store unlock",
+        "Passed":  true,
+        "Evidence":  "native count published within bounded wait"
+    },
+    {
+        "Name":  "234-record native End-key scroll exercised",
+        "Passed":  true,
+        "Evidence":  "native End key reaches and selects Perf/Record233 at the end of the full list"
+    },
+    {
+        "Name":  "234-record exact-name search",
+        "Passed":  true,
+        "Evidence":  "one exact native match is published"
+    },
+    {
+        "Name":  "234-record prefix search",
+        "Passed":  true,
+        "Evidence":  "ten matching native rows published"
+    },
+    {
+        "Name":  "234-record repeated selection",
+        "Passed":  true,
+        "Evidence":  "one row carries the expected title and selected suffix"
+    },
+    {
+        "Name":  "234-record repeated selection: native single selection",
+        "Passed":  true,
+        "Evidence":  "SelectionItem reports exactly one matching row"
+    },
+    {
+        "Name":  "234-record repeated selection: detail identity",
+        "Passed":  true,
+        "Evidence":  "full original title is exposed in the detail pane"
+    },
+    {
+        "Name":  "234-record full-list restoration",
+        "Passed":  true,
+        "Evidence":  "all synthetic records return after prefix search and scrolling"
+    },
+    {
+        "Name":  "performance timings",
+        "Passed":  true,
+        "Evidence":  "unlock_ms=3488; prefix_search_ms=410; scroll_settle_ms=727; selections_24_ms=340"
+    }
+]

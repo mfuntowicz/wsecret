@@ -246,6 +246,15 @@ store), and a public-key fingerprint. `docs/DEVIATIONS.md` D40 is the frozen for
 
 ### Enrol, status, remove
 
+In the Passwords app, unlock with your passphrase and open **Settings → Windows Hello**. Choose
+**Enable Windows Hello on this device** and complete the native Windows Security prompt. The app
+writes the owner-only `<store>.unlock.hello` sidecar and proves it with a real private-key unwrap
+before reporting success; a successful enrolment removes the older silent `.unlock.dpapi` tier.
+**Disable Windows Hello** removes only this vault's Hello key and sidecar, leaving other applications'
+credentials untouched. Your passphrase remains available as a fallback throughout.
+
+The session CLI exposes the same operations:
+
 ```console
 # after unlocking with the passphrase: one Hello gesture at key creation,
 # writes <store>.unlock.hello, warns and deletes <store>.unlock.dpapi
@@ -277,6 +286,34 @@ wsecret-session --hello-remove
 | torn / foreign / other-store blob | one sentence naming the reason | `--hello-remove`, then `--enrol-hello` again |
 | you cancelled the Windows Security dialog | clean abort, never retried | unlock again when you mean it |
 | the device has no Hello (Server SKU) | `--hello-status`: `key: Windows Hello is not available` | stay on DPAPI/passphrase |
+
+### Native verification (2026-11-09)
+
+`crates/wsecret-app/tests/passwords-prototype/real_store_verify.ps1 -InvokeHello` created an isolated
+one-entry vault and passed this complete sequence on Windows 11 ARM64:
+
+1. Native password field received focus; **Enter** unlocked the real store and selected its Secret.
+2. **Settings → Enable Windows Hello on this device** completed the native enrolment and created the
+   owner-only sidecar.
+3. After an app restart, **Use Windows Hello** appeared; the real native unwrap opened the same store.
+4. **Disable Windows Hello** removed the per-store credential and sidecar. A second restart exposed
+   only passphrase unlock, which still opened the original store.
+5. The `finally` cleanup attempted `--hello-remove` again and removed the temporary vault. No PIN was
+   read or automated.
+
+Same-generation probe handling was exercised by both restarts. Reducer tests separately cover duplicate
+Enter, Hello, enrol and disable requests, empty passphrases, and lock-time cancellation of busy state.
+The interactive Windows Security prompts are the environment boundary: a person must complete each
+one; the harness cannot automate them. Earlier unqualified key creation failed with `0x80070539`, which
+is why production now uses the SID-qualified key name in D43.
+
+Real `PrintWindow` evidence and machine-readable results are in
+`docs/passwords-prototype-evidence/hello/`:
+
+- `hello-lock-enrolled.png` — enrolled lock screen with Hello and passphrase alternatives;
+- `hello-settings-enabled.png` — enabled state and Disable action;
+- `hello-settings-disabled.png` — disabled state, Enable action, and passphrase guidance;
+- `real-store-results.json` — the assertions from the final run.
 
 ### What Hello does **not** protect
 

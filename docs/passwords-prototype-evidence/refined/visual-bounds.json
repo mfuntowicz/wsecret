@@ -1,0 +1,19 @@
+﻿{
+    "Pid":  23140,
+    "Dpi":  192,
+    "Scale":  2,
+    "WorkArea":  "0,0,3270,2084",
+    "WorkWidth":  3270,
+    "WorkHeight":  2084,
+    "Outer":  "327,208,2943,1875",
+    "OuterWidth":  2616,
+    "OuterHeight":  1667,
+    "ClientWidth":  2590,
+    "ClientHeight":  1654,
+    "ExpectedWidth":  2616,
+    "ExpectedHeight":  1667,
+    "WidthPercent":  80,
+    "HeightPercent":  79.990403071017269,
+    "CenterDeltaX":  0,
+    "CenterDeltaY":  0.5
+}
