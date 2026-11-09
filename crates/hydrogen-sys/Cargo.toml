@@ -1,6 +1,6 @@
 [package]
 name = "hydrogen-sys"
-description = "Thin, reviewed bindings to the vendored libhydrogen (single C primitive crate)"
+description = "Reviewed bindings to vendored libhydrogen and angt/secret shared primitives"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -52,7 +52,7 @@ pub enum Error {
     PassphraseMismatch,
     /// `pass` was called without any subkey.
     NoPassArgs,
-    /// The iteration count is below the upstream minimum of 100.
+    /// The iteration count is below the upstream 0.21 minimum of 10,000.
     OpslimitTooSmall(u64),
     /// The iteration count is above the ceiling the caller configured.
     ///
@@ -91,10 +91,8 @@ pub enum Error {
     /// caller that prints "saved" here would promise durability the kernel did not
     /// grant.
     SyncFailed(io::Error),
-    /// A base32 character outside `A-Z`, `2-7` (and not a terminator) was found.
-    InvalidBase32,
-    /// A base32 TOTP secret decodes to more than 63 bytes.
-    TotpTooBig,
+    /// Upstream rejected a raw or base32 TOTP secret.
+    InvalidSecret,
 }
 
 impl fmt::Display for Error {
@@ -149,8 +147,7 @@ impl fmt::Display for Error {
             Error::NoStorePath => {
                 f.write_str("no store path: set SECRET_STORE or a home directory")
             }
-            Error::InvalidBase32 => f.write_str("Invalid base32 character"),
-            Error::TotpTooBig => f.write_str("TOTP too big"),
+            Error::InvalidSecret => f.write_str("Invalid secret"),
             Error::SyncFailed(error) => write!(
                 f,
                 "the write reached the store but could not be flushed to disk, so a power loss \
@@ -239,8 +236,7 @@ mod tests {
             (Error::SecretExists, "Secret exists!"),
             (Error::PassphraseMismatch, "Passphrases don't match!"),
             (Error::UnknownVersion(7), "Unkown version 7"),
-            (Error::TotpTooBig, "TOTP too big"),
-            (Error::InvalidBase32, "Invalid base32 character"),
+            (Error::InvalidSecret, "Invalid secret"),
             (Error::StoreExists, "Secret store already exists"),
             (Error::StoreNotFound, "Secret store doesn't exist"),
         ];

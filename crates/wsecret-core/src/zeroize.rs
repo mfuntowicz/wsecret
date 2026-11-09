@@ -22,8 +22,9 @@
 //!    held a prefix of the secret. Nothing can wipe memory that has been handed
 //!    back to the allocator, and the wrapper cannot reach it. The fix is the
 //!    caller's, and it is the one rule this crate follows: **preallocate the
-//!    final size** (`Vec::with_capacity`) so the buffer never grows — see
-//!    `totp::base32_decode` and the entry encoder.
+//!    final size** (`Vec::with_capacity`) so the buffer never grows. Upstream
+//!    base32 decoding now stays in a fixed C buffer; the entry encoder owns its
+//!    final-size Rust buffer.
 //! 2. **The wrapper wipes its *own* contents.** A `to_vec()`/`to_owned()` copy
 //!    made before the value was wrapped is a second buffer the wrapper never sees;
 //!    those call sites are reviewed, not enforced by the type.

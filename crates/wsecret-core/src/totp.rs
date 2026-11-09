@@ -1,59 +1,116 @@
-//! Native TOTP: hand-rolled SHA-1, HMAC-SHA1, RFC 6238 codes and base32.
+//! TOTP generation with the legacy upstream entry point and a validated,
+//! configurable implementation for the Passwords Codes view.
 //!
-//! Upstream carries its own SHA-1 (`s_sha1`, `s_sha1_process`) and builds HMAC by
-//! hand, because it links nothing but libhydrogen. This is a direct port: same
-//! round constants, same pad handling, same dynamic truncation
-//! (`(be32(h[h[19] & 15..]) & 0x7fffffff) % 10^digits`).
-//!
-//! Selection follows upstream `s_show`: the *key name* decides.
-//! `totp32` (case-sensitive substring) means the secret is base32 and is decoded
-//! first; otherwise a name containing `totp` means the secret is the raw HMAC
-//! key. `dump` never applies TOTP — that is a CLI decision, not a core one.
-//!
-//! Limits are upstream's: a raw secret must be 1..=64 bytes (longer is silently
-//! not shown), and a base32 secret may decode to at most 64 bytes — 63 from the
-//! byte loop plus the unchecked tail byte of `s_totp32` (REVIEW-R1 R1-2).
+//! [`code_for_key`] deliberately retains the upstream six-digit SHA-1 behavior,
+//! including its name-selection and base32 decoding quirks. [`snapshot`] is the
+//! strict interface used by the UI: it supports SHA-1/SHA-256/SHA-512,
+//! configurable digits, period and origin, and reports timing overflow instead
+//! of wrapping it.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::zeroize::Zeroizing;
 
-/// TOTP time step in seconds.
+/// Legacy TOTP time step in seconds and the configurable implementation's default.
 pub const STEP_SECS: u64 = 30;
 
-/// Number of digits printed by `show` (upstream `%06u`).
+/// Legacy and default number of digits.
 pub const DIGITS: u32 = 6;
 
-/// Maximum raw HMAC key length upstream accepts (`if (!len || len > 64) return;`).
+/// Maximum decoded HMAC key length, retained from upstream.
 pub const SECRET_MAX: usize = 64;
 
-/// Maximum number of bytes the base32 **loop** may emit.
-///
-/// This is upstream's `if (outlen == sizeof(out) - 1) s_fatal("TOTP too big")`,
-/// i.e. `sizeof(out) - 1 == 63` for its `char out[64]`.
-pub const BASE32_OUT_MAX: usize = 63;
+/// Hash algorithm used by TOTP's HMAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Algorithm {
+    /// HMAC-SHA-1 (the upstream/default algorithm).
+    Sha1,
+    /// HMAC-SHA-256.
+    Sha256,
+    /// HMAC-SHA-512.
+    Sha512,
+}
 
-/// Maximum number of bytes a base32 secret may decode to in total.
-///
-/// Upstream's tail write has no bound check at all (`if (bits) out[outlen++] = …`),
-/// so 63 loop bytes plus one tail byte reach 64 — and `s_totp` still accepts 64
-/// (`len > 64` is what it refuses). Refusing the tail byte here would show a
-/// `Fatal` error for a 101–102-character base32 secret that upstream prints a code
-/// for (REVIEW-R1 R1-2).
-pub const BASE32_TOTAL_MAX: usize = 64;
+impl Algorithm {
+    const fn block_len(self) -> usize {
+        match self {
+            Self::Sha1 | Self::Sha256 => 64,
+            Self::Sha512 => 128,
+        }
+    }
 
-/// Which kind of TOTP secret a key name selects.
+    const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha512 => 64,
+        }
+    }
+}
+
+/// Validated TOTP parameters. The default is SHA-1, six digits, 30 seconds,
+/// origin zero, exactly like the legacy implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenParameters {
+    /// HMAC hash algorithm.
+    pub algorithm: Algorithm,
+    /// Number of decimal digits (6 through 10).
+    pub digits: u32,
+    /// Time-step duration in seconds; must be nonzero.
+    pub period: u64,
+    /// Unix time at which counter zero begins.
+    pub origin: u64,
+}
+
+impl Default for TokenParameters {
+    fn default() -> Self {
+        Self {
+            algorithm: Algorithm::Sha1,
+            digits: DIGITS,
+            period: STEP_SECS,
+            origin: 0,
+        }
+    }
+}
+
+/// One atomically computed TOTP value and its timing information.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodeSnapshot {
+    /// Moving counter used for this code.
+    pub counter: u64,
+    /// Ungrouped, zero-padded decimal code.
+    pub code: String,
+    /// Seconds until `next_boundary`; a fresh code has a full period.
+    pub remaining_seconds: u64,
+    /// First Unix second at which this code stops being current.
+    pub next_boundary: u64,
+}
+
+impl std::fmt::Debug for CodeSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CodeSnapshot")
+            .field("counter", &self.counter)
+            .field("code", &"<redacted>")
+            .field("remaining_seconds", &self.remaining_seconds)
+            .field("next_boundary", &self.next_boundary)
+            .finish()
+    }
+}
+
+/// Which upstream TOTP primitive a key name selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// Name contains `totp`: the stored secret is the raw HMAC key.
     Raw,
-    /// Name contains `totp32`: the stored secret is base32 and is decoded first.
+    /// Name contains `totp32`: the stored secret is base32.
     Base32,
 }
 
-/// Pick the TOTP kind from a key name, exactly like upstream's two `strstr`
-/// calls (the `totp32` test comes first, and both are case-sensitive).
+/// Pick the legacy TOTP kind exactly like upstream's two case-sensitive
+/// `strstr` calls. New structured discovery also recognizes complete segments
+/// and the explicit `topt` alias; this function remains byte-compatible.
 pub fn kind_for_name(name: &[u8]) -> Option<Kind> {
     if contains(name, b"totp32") {
         Some(Kind::Base32)
@@ -76,212 +133,499 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// RFC 4226 HOTP with `digits` decimal digits.
+/// The legacy six-digit SHA-1 code for a stored entry at an explicit Unix time.
 ///
-/// Returns `None` for a secret length upstream would refuse (empty or > 64) or
-/// for a nonsensical digit count, so callers can mirror "print nothing".
-pub fn hotp(secret: &[u8], counter: u64, digits: u32) -> Option<u32> {
-    if secret.is_empty() || secret.len() > SECRET_MAX {
-        return None;
-    }
-    let modulus = 10u64.checked_pow(digits)?;
-    let mac = hmac_sha1(secret, &counter.to_be_bytes());
-    let offset = (mac[19] & 0x0f) as usize;
-    let value = u32::from_be_bytes([
-        mac[offset],
-        mac[offset + 1],
-        mac[offset + 2],
-        mac[offset + 3],
-    ]) & 0x7fff_ffff;
-    Some(((value as u64) % modulus) as u32)
-}
-
-/// RFC 6238 TOTP for an explicit Unix time.
-pub fn totp_at(secret: &[u8], unix_secs: u64, digits: u32) -> Option<u32> {
-    hotp(secret, unix_secs / STEP_SECS, digits)
-}
-
-/// TOTP for the current time, 6 digits (what `show` prints).
-pub fn totp_now(secret: &[u8]) -> Option<u32> {
-    totp_at(secret, unix_now(), DIGITS)
-}
-
-/// Decode an RFC 4648 base32 secret with upstream's rules:
-///
-/// * uppercase `A-Z` and `2-7` only — anything else is an error;
-/// * `=`, `\n` or a NUL byte terminates the input;
-/// * a trailing partial group is padded with zero bits into one final byte;
-/// * the byte loop may emit at most [`BASE32_OUT_MAX`] bytes, and the tail byte may
-///   take the total to [`BASE32_TOTAL_MAX`].
-pub fn base32_decode(input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    // Exactly the maximum size up front: a growing `Zeroizing<Vec<u8>>` would free
-    // the previous (already decoded) buffer un-wiped on every reallocation, leaving
-    // TOTP-seed prefixes in the heap (SECURITY-R1 L-02).
-    let mut out = Zeroizing::new(Vec::with_capacity(BASE32_TOTAL_MAX));
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-
-    for &c in input {
-        if c == 0 || c == b'=' || c == b'\n' {
-            break;
-        }
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'2'..=b'7' => c - b'2' + 26,
-            _ => return Err(Error::InvalidBase32),
-        };
-        buf = (buf << 5) | u32::from(value);
-        bits += 5;
-        if bits < 8 {
-            continue;
-        }
-        if out.len() >= BASE32_OUT_MAX {
-            return Err(Error::TotpTooBig);
-        }
-        bits -= 8;
-        out.push(((buf >> bits) & 0xff) as u8);
-    }
-    if bits > 0 {
-        // Upstream has no check here; `s_totp` is what refuses > 64 bytes.
-        if out.len() >= BASE32_TOTAL_MAX {
-            return Err(Error::TotpTooBig);
-        }
-        out.push(((buf << (8 - bits)) & 0xff) as u8);
-    }
-    Ok(out)
-}
-
-/// The 6-digit code for a stored entry, honouring the key-name selection.
-///
-/// `Ok(None)` means "upstream would print nothing" (not a TOTP key, or a raw
-/// secret of a length upstream refuses).
+/// `Ok(None)` means the name selects no TOTP operation. A selected operation
+/// with an invalid secret returns [`Error::InvalidSecret`], matching upstream
+/// `s_show()`. Base32 decoding stays in upstream's fixed wiped C buffer. New UI
+/// code uses [`snapshot`], leaving this compatibility path unchanged.
 pub fn code_for_key(name: &[u8], secret: &[u8], unix_secs: u64) -> Result<Option<u32>> {
-    match kind_for_name(name) {
-        None => Ok(None),
-        Some(Kind::Raw) => Ok(totp_at(secret, unix_secs, DIGITS)),
-        Some(Kind::Base32) => {
-            let decoded = base32_decode(secret)?;
-            Ok(totp_at(&decoded, unix_secs, DIGITS))
-        }
-    }
+    let kind = match kind_for_name(name) {
+        Some(kind) => kind,
+        None => return Ok(None),
+    };
+    let counter = unix_secs / STEP_SECS;
+    let code = match kind {
+        Kind::Raw => hydrogen_sys::secret_totp(secret, counter),
+        Kind::Base32 => hydrogen_sys::secret_totp32(secret, counter),
+    };
+    code.map(Some).ok_or(Error::InvalidSecret)
 }
 
-/// Format a code the way `show` prints it (`%06u`).
+/// Format a legacy code the way `show` prints it (`%06u`).
 pub fn format_code(code: u32) -> String {
     format!("{code:06}")
 }
 
-/// HMAC-SHA1. The key must be at most 64 bytes (callers enforce it, as upstream
-/// does); longer keys are truncated, which upstream never does because it refuses
-/// them before this point.
-fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    // SECURITY-R5 CS-3: the two padded keys are two verbatim copies of the TOTP
-    // seed, and the inner hash is key-derived. All three live in `Zeroizing`
-    // buffers so the wipe happens on every return path (the R1 L-03 fix wiped the
-    // keys by hand but nothing else).
-    let mut inner_key = Zeroizing::new([0u8; 64]);
-    let mut outer_key = Zeroizing::new([0u8; 64]);
-    let n = key.len().min(64);
-    inner_key[..n].copy_from_slice(&key[..n]);
-    outer_key[..n].copy_from_slice(&key[..n]);
-    for i in 0..64 {
-        inner_key[i] ^= 0x36;
-        outer_key[i] ^= 0x5c;
+/// Decode strict RFC 4648 base32 secret material.
+///
+/// ASCII case and whitespace are accepted, padding is optional but must be
+/// canonical when present, unused trailing bits must be zero, and the decoded
+/// key must contain 1 through 64 bytes. The returned allocation, including its
+/// spare capacity, is wiped on drop.
+pub fn decode_base32(material: &[u8]) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
+    let mut symbols = 0usize;
+    let mut padding = 0usize;
+    let mut padded = false;
+
+    for byte in material {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if *byte == b'=' {
+            padded = true;
+            padding = padding
+                .checked_add(1)
+                .ok_or_else(|| "base32 secret is too long".to_string())?;
+            continue;
+        }
+        if padded {
+            return Err("base32 secret has data after padding".to_string());
+        }
+        if base32_value(*byte).is_none() {
+            return Err("base32 secret contains an invalid character".to_string());
+        }
+        symbols = symbols
+            .checked_add(1)
+            .ok_or_else(|| "base32 secret is too long".to_string())?;
+        if symbols > 103 {
+            return Err("base32 secret is too long".to_string());
+        }
     }
 
-    let mut inner = Zeroizing::new(Vec::with_capacity(64 + msg.len()));
-    inner.extend_from_slice(&inner_key[..]);
-    inner.extend_from_slice(msg);
-    let inner_hash = Zeroizing::new(sha1(&inner));
+    let remainder = symbols % 8;
+    if matches!(remainder, 1 | 3 | 6) {
+        return Err("base32 secret has an incomplete final group".to_string());
+    }
+    let expected_padding = if remainder == 0 { 0 } else { 8 - remainder };
+    if padding != 0 && padding != expected_padding {
+        return Err("base32 secret has invalid padding".to_string());
+    }
 
-    let mut outer = Zeroizing::new(Vec::with_capacity(84));
-    outer.extend_from_slice(&outer_key[..]);
-    outer.extend_from_slice(&inner_hash[..]);
-    sha1(&outer)
+    let decoded_len = symbols
+        .checked_mul(5)
+        .ok_or_else(|| "base32 secret is too long".to_string())?
+        / 8;
+    if decoded_len == 0 {
+        return Err("TOTP secret is empty".to_string());
+    }
+    if decoded_len > SECRET_MAX {
+        return Err("TOTP secret is longer than 64 bytes".to_string());
+    }
+
+    let mut decoded = Zeroizing::new(Vec::with_capacity(decoded_len));
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in material {
+        if byte.is_ascii_whitespace() || *byte == b'=' {
+            continue;
+        }
+        let value = base32_value(*byte)
+            .ok_or_else(|| "base32 secret contains an invalid character".to_string())?;
+        accumulator = (accumulator << 5) | u32::from(value);
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            decoded.push((accumulator >> bits) as u8);
+        }
+        if bits == 0 {
+            accumulator = 0;
+        } else {
+            accumulator &= (1u32 << bits) - 1;
+        }
+    }
+    if accumulator != 0 {
+        return Err("base32 secret has nonzero unused bits".to_string());
+    }
+    if decoded.len() != decoded_len {
+        return Err("base32 secret has an invalid length".to_string());
+    }
+    Ok(decoded)
 }
 
-/// SHA-1 (FIPS 180-1), ported from upstream `s_sha1`.
-///
-/// SECURITY-R5 CS-3: the working state, the padded tail block and the digest are
-/// copies of (or derived from) the padded key, so they are `Zeroizing` and are
-/// wiped when this returns. Only the returned digest survives, and its caller
-/// (`hmac_sha1`) keeps it in a `Zeroizing` buffer too.
-pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut state: Zeroizing<[u32; 5]> = Zeroizing::new([
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ]);
+fn base32_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a'),
+        b'2'..=b'7' => Some(byte - b'2' + 26),
+        _ => None,
+    }
+}
 
+/// Compute a code, counter and countdown at one explicit Unix second.
+///
+/// All timing arithmetic is checked. In particular, a clock before `origin`,
+/// a zero period, unsupported digit counts, and an unrepresentable next
+/// boundary are errors rather than wrapped or fabricated snapshots.
+pub fn snapshot(
+    secret: &[u8],
+    parameters: TokenParameters,
+    now: u64,
+) -> std::result::Result<CodeSnapshot, String> {
+    if !(6..=10).contains(&parameters.digits) {
+        return Err("TOTP digits must be between 6 and 10".to_string());
+    }
+    if parameters.period == 0 {
+        return Err("TOTP period must be greater than zero".to_string());
+    }
+    if secret.is_empty() {
+        return Err("TOTP secret is empty".to_string());
+    }
+    if secret.len() > SECRET_MAX {
+        return Err("TOTP secret is longer than 64 bytes".to_string());
+    }
+    let elapsed = now
+        .checked_sub(parameters.origin)
+        .ok_or_else(|| "the clock is before the TOTP origin".to_string())?;
+    let counter = elapsed / parameters.period;
+    let next_boundary = counter
+        .checked_add(1)
+        .and_then(|next| next.checked_mul(parameters.period))
+        .and_then(|offset| offset.checked_add(parameters.origin))
+        .ok_or_else(|| "the next TOTP boundary overflows Unix time".to_string())?;
+    let remaining_seconds = next_boundary
+        .checked_sub(now)
+        .ok_or_else(|| "the TOTP countdown is invalid".to_string())?;
+    let code = code_for_counter(secret, parameters, counter)?;
+    Ok(CodeSnapshot {
+        counter,
+        code,
+        remaining_seconds,
+        next_boundary,
+    })
+}
+
+fn code_for_counter(
+    secret: &[u8],
+    parameters: TokenParameters,
+    counter: u64,
+) -> std::result::Result<String, String> {
+    let message = counter.to_be_bytes();
+    let digest = hmac(parameters.algorithm, secret, &message);
+    let (bytes, len) = (&*digest, parameters.algorithm.digest_len());
+    let offset = usize::from(bytes[len - 1] & 0x0f);
+    if offset + 4 > len {
+        return Err("TOTP dynamic truncation offset is invalid".to_string());
+    }
+    let binary = (u32::from(bytes[offset]) & 0x7f) << 24
+        | u32::from(bytes[offset + 1]) << 16
+        | u32::from(bytes[offset + 2]) << 8
+        | u32::from(bytes[offset + 3]);
+    let modulus = 10u64
+        .checked_pow(parameters.digits)
+        .ok_or_else(|| "TOTP digits are too large".to_string())?;
+    let value = u64::from(binary) % modulus;
+    let width = parameters.digits as usize;
+    Ok(format!("{value:0width$}"))
+}
+
+/// HMAC over the one eight-byte counter used by TOTP. All intermediate buffers
+/// are fixed-size and wiped; no secret-derived heap copies are made.
+fn hmac(algorithm: Algorithm, secret: &[u8], message: &[u8; 8]) -> Zeroizing<[u8; 64]> {
+    let block_len = algorithm.block_len();
+    let mut inner = Zeroizing::new([0u8; 136]);
+    let mut outer = Zeroizing::new([0u8; 192]);
+    for index in 0..block_len {
+        let key = secret.get(index).copied().unwrap_or(0);
+        inner[index] = key ^ 0x36;
+        outer[index] = key ^ 0x5c;
+    }
+    inner[block_len..block_len + 8].copy_from_slice(message);
+    let inner_digest = digest(algorithm, &inner[..block_len + 8]);
+    let digest_len = algorithm.digest_len();
+    outer[block_len..block_len + digest_len].copy_from_slice(&inner_digest[..digest_len]);
+    digest(algorithm, &outer[..block_len + digest_len])
+}
+
+fn digest(algorithm: Algorithm, data: &[u8]) -> Zeroizing<[u8; 64]> {
+    let mut output = Zeroizing::new([0u8; 64]);
+    match algorithm {
+        Algorithm::Sha1 => output[..20].copy_from_slice(&crate::sha1::digest(data)),
+        Algorithm::Sha256 => output[..32].copy_from_slice(&sha256(data)),
+        Algorithm::Sha512 => output.copy_from_slice(&sha512(data)),
+    }
+    output
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state = Zeroizing::new([
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ]);
     let (blocks, rest) = data.as_chunks::<64>();
     for block in blocks {
-        compress(block, &mut state);
+        sha256_compress(block, &mut state, &K);
     }
-
     let mut tail = Zeroizing::new([0u8; 64]);
     tail[..rest.len()].copy_from_slice(rest);
     tail[rest.len()] = 0x80;
     if rest.len() + 1 > 56 {
-        compress(&tail[..], &mut state);
+        sha256_compress(&tail[..], &mut state, &K);
         tail = Zeroizing::new([0u8; 64]);
     }
-    let bits = (data.len() as u64).wrapping_mul(8);
-    tail[56..64].copy_from_slice(&bits.to_be_bytes());
-    compress(&tail[..], &mut state);
+    tail[56..64].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    sha256_compress(&tail[..], &mut state, &K);
 
-    let mut digest = Zeroizing::new([0u8; 20]);
-    for (i, word) in state.iter().enumerate() {
-        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    let mut output = Zeroizing::new([0u8; 32]);
+    for (index, word) in state.iter().enumerate() {
+        output[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
-    *digest
+    *output
 }
 
-fn compress(block: &[u8], state: &mut [u32; 5]) {
-    // SECURITY-R5 CS-3: `w[0..16]` is the padded block itself (i.e. the TOTP seed
-    // for the inner hash) and the rest of the schedule is derived from it, so the
-    // schedule is wiped on the way out instead of being left on the stack.
-    let mut w = Zeroizing::new([0u32; 80]);
-    for i in 0..16 {
-        w[i] = u32::from_be_bytes([
-            block[i * 4],
-            block[i * 4 + 1],
-            block[i * 4 + 2],
-            block[i * 4 + 3],
+fn sha256_compress(block: &[u8], state: &mut [u32; 8], constants: &[u32; 64]) {
+    let mut schedule = Zeroizing::new([0u32; 64]);
+    for index in 0..16 {
+        schedule[index] = u32::from_be_bytes([
+            block[index * 4],
+            block[index * 4 + 1],
+            block[index * 4 + 2],
+            block[index * 4 + 3],
         ]);
     }
-    for i in 16..80 {
-        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    for index in 16..64 {
+        let s0 = schedule[index - 15].rotate_right(7)
+            ^ schedule[index - 15].rotate_right(18)
+            ^ (schedule[index - 15] >> 3);
+        let s1 = schedule[index - 2].rotate_right(17)
+            ^ schedule[index - 2].rotate_right(19)
+            ^ (schedule[index - 2] >> 10);
+        schedule[index] = schedule[index - 16]
+            .wrapping_add(s0)
+            .wrapping_add(schedule[index - 7])
+            .wrapping_add(s1);
     }
-
-    let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
-
-    for (i, word) in w.iter().enumerate() {
-        let (f, k) = match i {
-            0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-            _ => (b ^ c ^ d, 0xCA62_C1D6),
-        };
-        let t = a
-            .rotate_left(5)
-            .wrapping_add(e)
-            .wrapping_add(*word)
-            .wrapping_add(f)
-            .wrapping_add(k);
-        e = d;
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for index in 0..64 {
+        let big1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let choose = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(big1)
+            .wrapping_add(choose)
+            .wrapping_add(constants[index])
+            .wrapping_add(schedule[index]);
+        let big0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = big0.wrapping_add(majority);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
         d = c;
-        c = b.rotate_left(30);
+        c = b;
         b = a;
-        a = t;
+        a = temp1.wrapping_add(temp2);
     }
-
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b);
     state[2] = state[2].wrapping_add(c);
     state[3] = state[3].wrapping_add(d);
     state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn sha512(data: &[u8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+    let mut state = Zeroizing::new([
+        0x6a09e667, 0xf3bcc908, 0xbb67ae85, 0x84caa73b, 0x3c6ef372, 0xfe94f82b, 0xa54ff53a,
+        0x5f1d36f1, 0x510e527f, 0xade682d1, 0x9b05688c, 0x2b3e6c1f, 0x1f83d9ab, 0xfb41bd6b,
+        0x5be0cd19, 0x137e2179,
+    ]);
+    let (blocks, rest) = data.as_chunks::<128>();
+    for block in blocks {
+        sha512_compress(block, &mut state, &K);
+    }
+    let mut tail = Zeroizing::new([0u8; 128]);
+    tail[..rest.len()].copy_from_slice(rest);
+    tail[rest.len()] = 0x80;
+    if rest.len() + 1 > 112 {
+        sha512_compress(&tail[..], &mut state, &K);
+        tail = Zeroizing::new([0u8; 128]);
+    }
+    tail[112..128].copy_from_slice(&(data.len() as u128).wrapping_mul(8).to_be_bytes());
+    sha512_compress(&tail[..], &mut state, &K);
+
+    let mut output = Zeroizing::new([0u8; 64]);
+    for index in 0..8 {
+        output[index * 8..index * 8 + 8].copy_from_slice(&word64(&state[..], index).to_be_bytes());
+    }
+    *output
+}
+
+fn word64(words: &[u32], index: usize) -> u64 {
+    (u64::from(words[index * 2]) << 32) | u64::from(words[index * 2 + 1])
+}
+
+fn set_word64(words: &mut [u32], index: usize, value: u64) {
+    words[index * 2] = (value >> 32) as u32;
+    words[index * 2 + 1] = value as u32;
+}
+
+fn sha512_compress(block: &[u8], state: &mut [u32; 16], constants: &[u64; 80]) {
+    // Store 64-bit working words as big-endian u32 pairs so the existing
+    // volatile u32 wiping primitive covers the complete schedule and state.
+    let mut schedule = Zeroizing::new([0u32; 160]);
+    for index in 0..16 {
+        let word = u64::from_be_bytes([
+            block[index * 8],
+            block[index * 8 + 1],
+            block[index * 8 + 2],
+            block[index * 8 + 3],
+            block[index * 8 + 4],
+            block[index * 8 + 5],
+            block[index * 8 + 6],
+            block[index * 8 + 7],
+        ]);
+        set_word64(&mut schedule[..], index, word);
+    }
+    for index in 16..80 {
+        let x = word64(&schedule[..], index - 15);
+        let y = word64(&schedule[..], index - 2);
+        let s0 = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+        let s1 = y.rotate_right(19) ^ y.rotate_right(61) ^ (y >> 6);
+        let next = word64(&schedule[..], index - 16)
+            .wrapping_add(s0)
+            .wrapping_add(word64(&schedule[..], index - 7))
+            .wrapping_add(s1);
+        set_word64(&mut schedule[..], index, next);
+    }
+    let (mut a, mut b, mut c, mut d) = (
+        word64(state, 0),
+        word64(state, 1),
+        word64(state, 2),
+        word64(state, 3),
+    );
+    let (mut e, mut f, mut g, mut h) = (
+        word64(state, 4),
+        word64(state, 5),
+        word64(state, 6),
+        word64(state, 7),
+    );
+    for (index, constant) in constants.iter().enumerate() {
+        let big1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+        let choose = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(big1)
+            .wrapping_add(choose)
+            .wrapping_add(*constant)
+            .wrapping_add(word64(&schedule[..], index));
+        let big0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = big0.wrapping_add(majority);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    for (index, value) in [a, b, c, d, e, f, g, h].into_iter().enumerate() {
+        let accumulated = word64(state, index).wrapping_add(value);
+        set_word64(state, index, accumulated);
+    }
 }
 
 #[cfg(test)]
@@ -289,57 +633,20 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+    use crate::zeroize::Zeroize;
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    /// RFC 2202 secret, as ASCII: the key used by the RFC 6238 vectors.
     const RFC_SECRET: &[u8] = b"12345678901234567890";
     const RFC_SECRET_B32: &[u8] = b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    const RFC_TIMES: [u64; 6] = [
+        59,
+        1_111_111_109,
+        1_111_111_111,
+        1_234_567_890,
+        2_000_000_000,
+        20_000_000_000,
+    ];
 
-    #[test]
-    fn sha1_matches_fips_vectors() {
-        assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(
-            hex(&sha1(b"abc")),
-            "a9993e364706816aba3e25717850c26c9cd0d89d"
-        );
-        assert_eq!(
-            hex(&sha1(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
-            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-        );
-        // Two blocks plus a padding spill (length > 56 mod 64).
-        let long = vec![b'a'; 1_000_000];
-        assert_eq!(
-            hex(&sha1(&long)),
-            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
-        );
-        // Exactly 55, 56 and 64 bytes exercise both padding paths.
-        assert_eq!(sha1(&[0u8; 55]).len(), 20);
-        assert_ne!(sha1(&[0u8; 55]), sha1(&[0u8; 56]));
-        assert_eq!(sha1(&[0u8; 64]).len(), 20);
-    }
-
-    #[test]
-    fn hmac_sha1_matches_rfc2202() {
-        assert_eq!(
-            hex(&hmac_sha1(&[0x0b; 20], b"Hi There")),
-            "b617318655057264e28bc0b6fb378c8ef146be00"
-        );
-        assert_eq!(
-            hex(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
-            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
-        );
-        assert_eq!(
-            hex(&hmac_sha1(&[0xaa; 20], &[0xdd; 50])),
-            "125d7342b9ac11cd91a39af48aa17b4f63f175d3"
-        );
-    }
-
-    /// RFC 4226 appendix D.
+    /// RFC 4226 appendix D, through the unchanged upstream C primitive.
     #[test]
     fn hotp_matches_rfc4226() {
         let expected = [
@@ -347,243 +654,224 @@ mod tests {
             520_489,
         ];
         for (counter, want) in expected.iter().enumerate() {
-            let got = hotp(RFC_SECRET, counter as u64, 6).unwrap();
-            assert_eq!(got, *want, "counter {counter}");
-            assert_eq!(format_code(got), format!("{want:06}"));
+            let got = code_for_key(b"totp", RFC_SECRET, counter as u64 * STEP_SECS).unwrap();
+            assert_eq!(got, Some(*want), "counter {counter}");
         }
     }
 
-    /// RFC 6238 appendix B, SHA-1 rows (8 digits).
     #[test]
-    fn totp_matches_rfc6238() {
-        let vectors: [(u64, u32); 6] = [
-            (59, 94_287_082),
-            (1_111_111_109, 7_081_804),
-            (1_111_111_111, 14_050_471),
-            (1_234_567_890, 89_005_924),
-            (2_000_000_000, 69_279_037),
-            (20_000_000_000, 65_353_130),
+    fn configurable_totp_matches_all_rfc6238_algorithms() {
+        let cases = [
+            (
+                Algorithm::Sha1,
+                &b"12345678901234567890"[..],
+                [
+                    "94287082", "07081804", "14050471", "89005924", "69279037", "65353130",
+                ],
+            ),
+            (
+                Algorithm::Sha256,
+                &b"12345678901234567890123456789012"[..],
+                [
+                    "46119246", "68084774", "67062674", "91819424", "90698825", "77737706",
+                ],
+            ),
+            (
+                Algorithm::Sha512,
+                &b"1234567890123456789012345678901234567890123456789012345678901234"[..],
+                [
+                    "90693936", "25091201", "99943326", "93441116", "38618901", "47863826",
+                ],
+            ),
         ];
-        for (time, want) in vectors {
-            assert_eq!(totp_at(RFC_SECRET, time, 8), Some(want), "t={time}");
-            // 6 digits is the last six of the same truncation.
+        for (algorithm, secret, expected) in cases {
+            let parameters = TokenParameters {
+                algorithm,
+                digits: 8,
+                ..TokenParameters::default()
+            };
+            for (time, expected) in RFC_TIMES.into_iter().zip(expected) {
+                let actual = snapshot(secret, parameters, time).unwrap();
+                assert_eq!(actual.code, expected, "{algorithm:?} at {time}");
+                assert_eq!(actual.counter, time / 30);
+                assert_eq!(actual.next_boundary, (time / 30 + 1) * 30);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_and_base32_material_produce_the_same_code() {
+        let parameters = TokenParameters::default();
+        let raw = snapshot(RFC_SECRET, parameters, 59).unwrap();
+        let decoded = decode_base32(RFC_SECRET_B32).unwrap();
+        let base32 = snapshot(decoded.as_slice(), parameters, 59).unwrap();
+        assert_eq!(raw, base32);
+        assert_eq!(raw.code, "287082");
+        assert_eq!(
+            decode_base32(b"gezdgnbv gy3tqojq gezdgnbv gy3tqojq")
+                .unwrap()
+                .as_slice(),
+            RFC_SECRET
+        );
+        assert_eq!(decode_base32(b"MZXW6===").unwrap().as_slice(), b"foo");
+    }
+
+    #[test]
+    fn nondefault_period_origin_and_digits_are_exact() {
+        let parameters = TokenParameters {
+            algorithm: Algorithm::Sha1,
+            digits: 8,
+            period: 60,
+            origin: 30,
+        };
+        let initial = snapshot(RFC_SECRET, parameters, 30).unwrap();
+        assert_eq!(initial.counter, 0);
+        assert_eq!(initial.code, "84755224");
+        assert_eq!(initial.remaining_seconds, 60);
+        assert_eq!(initial.next_boundary, 90);
+        let next = snapshot(RFC_SECRET, parameters, 90).unwrap();
+        assert_eq!(next.counter, 1);
+        assert_eq!(next.code, "94287082");
+        assert_eq!(next.remaining_seconds, 60);
+        assert_eq!(next.next_boundary, 150);
+    }
+
+    #[test]
+    fn live_code_debug_redacts_digits() {
+        let snapshot = snapshot(RFC_SECRET, TokenParameters::default(), 59).unwrap();
+        let output = format!("{snapshot:?}");
+        assert!(!output.contains("287082"));
+        assert!(output.contains("<redacted>"));
+    }
+
+    #[test]
+    fn invalid_parameters_material_and_time_overflow_are_rejected() {
+        let valid = TokenParameters::default();
+        for digits in [0, 1, 5, 11, u32::MAX] {
+            assert!(snapshot(RFC_SECRET, TokenParameters { digits, ..valid }, 59).is_err());
+        }
+        assert!(snapshot(RFC_SECRET, TokenParameters { period: 0, ..valid }, 59).is_err());
+        assert!(snapshot(
+            RFC_SECRET,
+            TokenParameters {
+                origin: 60,
+                ..valid
+            },
+            59
+        )
+        .is_err());
+        assert!(snapshot(RFC_SECRET, TokenParameters { period: 1, ..valid }, u64::MAX).is_err());
+        assert!(snapshot(
+            RFC_SECRET,
+            TokenParameters {
+                origin: u64::MAX - 1,
+                ..valid
+            },
+            u64::MAX
+        )
+        .is_err());
+        assert!(snapshot(b"", valid, 59).is_err());
+        assert!(snapshot(&[1u8; SECRET_MAX + 1], valid, 59).is_err());
+        for invalid in [
+            &b""[..],
+            &b"A"[..],
+            &b"MZXW1"[..],
+            &b"MZXW-"[..],
+            &b"MZXW6=AA"[..],
+            &b"MZXW7==="[..],
+            &b"MZ======="[..],
+            &b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ="[..],
+        ] {
+            assert!(decode_base32(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn strict_default_matches_the_legacy_primitive() {
+        for time in RFC_TIMES {
+            let legacy = code_for_key(b"totp", RFC_SECRET, time).unwrap().unwrap();
+            let current = snapshot(RFC_SECRET, TokenParameters::default(), time).unwrap();
+            assert_eq!(current.code, format_code(legacy));
+        }
+    }
+
+    #[test]
+    fn legacy_totp_matches_rfc6238_sha1_reduced_to_six_digits() {
+        let vectors = [287_082, 81_804, 50_471, 5_924, 279_037, 353_130];
+        for (time, want) in RFC_TIMES.into_iter().zip(vectors) {
+            assert_eq!(code_for_key(b"totp", RFC_SECRET, time).unwrap(), Some(want));
             assert_eq!(
-                totp_at(RFC_SECRET, time, 6),
-                Some(want % 1_000_000),
-                "t={time}"
+                code_for_key(b"totp32", RFC_SECRET_B32, time).unwrap(),
+                Some(want)
             );
         }
     }
 
     #[test]
     fn step_is_thirty_seconds() {
-        assert_eq!(STEP_SECS, 30);
-        // 58 s and 59 s share counter 1; 60 s starts counter 2.
         assert_eq!(
-            totp_at(RFC_SECRET, 58, 6),
-            totp_at(RFC_SECRET, 59, 6),
-            "58s and 59s are the same step"
+            code_for_key(b"totp", RFC_SECRET, 58).unwrap(),
+            code_for_key(b"totp", RFC_SECRET, 59).unwrap()
         );
         assert_ne!(
-            totp_at(RFC_SECRET, 59, 6),
-            totp_at(RFC_SECRET, 60, 6),
-            "60s starts the next step"
-        );
-        assert_eq!(
-            totp_at(RFC_SECRET, 60, 6),
-            hotp(RFC_SECRET, 2, 6),
-            "60s is counter 2"
+            code_for_key(b"totp", RFC_SECRET, 59).unwrap(),
+            code_for_key(b"totp", RFC_SECRET, 60).unwrap()
         );
     }
 
     #[test]
-    fn raw_secret_length_limits() {
-        assert_eq!(hotp(b"", 0, 6), None);
-        assert!(hotp(&[7u8; 64], 0, 6).is_some());
-        assert_eq!(hotp(&[7u8; 65], 0, 6), None);
-        assert_eq!(hotp(RFC_SECRET, 0, 0), Some(0));
-    }
-
-    #[test]
-    fn base32_decodes_the_rfc_secret() {
-        assert_eq!(
-            base32_decode(RFC_SECRET_B32).unwrap().as_slice(),
-            RFC_SECRET
-        );
-        // Padding and newlines terminate the input, as upstream does.
+    fn legacy_base32_terminators_and_partial_groups_are_unchanged() {
+        let at = 59;
+        let expected = code_for_key(b"totp", RFC_SECRET, at).unwrap();
         let padded = b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ====";
-        assert_eq!(base32_decode(padded).unwrap().as_slice(), RFC_SECRET);
-        assert_eq!(
-            base32_decode(b"GEZDGNBV\nGEZDGNBV").unwrap().as_slice(),
-            &RFC_SECRET[..5],
-            "8 base32 characters are 5 bytes"
-        );
-        assert_eq!(
-            base32_decode(b"GEZDGNBV\0junk").unwrap().as_slice(),
-            &RFC_SECRET[..5]
-        );
-        // A trailing partial group is zero-padded into one final byte, exactly
-        // like upstream (`if (bits) out[outlen++] = (buf << (8 - bits)) & 0xFF`).
-        assert_eq!(base32_decode(b"MZXW6").unwrap().as_slice(), b"foo\0");
-    }
+        assert_eq!(code_for_key(b"totp32", padded, at).unwrap(), expected);
 
-    /// SECURITY-R1 L-02: the output buffer is sized for the maximum up front, so a
-    /// growing `Zeroizing<Vec<u8>>` never frees a half-decoded seed prefix un-wiped.
-    #[test]
-    fn sec_r1_l02_the_output_buffer_is_preallocated() {
-        let decoded = base32_decode(&[b'A'; 102]).unwrap();
-        assert_eq!(decoded.len(), BASE32_TOTAL_MAX);
-        assert_eq!(
-            decoded.capacity(),
-            BASE32_TOTAL_MAX,
-            "no reallocation may happen while decoding"
-        );
-        // The smallest input also gets the same single allocation.
-        let small = base32_decode(b"MZXW6").unwrap();
-        assert_eq!(small.capacity(), BASE32_TOTAL_MAX);
-    }
-
-    #[test]
-    fn base32_terminators_are_not_errors() {
-        assert!(base32_decode(b"MZXW6===").is_ok());
-        assert_eq!(base32_decode(b"MZXW6===").unwrap().as_slice(), b"foo\0");
-    }
-
-    #[test]
-    fn base32_rejects_lowercase_and_foreign_characters() {
-        for bad in [
-            &b"gezdgnbv"[..],
-            &b"MZXW1"[..],
-            &b"MZXW-"[..],
-            &b"mzxw"[..],
-            &b"MZ XW6"[..],
-            &b"MZXW6\r"[..],
-        ] {
-            assert!(
-                matches!(base32_decode(bad), Err(Error::InvalidBase32)),
-                "input {bad:?} must be rejected"
-            );
+        for encoded in [&b"GEZDGNBV\nGEZDGNBV"[..], &b"GEZDGNBV\0junk"[..]] {
+            let expected = code_for_key(b"totp", b"12345", at).unwrap();
+            assert_eq!(code_for_key(b"totp32", encoded, at).unwrap(), expected);
         }
+        let expected = code_for_key(b"totp", b"foo\0", at).unwrap();
+        assert_eq!(code_for_key(b"totp32", b"MZXW6", at).unwrap(), expected);
     }
 
     #[test]
-    fn base32_size_limit() {
-        // 100 base32 chars = 62 whole bytes + 1 partial = 63 bytes: allowed.
-        let ok = vec![b'A'; 100];
-        assert_eq!(base32_decode(&ok).unwrap().len(), BASE32_OUT_MAX);
-        let too_big = vec![b'A'; 103];
-        assert!(matches!(base32_decode(&too_big), Err(Error::TotpTooBig)));
-    }
-
-    /// REVIEW-R1 R1-2 + R1-10: upstream's tail write is unchecked, so 101 and 102
-    /// base32 characters decode to 64 bytes and `s_totp` still prints a code. This
-    /// used to be a `TotpTooBig` error here — a silent parity break on a
-    /// Linux-written store.
-    #[test]
-    fn r1_2_base32_tail_byte_reaches_the_upstream_limit_of_64() {
-        // 5 bits per character: 101 chars = 505 bits = 63 bytes + 1 tail byte.
-        for chars in [101usize, 102] {
-            let decoded = base32_decode(&vec![b'A'; chars]).unwrap();
-            assert_eq!(
-                decoded.len(),
-                BASE32_TOTAL_MAX,
-                "{chars} base32 chars must decode to 64 bytes"
-            );
-            // …and `s_totp` accepts exactly 64 bytes, so a code is printed.
-            assert_eq!(decoded.len(), SECRET_MAX);
-            assert!(hotp(&decoded, 0, 6).is_some());
-            assert!(code_for_key(b"x/totp32", &vec![b'A'; chars], 59)
+    fn legacy_limits_and_name_selection_are_unchanged() {
+        for chars in [100usize, 101, 102] {
+            assert!(code_for_key(b"totp32", &vec![b'A'; chars], 59)
                 .unwrap()
                 .is_some());
         }
-        // 103 chars need a 64th loop byte, which upstream fatals on.
+        for invalid in [
+            &b"gezdgnbv"[..],
+            &b"MZXW1"[..],
+            &b"MZXW-"[..],
+            &b"MZ XW6"[..],
+            &b"MZXW6\r"[..],
+            &b""[..],
+        ] {
+            assert!(matches!(
+                code_for_key(b"totp32", invalid, 59),
+                Err(Error::InvalidSecret)
+            ));
+        }
         assert!(matches!(
-            base32_decode(&[b'A'; 103]),
-            Err(Error::TotpTooBig)
+            code_for_key(b"totp32", &[b'A'; 103], 59),
+            Err(Error::InvalidSecret)
         ));
-        // A raw 65-byte secret is still "print nothing", not an error.
-        assert_eq!(hotp(&[7u8; 65], 0, 6), None);
-    }
-
-    #[test]
-    fn key_name_selects_the_kind() {
+        assert!(code_for_key(b"totp", &[7u8; SECRET_MAX], 59)
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            code_for_key(b"totp", &[7u8; SECRET_MAX + 1], 59),
+            Err(Error::InvalidSecret)
+        ));
         assert_eq!(kind_for_name(b"github/totp32"), Some(Kind::Base32));
         assert_eq!(kind_for_name(b"github/totp"), Some(Kind::Raw));
         assert_eq!(kind_for_name(b"totp"), Some(Kind::Raw));
         assert_eq!(kind_for_name(b"github"), None);
-        // Case-sensitive, like upstream's strstr.
         assert_eq!(kind_for_name(b"TOTP"), None);
-        // totp32 must win over totp, in this order.
         assert_eq!(kind_for_name(b"a-totp32-b"), Some(Kind::Base32));
-    }
-
-    #[test]
-    fn code_for_key_end_to_end() {
-        let t = 59;
-        assert_eq!(
-            code_for_key(b"x/totp", RFC_SECRET, t).unwrap(),
-            Some(287_082)
-        );
-        assert_eq!(
-            code_for_key(b"x/totp32", RFC_SECRET_B32, t).unwrap(),
-            Some(287_082)
-        );
-        assert_eq!(code_for_key(b"github", RFC_SECRET, t).unwrap(), None);
-        assert!(code_for_key(b"x/totp32", b"not-base32!", t).is_err());
-        // A raw secret longer than 64 bytes is "print nothing", not an error.
-        assert_eq!(code_for_key(b"x/totp", &[1u8; 65], t).unwrap(), None);
-    }
-
-    /// SECURITY-R5 CS-3: the padded key, the SHA-1 working state, the padded tail
-    /// block and the schedule all hold copies of the TOTP seed. They are stack
-    /// copies, so a test cannot address them — the behavioural half is the RFC
-    /// vectors above (a wipe that changed the arithmetic would fail them), and the
-    /// structural half is this pin on the source: those four buffers must be
-    /// `Zeroizing`, and a bare `[u32; 80]`/`[u8; 64]` must not come back.
-    #[test]
-    fn cs3_the_seed_lives_only_in_zeroizing_working_buffers() {
-        const SOURCE: &str = include_str!("totp.rs");
-        // The fragments are assembled at run time so this test's own text cannot
-        // satisfy (or trip) the scan.
-        let wrapped = ["let mut ", "Zeroizing::new(["];
-        for needed in [
-            ["inner_key = ", "Zeroizing::new([0u8; 64]);"],
-            ["outer_key = ", "Zeroizing::new([0u8; 64]);"],
-            ["state: Zeroizing<[u32; 5]> = ", "Zeroizing::new(["],
-            ["tail = ", "Zeroizing::new([0u8; 64]);"],
-            ["digest = ", "Zeroizing::new([0u8; 20]);"],
-            ["w = ", "Zeroizing::new([0u32; 80]);"],
-        ] {
-            let needle = format!("{}{}{}", wrapped[0], needed[0], needed[1]);
-            assert!(
-                SOURCE.contains(&needle),
-                "the SHA-1/HMAC working buffer must stay wiped: {needle}"
-            );
-        }
-        // The three R1 L-03-era shapes: none of them may come back.
-        for forbidden in [
-            ["let mut w", " = [0u32;"],
-            ["let mut state", ": [u32; 5] = ["],
-            ["let mut inner_key", " = [0u8; 64];"],
-        ] {
-            let needle = format!("{}{}", forbidden[0], forbidden[1]);
-            assert!(
-                !SOURCE.contains(&needle),
-                "a bare stack buffer would survive the call: {needle}"
-            );
-        }
-
-        // …and the zeroization changes no arithmetic: RFC 6238's t = 59 row, the
-        // RFC 2202 "Hi There" HMAC and the FIPS vector for "abc" stay byte-exact.
-        assert_eq!(totp_at(RFC_SECRET, 59, 6), Some(287_082));
-        assert_eq!(
-            hex(&hmac_sha1(&[0x0b; 20], b"Hi There")),
-            "b617318655057264e28bc0b6fb378c8ef146be00"
-        );
-        assert_eq!(
-            hex(&sha1(b"abc")),
-            "a9993e364706816aba3e25717850c26c9cd0d89d"
-        );
+        assert_eq!(code_for_key(b"github", RFC_SECRET, 59).unwrap(), None);
     }
 
     #[test]
@@ -595,9 +883,16 @@ mod tests {
 
     #[test]
     fn unix_now_is_plausible() {
-        // Sanity only: the clock must be after 2020 and before 2100.
         let now = unix_now();
         assert!(now > 1_577_836_800, "now={now}");
         assert!(now < 4_102_444_800, "now={now}");
+    }
+
+    #[test]
+    fn base32_capacity_is_wiped_with_the_secret() {
+        let mut decoded = decode_base32(RFC_SECRET_B32).unwrap();
+        assert_eq!(decoded.as_slice(), RFC_SECRET);
+        decoded.zeroize();
+        assert!(decoded.iter().all(|byte| *byte == 0));
     }
 }

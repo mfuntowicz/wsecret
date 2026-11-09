@@ -127,7 +127,7 @@ pub fn live_blocks() -> usize {
 
 /// SHA-1 of the text (the store format's own hash; no new crypto).
 pub fn fingerprint(text: &[u8]) -> [u8; 20] {
-    wsecret_core::totp::sha1(text)
+    wsecret_core::sha1::digest(text)
 }
 
 /// Constant-time comparison of two fingerprints.

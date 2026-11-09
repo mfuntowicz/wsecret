@@ -594,8 +594,8 @@ mod tests {
     #[test]
     fn a_sealed_key_with_the_right_master_but_a_different_opslimit_does_not_match() {
         // The opslimit is part of the binding because a hostile header can change
-        // it (SECURITY-R1 H-01): a blob sealed for opslimit 100 must not unlock a
-        // store whose header now says 10 000.
+        // it (SECURITY-R1 H-01): a blob sealed for opslimit 10 000 must not unlock
+        // a store whose header now says 100 000.
         let (dir, store, key) = temp_store("opslimit", b"passphrase");
         let sealed = Sealed::new(store.header(), &key);
         let other_header = Header::new(*store.header().master(), store.header().opslimit() + 1);

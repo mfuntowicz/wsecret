@@ -1,10 +1,11 @@
 //! `wsecret-core` — the portable heart of the `wsecret` secret store.
 //!
 //! It is byte-compatible with [`angt/secret`](https://github.com/angt/secret)
-//! 0.19: one 512-byte-block file, an encrypted key name inside each block, a
+//! 0.21: one 512-byte-block file, an encrypted key name inside each block, a
 //! deterministic store key from a passphrase, deterministic derived passwords and
 //! native TOTP. It knows nothing about Windows UI, SSH agents or terminals, and
-//! depends on nothing but [`hydrogen_sys`] (the vendored libhydrogen) and `std`.
+//! depends on nothing but [`hydrogen_sys`] (vendored libhydrogen and upstream
+//! shared primitives) and `std`.
 //!
 //! ```
 //! # fn main() -> wsecret_core::Result<()> {
@@ -35,7 +36,8 @@
 //! | [`key`] | store-key derivation, passphrase confirmation, the `pass` chain |
 //! | [`password`] | the printable mapping (including the `< 25` quirk) |
 //! | [`store`] | the file: header, scan, append, slot reuse, byte-range locking |
-//! | [`totp`] | hand-rolled SHA-1 / HMAC-SHA1 / RFC 6238 and base32 |
+//! | [`totp`] | upstream raw/base32 six-digit TOTP |
+//! | [`sha1`] | general SHA-1 for clipboard change fingerprints |
 //! | [`zeroize`] | `Zeroizing<T>`, wiped with `hydro_memzero` on drop |
 //! | [`error`] | one typed error that never leaks key material |
 //!
@@ -88,6 +90,7 @@ pub mod format;
 pub mod key;
 pub mod name;
 pub mod password;
+pub mod sha1;
 pub mod store;
 mod sys;
 pub mod totp;

@@ -380,7 +380,7 @@ fn usage_errors_exit_255_with_upstream_wording() {
     assert_eq!(bad_opslimit.status.code(), Some(255));
     assert_eq!(
         stderr(&bad_opslimit),
-        "Option opslimit must be a number greater than or equal to 100\n"
+        "Option opslimit must be a number greater than or equal to 10000\n"
     );
     assert_eq!(size(&store), 0, "a rejected init creates nothing");
 }
@@ -520,15 +520,14 @@ fn r2_1_a_large_upstream_opslimit_is_accepted_and_warned_about() {
 
     // …and `init` under a ceiling refuses too, creating nothing.
     let other = dir.file("other");
-    let refused = run(&other, &["--max-opslimit", "1000", "init", "1001"], b"");
+    let refused = run(&other, &["--max-opslimit", "1000", "init", "10001"], b"");
     assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
     assert_eq!(size(&other), 0);
 }
 
-/// REVIEW-R2 R2-2: `show` on a TOTP-named key with an unprintable secret prints
-/// nothing at all — it must never fall back to the raw secret.
+/// Upstream 0.21 rejects an invalid TOTP secret and never falls back to the raw bytes.
 #[test]
-fn r2_2_show_of_an_unprintable_totp_secret_prints_nothing() {
+fn show_of_an_unprintable_totp_secret_fails() {
     let dir = TestDir::new("totp-unprintable");
     let store = dir.file("store");
     assert_eq!(run(&store, &["init"], b"").status.code(), Some(0));
@@ -541,12 +540,9 @@ fn r2_2_show_of_an_unprintable_totp_secret_prints_nothing() {
     assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
 
     let show = run(&store, &["show", "mytotp"], b"pw\n");
-    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
-    assert_eq!(
-        stdout(&show),
-        "",
-        "upstream prints nothing (s_totp returns)"
-    );
+    assert_eq!(show.status.code(), Some(1), "{}", stderr(&show));
+    assert_eq!(stdout(&show), "", "no raw secret may leak");
+    assert_fatal(&show, "Invalid secret");
 
     // `dump` is not TOTP-aware and still prints the raw bytes.
     let dump = run(&store, &["dump", "mytotp"], b"pw\n");

@@ -41,7 +41,7 @@
 //!
 //! `argz` errors keep upstream's wording and go to stderr (`Option x is
 //! unknown`, `Option x is not compatible with y`, `Option opslimit must be a
-//! number greater than or equal to 100`, …). The `Fatal: ` format is documented
+//! number greater than or equal to 10000`, …). The `Fatal: ` format is documented
 //! in [`error`].
 //!
 //! # Parity notes
@@ -875,7 +875,7 @@ mod tests {
         assert_eq!(harness.size(), BLOCK as u64);
         let raw = std::fs::read(&harness.store).unwrap();
         assert_eq!(raw[0], 0, "version");
-        assert_eq!(&raw[33..41], &10_000u64.to_le_bytes(), "default opslimit");
+        assert_eq!(&raw[33..41], &100_000u64.to_le_bytes(), "default opslimit");
         assert!(harness.stdout().is_empty());
     }
 
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(harness.run(&["init", "99"]), 255);
         assert_eq!(
             harness.stderr(),
-            "Option opslimit must be a number greater than or equal to 100\n"
+            "Option opslimit must be a number greater than or equal to 10000\n"
         );
         assert_eq!(harness.size(), 0);
 
@@ -905,7 +905,7 @@ mod tests {
     }
 
     /// REVIEW-R2 R2-1 (revision of deviation D13): upstream's `argz_ull opslimit`
-    /// has `.min = 100` and **no** `.max`, so `secret init opslimit 50000000`
+    /// has `.min = 10000` and **no** `.max`, so `secret init opslimit 50000000`
     /// creates a legitimate store. `init` must accept it here too (and warn); only
     /// the opt-in ceiling may refuse.
     #[test]
@@ -956,8 +956,8 @@ mod tests {
 
         // With a ceiling, `init` refuses and writes nothing.
         let mut harness = Harness::new("max-opslimit-refuse");
-        harness.max_opslimit(Some(1000));
-        assert_eq!(harness.run(&["init", "1001"]), 1);
+        harness.max_opslimit(Some(10_000));
+        assert_eq!(harness.run(&["init", "10001"]), 1);
         assert!(
             harness
                 .stderr()
@@ -966,7 +966,7 @@ mod tests {
             harness.stderr()
         );
         assert_eq!(harness.size(), 0, "nothing may be created");
-        assert_eq!(harness.run(&["init", "1000"]), 0, "{}", harness.stderr());
+        assert_eq!(harness.run(&["init", "10000"]), 0, "{}", harness.stderr());
 
         // Opening a store above the ceiling is refused before any prompt.
         let mut harness = Harness::new("max-opslimit-open");
@@ -1002,14 +1002,14 @@ mod tests {
         assert_eq!(harness.run(&["set", "mytotp"]), 0, "{}", harness.stderr());
 
         harness.answer("pw");
-        assert_eq!(harness.run(&["show", "mytotp"]), 0);
+        assert_eq!(harness.run(&["show", "mytotp"]), 1);
         assert_eq!(harness.stdout(), "", "upstream prints nothing at all");
 
-        // On a terminal it is still only the newline upstream writes.
+        // A fatal invalid-code result emits no secret bytes on a terminal either.
         harness.term.set_stdout_tty(true);
         harness.answer("pw");
-        assert_eq!(harness.run(&["show", "mytotp"]), 0);
-        assert_eq!(harness.stdout(), "\n");
+        assert_eq!(harness.run(&["show", "mytotp"]), 1);
+        assert_eq!(harness.stdout(), "");
 
         // `dump` is not TOTP-aware, so it still prints the raw secret.
         harness.term.set_stdout_tty(false);
@@ -1022,7 +1022,7 @@ mod tests {
         harness.stdin("=");
         assert_eq!(harness.run(&["set", "x/totp32"]), 0, "{}", harness.stderr());
         harness.answer("pw");
-        assert_eq!(harness.run(&["show", "x/totp32"]), 0);
+        assert_eq!(harness.run(&["show", "x/totp32"]), 1);
         assert_eq!(harness.stdout(), "");
 
         // A name that is not a TOTP name still prints the secret, as upstream does
@@ -1897,14 +1897,14 @@ DELETED:b
         assert_eq!(harness.run(&["list"]), 0, "{}", harness.stderr());
     }
 
-    /// SECURITY-R4 R4-05: a store whose header was patched to `opslimit 100`
+    /// SECURITY-R4 R4-05: a store whose header was patched to `opslimit 10000`
     /// succeeds with exit 0 and an empty list — so the *warning* is the only signal,
     /// and it must name the value.
     #[test]
     fn r4_05_a_patched_opslimit_is_named_on_stderr() {
         let mut harness = Harness::new("r4-05-patched");
         harness.init_and_set("b02/entry", "secret");
-        patch_opslimit(&harness.store, 100);
+        patch_opslimit(&harness.store, 10_000);
 
         harness.answer("pw");
         assert_eq!(harness.run(&["list"]), 0);
@@ -1914,9 +1914,9 @@ DELETED:b
         assert!(warning.contains("100"), "{warning}");
         assert!(warning.contains("tampered"), "{warning}");
 
-        // `init 100` is announced too (the work order's b03 case).
+        // `init 10000` is announced too (the work order's b03 case).
         let mut harness = Harness::new("r4-05-init-low");
-        assert_eq!(harness.run(&["init", "100"]), 0);
+        assert_eq!(harness.run(&["init", "10000"]), 0);
         let warning = harness.stderr();
         assert!(warning.contains("100"), "{warning}");
         assert!(warning.contains("below the default"), "{warning}");

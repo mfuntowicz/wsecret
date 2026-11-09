@@ -105,7 +105,7 @@ static INIT_TABLE: &[Command] = &[Command {
 
 /// What `wsecret version` prints.
 ///
-/// Upstream prints its own `MAJOR.MINOR` (`0.19`); wsecret reports the version of
+/// Upstream prints its own `MAJOR.MINOR` (`0.21`); wsecret reports the version of
 /// the build the user is running, which is what a bug report needs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -216,9 +216,9 @@ fn cmd_init(app: &mut App, argv: &[String]) -> Outcome {
         return Ok(i32::try_from(argc - index).unwrap_or(0));
     }
 
-    // REVIEW-R2 R2-1: upstream's `argz_ull opslimit` has no `.max`, so any value
-    // `>= 100` is a legitimate store and is created here too. Three things still
-    // happen: an explicit policy ceiling (`--max-opslimit`) refuses, the KDF time
+    // Upstream's `argz_ull opslimit` has no `.max`, so any value at or above
+    // `MIN_OPSLIMIT` is a legitimate store and is created here too. Three things
+    // still happen: an explicit policy ceiling (`--max-opslimit`) refuses, the KDF time
     // budget refuses a value that could never be unlocked inside it
     // (SECURITY-R4 R4-04), and any non-default value is announced on stderr
     // (SECURITY-R4 R4-05).
@@ -310,17 +310,10 @@ fn show_impl(app: &mut App, argv: &[String], dump: bool) -> Outcome {
     let entry = vault.get(app, Some(wanted.as_bytes()), false)?;
     if let Some(entry) = entry {
         let secret = entry.secret();
-        // Upstream `s_show` (REVIEW-R2 R2-2) is a three-way branch, and the middle
-        // case is *not* "print the secret":
-        //
-        //   if (!dump && strstr(name, "totp32")) s_totp32(secret, len);
-        //   else if (!dump && strstr(name, "totp")) s_totp(secret, len);
-        //   else s_write(1, secret, len);
-        //
-        // `s_totp`/`s_totp32` return *without printing* when the secret length is
-        // one upstream refuses (0, or > 64 after base32 decoding), so a TOTP name
-        // with an unprintable secret produces no output at all — never the raw
-        // secret. Only a name that is not a TOTP name prints the secret.
+        // Upstream 0.21 `s_show` calls s_totp()/s_totp32() for a selected name
+        // and raises `Fatal: Invalid secret` when they return a zeroed code.
+        // `code_for_key` preserves that error; only a non-TOTP name prints the
+        // stored bytes directly.
         let kind = if dump {
             None
         } else {

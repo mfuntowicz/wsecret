@@ -752,8 +752,8 @@ mod tests {
         );
         assert_eq!(options.policy().max_opslimit, Some(16_777_216));
         assert_eq!(
-            parse(&["--max-opslimit", "1000"]).unwrap().max_opslimit,
-            Some(1000)
+            parse(&["--max-opslimit", "10000"]).unwrap().max_opslimit,
+            Some(10_000)
         );
         // 0 means "no ceiling", which is what an interactive user may want.
         assert_eq!(parse(&["--max-opslimit", "0"]).unwrap().max_opslimit, None);

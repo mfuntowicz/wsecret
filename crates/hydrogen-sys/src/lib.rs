@@ -1,7 +1,10 @@
-//! Thin, reviewed bindings to the vendored [libhydrogen](https://libhydrogen.org/).
+//! Thin, reviewed bindings to vendored [libhydrogen](https://libhydrogen.org/)
+//! and [`angt/secret` 0.21](https://github.com/angt/secret/tree/bc582b032b4c3b9420968936f251ba4d89bd3403).
 //!
-//! This crate is deliberately tiny: it exposes exactly the primitives `wsecret`
-//! needs and nothing else. Everything above it is safe Rust.
+//! This crate exposes exactly the primitives `wsecret` needs. Everything above
+//! it is safe Rust. The upstream secret API's process-global state is adapted
+//! here under one mutex; derived keys and plaintext are copied out and upstream
+//! `s_lock()` wipes the C state before each call returns.
 //!
 //! # Why hand-written decls
 //! `libhydrogen-sys` requires bindgen (and therefore libclang) at build time.
@@ -36,6 +39,14 @@ pub const SECRETBOX_CONTEXTBYTES: usize = 8;
 pub const PWHASH_MASTERKEYBYTES: usize = 32;
 /// Password-hash context size in bytes.
 pub const PWHASH_CONTEXTBYTES: usize = 8;
+/// Meaningful bytes in an upstream store header.
+pub const SECRET_HEADER_USED: usize = 41;
+/// Size of an upstream store block.
+pub const SECRET_BLOCK_SIZE: usize = 512;
+/// Size of an upstream decrypted entry.
+pub const SECRET_ENTRY_PLAINTEXT: usize = SECRET_BLOCK_SIZE - SECRETBOX_HEADERBYTES;
+/// Minimum KDF iteration count accepted by upstream 0.21.
+pub const SECRET_MIN_OPSLIMIT: u64 = 10_000;
 
 extern "C" {
     /// `int hydro_init(void)` — `hydrogen.h:44`.
@@ -82,6 +93,24 @@ extern "C" {
     ) -> i32;
 }
 
+extern "C" {
+    fn wsecret_header(header: *const c_void) -> i32;
+    fn wsecret_unlock(header: *const c_void, pass: *mut c_void, len: usize, out: *mut u8) -> i32;
+    fn wsecret_decrypt(key: *const u8, block: *const c_void, out: *mut u8) -> i32;
+    fn wsecret_totp(value: *const u8, len: usize, counter: u64, out: *mut u8) -> i32;
+    fn wsecret_totp32(value: *const u8, len: usize, counter: u64, out: *mut u8) -> i32;
+}
+
+static SECRET_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn secret_state() -> std::sync::MutexGuard<'static, ()> {
+    // A panic cannot leave secret C state un-wiped: every adapter call invokes
+    // s_lock() before returning. Recovering the mutex avoids a second panic.
+    SECRET_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The raw declarations, exposed so `tests/signatures.rs` can check them.
 ///
 /// **Not an API.** Nothing outside this crate's own tests may call these: the safe
@@ -113,6 +142,112 @@ pub fn random_buf(out: &mut [u8]) {
 pub fn memzero(buf: &mut [u8]) {
     // SAFETY: valid exclusive borrow; libhydrogen uses a volatile write loop.
     unsafe { hydro_memzero(buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+}
+
+/// Validate a store header with upstream `s_header()`.
+///
+/// Returns upstream's status: 0 for success, 1 for an unknown version, 2 for an
+/// `opslimit` below [`SECRET_MIN_OPSLIMIT`], and -1 for a short Rust input.
+pub fn secret_header(header: &[u8]) -> i32 {
+    if header.len() < SECRET_HEADER_USED {
+        return -1;
+    }
+    let _guard = secret_state();
+    // SAFETY: the length check covers the 41 bytes s_header() copies. The mutex
+    // excludes every other user of upstream's static state.
+    unsafe { wsecret_header(header.as_ptr().cast::<c_void>()) }
+}
+
+/// Derive a store key with upstream `s_unlock()` and `s_lock()`.
+///
+/// Header validation is a separate [`secret_header`] call at the format boundary.
+/// Upstream wipes `passphrase`; the derived key is copied into `out` before the
+/// hidden C key is wiped. Returns upstream's password-hash status, or -1 for a
+/// short Rust header.
+pub fn secret_unlock(
+    header: &[u8],
+    passphrase: &mut [u8],
+    out: &mut [u8; SECRETBOX_KEYBYTES],
+) -> i32 {
+    if header.len() < SECRET_HEADER_USED {
+        memzero(out);
+        return -1;
+    }
+    let _guard = secret_state();
+    // SAFETY: all pointers are valid for their C sizes. `passphrase` is
+    // exclusively borrowed and upstream wipes it. The mutex protects `s`.
+    let rc = unsafe {
+        wsecret_unlock(
+            header.as_ptr().cast::<c_void>(),
+            passphrase.as_mut_ptr().cast::<c_void>(),
+            passphrase.len(),
+            out.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        memzero(out);
+    }
+    rc
+}
+
+/// Decrypt one 512-byte entry with upstream `s_decrypt()`.
+///
+/// The plaintext is copied out of upstream's reused static buffer, which is then
+/// wiped by `s_lock()`. Authentication failure also zeroes `out`.
+#[must_use]
+pub fn secret_decrypt_into(out: &mut [u8], block: &[u8], key: &[u8; SECRETBOX_KEYBYTES]) -> bool {
+    if block.len() != SECRET_BLOCK_SIZE || out.len() != SECRET_ENTRY_PLAINTEXT {
+        memzero(out);
+        return false;
+    }
+    let _guard = secret_state();
+    // SAFETY: lengths match the fixed upstream API, `key` is 32 bytes, and the
+    // mutex prevents another caller from replacing the installed key or buffer.
+    let rc = unsafe {
+        wsecret_decrypt(
+            key.as_ptr(),
+            block.as_ptr().cast::<c_void>(),
+            out.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        memzero(out);
+    }
+    rc == 0
+}
+
+fn totp_code(secret: &[u8], counter: u64, base32: bool) -> Option<u32> {
+    let mut code = [0u8; 6];
+    // SAFETY: `secret` is valid for `len` bytes and `code` has the six-byte
+    // output size declared by secret_api.h. These functions use no global state.
+    let rc = unsafe {
+        if base32 {
+            wsecret_totp32(secret.as_ptr(), secret.len(), counter, code.as_mut_ptr())
+        } else {
+            wsecret_totp(secret.as_ptr(), secret.len(), counter, code.as_mut_ptr())
+        }
+    };
+    if rc != 0 {
+        memzero(&mut code);
+        return None;
+    }
+    let value = code
+        .iter()
+        .fold(0u32, |value, digit| value * 10 + u32::from(digit - b'0'));
+    memzero(&mut code);
+    Some(value)
+}
+
+/// Generate a six-digit HOTP value with upstream `s_totp()`.
+#[must_use]
+pub fn secret_totp(secret: &[u8], counter: u64) -> Option<u32> {
+    totp_code(secret, counter, false)
+}
+
+/// Decode base32 and generate a six-digit HOTP value with upstream `s_totp32()`.
+#[must_use]
+pub fn secret_totp32(secret: &[u8], counter: u64) -> Option<u32> {
+    totp_code(secret, counter, true)
 }
 
 /// Constant-time comparison.

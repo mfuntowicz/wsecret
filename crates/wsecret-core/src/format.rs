@@ -4,7 +4,7 @@
 //! block 0 (plaintext header, 512 B):
 //!   [0]       version          = 0
 //!   [1..33]   master key       32 B random, PLAINTEXT (this is what makes the file shareable)
-//!   [33..41]  opslimit         u64 LE, default 10000 (init argument)
+//!   [33..41]  opslimit         u64 LE, default 100000 (init argument)
 //!   [41..512] zero
 //! block N (encrypted entry, 512 B):
 //!   [0..36]   secretbox header: 20 B SIV + 16 B MAC
@@ -69,26 +69,21 @@ pub const KEY_MAX: usize = 255;
 /// (upstream `S_PWDGENLEN`).
 pub const PWD_LEN: usize = 25;
 
-/// Default iteration count for `init` (upstream default argument).
-pub const DEFAULT_OPSLIMIT: u64 = 10_000;
+/// Default iteration count for `init` (upstream 0.21 default argument).
+pub const DEFAULT_OPSLIMIT: u64 = 100_000;
 
-/// Minimum iteration count accepted by `init` (upstream `argz_ull.min`).
+/// Minimum iteration count accepted by upstream 0.21 `s_header()`.
 ///
-/// This is exactly upstream's floor (`argz_ull opslimit.min = 100`), so no store
-/// upstream can create is refused here. There is deliberately **no** floor-free
-/// path: `0`/`1` would silently downgrade the KDF to microseconds per passphrase
-/// guess (SECURITY-R1 H-01).
-///
-/// Note the residual, which is parity-forced and cannot be fixed without breaking
-/// interop: because the floor is 100, an attacker who can swap the store file can
-/// still pick `opslimit = 100` (100× cheaper than the default 10 000). The floor
-/// blocks the *downgrade to nothing*, not every downgrade.
-pub const MIN_OPSLIMIT: u64 = 100;
+/// There is deliberately **no** floor-free path: `0`/`1` would silently
+/// downgrade the KDF to microseconds per passphrase guess (SECURITY-R1 H-01).
+/// The remaining parity-forced residual is that an attacker who can swap the
+/// store file can still choose this floor, ten times cheaper than the default.
+pub const MIN_OPSLIMIT: u64 = hydrogen_sys::SECRET_MIN_OPSLIMIT;
 
 /// Iteration count above which the KDF is slow enough to be worth a warning.
 ///
-/// ~2.8 s on the reference machine. Upstream accepts any `u64 >= 100` with no
-/// ceiling (`argz_ull` has no `.max`), so a store created by
+/// ~2.8 s on the reference machine. Upstream 0.21 accepts any `u64 >= 10000`
+/// with no ceiling (`argz_ull` has no `.max`), so a store created by
 /// `secret init opslimit 50000000` is legitimate and **must** open here
 /// (REVIEW-R2 R2-1). It is also the shared upstream denial of service, so a value
 /// above this threshold prints one warning instead of being refused.
@@ -107,8 +102,8 @@ pub const DEFAULT_MAX_OPSLIMIT: u64 = WARN_OPSLIMIT;
 /// reference machine: 152 ns.
 ///
 /// Measured with the shipped `wsecret.exe` on the ARM64 box the v1 acceptance
-/// numbers were taken on (1.52 ms per 10 000 iterations, i.e. the default store,
-/// and 7.6 s for `opslimit = 50 000 000`). The KDF is a plain iteration count with
+/// numbers were taken on (1.52 ms per 10 000 iterations, and 7.6 s for
+/// `opslimit = 50 000 000`). The KDF is a plain iteration count with
 /// no memory hardness, so the cost is linear and this constant is enough to turn an
 /// `opslimit` from an attacker-writable header into a wall-clock estimate.
 ///
@@ -120,7 +115,7 @@ pub const KDF_NANOS_PER_ITERATION: u64 = 152;
 /// human (the CLI and the app).
 ///
 /// 60 s is ~394 million iterations at [`KDF_NANOS_PER_ITERATION`]: far above every
-/// realistic store (the upstream default is 10 000, the documented big example is
+/// realistic store (the upstream default is 100 000, the documented big example is
 /// 50 000 000 = 7.6 s) and far below the ~584 years an `opslimit = 2^64-1` header
 /// asks for. The point is that the refusal happens *before* the derivation starts,
 /// so a hostile header costs a file read, not a hang.
@@ -166,10 +161,10 @@ pub fn check_kdf_budget(opslimit: u64, budget: Option<Duration>) -> Result<()> {
 }
 
 /// The one-line warning printed when a store's `opslimit` is **not** the upstream
-/// default of 10 000, or `None` when it is.
+/// default of 100 000, or `None` when it is.
 ///
-/// SECURITY-R4 R4-05: a header edit that turns `opslimit 10000` into `100` makes the
-/// correct passphrase decrypt nothing — an empty vault with exit 0 and no warning,
+/// SECURITY-R4 R4-05: a header edit that turns `opslimit 100000` into `10000`
+/// makes the correct passphrase decrypt nothing — an empty vault with exit 0 and no warning,
 /// which is exactly the confusion a tampered store (sync client, backup, malware)
 /// relies on. So *any* deviation from the default is now announced on stderr:
 ///
@@ -261,29 +256,21 @@ impl Header {
         if block.len() < BLOCK {
             return Err(Error::StoreTruncated);
         }
-        let version = block[HEADER_VERSION_OFFSET];
-        if version != VERSION {
-            return Err(Error::UnknownVersion(version));
+        match hydrogen_sys::secret_header(block) {
+            0 => {}
+            1 => return Err(Error::UnknownVersion(block[HEADER_VERSION_OFFSET])),
+            2 => return Err(Error::OpslimitTooSmall(MIN_OPSLIMIT)),
+            _ => return Err(Error::StoreTruncated),
         }
+        let version = block[HEADER_VERSION_OFFSET];
         let mut master = Zeroizing::new([0u8; MASTER_KEYBYTES]);
         master.copy_from_slice(&block[HEADER_MASTER_OFFSET..HEADER_OPSLIMIT_OFFSET]);
         let opslimit_bytes: [u8; OPSLIMIT_BYTES] = block[HEADER_OPSLIMIT_OFFSET..HEADER_USED]
             .try_into()
             .map_err(|_| Error::StoreTruncated)?;
         let opslimit = u64::from_le_bytes(opslimit_bytes);
-        // The header is attacker-writable (SECURITY-R1 H-01), so the *floor* is
-        // enforced here: `0`/`1` would turn the KDF into a microsecond-per-guess
-        // downgrade. The floor is exactly upstream's, so no upstream store is
-        // refused.
-        //
-        // There is deliberately **no ceiling**: upstream's `argz_ull opslimit` has
-        // no `.max`, so `secret init opslimit 50000000` produces a legitimate store
-        // that must open here (REVIEW-R2 R2-1). An unattended caller applies its
-        // own ceiling with [`Header::check_ceiling`]; an interactive one warns
-        // ([`opslimit_warning`]).
-        if opslimit < MIN_OPSLIMIT {
-            return Err(Error::OpslimitTooSmall(MIN_OPSLIMIT));
-        }
+        // Upstream enforces its floor but deliberately has no ceiling. Policy
+        // ceilings and wall-clock budgets remain caller decisions.
         Ok(Header {
             version,
             master,
@@ -386,8 +373,8 @@ mod tests {
         assert_eq!(HEADER_USED, 41);
         assert_eq!(PWHASH_KEYBYTES, MASTER_KEYBYTES);
         assert_eq!(PWHASH_KEYBYTES, hydrogen_sys::SECRETBOX_KEYBYTES);
-        assert_eq!(DEFAULT_OPSLIMIT, 10_000);
-        assert_eq!(MIN_OPSLIMIT, 100);
+        assert_eq!(DEFAULT_OPSLIMIT, 100_000);
+        assert_eq!(MIN_OPSLIMIT, 10_000);
         assert_eq!(WARN_OPSLIMIT, 16_777_216);
         assert_eq!(DEFAULT_MAX_OPSLIMIT, WARN_OPSLIMIT);
         const { assert!(DEFAULT_MAX_OPSLIMIT > DEFAULT_OPSLIMIT) };
@@ -432,10 +419,10 @@ mod tests {
 
     #[test]
     fn generated_header_has_a_random_master_and_the_right_opslimit() {
-        let a = Header::generate(100);
-        let b = Header::generate(100);
+        let a = Header::generate(MIN_OPSLIMIT);
+        let b = Header::generate(MIN_OPSLIMIT);
         assert_ne!(a.master(), b.master());
-        assert_eq!(a.opslimit(), 100);
+        assert_eq!(a.opslimit(), MIN_OPSLIMIT);
         assert!(a.master().iter().any(|&x| x != 0));
     }
 
@@ -463,7 +450,10 @@ mod tests {
         for tiny in [0u64, 1, 2, MIN_OPSLIMIT - 1] {
             block[HEADER_OPSLIMIT_OFFSET..HEADER_USED].copy_from_slice(&tiny.to_le_bytes());
             assert!(
-                matches!(Header::parse(&block), Err(Error::OpslimitTooSmall(100))),
+                matches!(
+                    Header::parse(&block),
+                    Err(Error::OpslimitTooSmall(MIN_OPSLIMIT))
+                ),
                 "opslimit {tiny} must be refused"
             );
         }
@@ -475,8 +465,8 @@ mod tests {
         }
     }
 
-    /// REVIEW-R2 R2-1: upstream's `argz_ull opslimit` has `.min = 100` and no
-    /// `.max`, so `secret init opslimit 50000000` creates a *legitimate* store.
+    /// Upstream 0.21's `argz_ull opslimit` has `.min = 10000` and no `.max`,
+    /// so `secret init opslimit 50000000` creates a *legitimate* store.
     /// The header parser must accept it (the validator is asserted here; a 5e7
     /// derivation is never run).
     #[test]
@@ -499,7 +489,7 @@ mod tests {
     /// upstream default says so, and the direction matters.
     ///
     /// R2-1 pinned "warn above 2^24, silent at or below it". R4-05 showed why that
-    /// is not enough: a header edit `10000 -> 100` makes the correct passphrase
+    /// is not enough: a header edit `100000 -> 10000` makes the correct passphrase
     /// decrypt nothing (an empty vault, exit 0, no warning), so *every* deviation
     /// from the default is now announced. The above-threshold wording is unchanged.
     #[test]
@@ -508,7 +498,7 @@ mod tests {
         assert!(opslimit_warning(DEFAULT_OPSLIMIT).is_none());
 
         // Below the default is the loud direction (cheaper offline guessing).
-        for low in [MIN_OPSLIMIT, 101, 9_999] {
+        for low in [MIN_OPSLIMIT, MIN_OPSLIMIT + 1, DEFAULT_OPSLIMIT - 1] {
             let warning = opslimit_warning(low).expect("below the default must warn");
             assert!(warning.starts_with("warning: "), "{warning}");
             assert!(warning.contains(&low.to_string()), "{warning}");
@@ -525,7 +515,7 @@ mod tests {
         // Between the default and the warning threshold: a quieter note.
         let note = opslimit_warning(DEFAULT_OPSLIMIT + 1).expect("still not the default");
         assert!(note.starts_with("note: "), "{note}");
-        assert!(note.contains("10001"), "{note}");
+        assert!(note.contains("100001"), "{note}");
 
         // The header carries the same answer, so callers do not re-derive it.
         let slow = Header::new(master_00_1f(), 50_000_000);
@@ -544,7 +534,7 @@ mod tests {
         assert_eq!(DEFAULT_KDF_BUDGET, Duration::from_secs(60));
         assert_eq!(
             estimated_kdf_time(DEFAULT_OPSLIMIT),
-            Duration::from_micros(1_520)
+            Duration::from_micros(15_200)
         );
         assert_eq!(estimated_kdf_time(50_000_000), Duration::from_millis(7_600));
         // 2^64-1 iterations: ~584 years, not a wrapped small number.

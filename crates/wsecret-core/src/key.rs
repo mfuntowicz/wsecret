@@ -49,15 +49,13 @@ impl StoreKey {
     /// accepts any `opslimit`/length), so this is infallible.
     pub fn derive(header: &Header, passphrase: &[u8]) -> Self {
         crate::init();
+        let header = header.to_block();
+        // Upstream s_unlock() takes a mutable passphrase and wipes it. Keep the
+        // caller's bytes immutable by giving it its own zeroizing copy.
+        let mut passphrase = Zeroizing::new(passphrase.to_vec());
         let mut out = Zeroizing::new([0u8; PWHASH_KEYBYTES]);
-        let derived = Zeroizing::new(hydrogen_sys::pwhash_deterministic(
-            PWHASH_KEYBYTES,
-            passphrase,
-            &format::CTX_MASTER,
-            header.master(),
-            header.opslimit(),
-        ));
-        out.copy_from_slice(&derived);
+        let rc = hydrogen_sys::secret_unlock(&header[..], &mut passphrase[..], &mut out);
+        assert_eq!(rc, 0, "upstream secret_unlock failed");
         StoreKey::wrap(out)
     }
 }
@@ -199,7 +197,7 @@ mod tests {
     #[test]
     fn derive_pass_is_deterministic_and_order_sensitive() {
         let store = StoreKey::derive(&header_00_1f(), b"pass");
-        let ops = 100;
+        let ops = 10_000;
         let a = derive_pass(&store, &[b"a", b"b"], ops).unwrap();
         let b = derive_pass(&store, &[b"a", b"b"], ops).unwrap();
         let c = derive_pass(&store, &[b"b", b"a"], ops).unwrap();
@@ -213,19 +211,19 @@ mod tests {
     fn derive_pass_requires_valid_arguments() {
         let store = StoreKey::derive(&header_00_1f(), b"pass");
         assert!(matches!(
-            derive_pass(&store, &[], 100),
+            derive_pass(&store, &[], 10_000),
             Err(Error::NoPassArgs)
         ));
         assert!(matches!(
-            derive_pass(&store, &[b"two words"], 100),
+            derive_pass(&store, &[b"two words"], 10_000),
             Err(Error::KeySpecialChars)
         ));
         assert!(matches!(
-            derive_pass(&store, &[b""], 100),
+            derive_pass(&store, &[b""], 10_000),
             Err(Error::EmptyKey)
         ));
         assert!(matches!(
-            derive_pass(&store, &[&[b'k'; 256]], 100),
+            derive_pass(&store, &[&[b'k'; 256]], 10_000),
             Err(Error::KeyTooLong)
         ));
     }

@@ -158,10 +158,10 @@ mod tests {
 
     #[test]
     fn derived_password_is_deterministic() {
-        let sk = store_key(100);
-        let a = derive_password(&sk, &[b"me5@domain.com"], 100).unwrap();
-        let b = derive_password(&sk, &[b"me5@domain.com"], 100).unwrap();
-        let c = derive_password(&sk, &[b"me5@domain.com", b"2020"], 100).unwrap();
+        let sk = store_key(10_000);
+        let a = derive_password(&sk, &[b"me5@domain.com"], 10_000).unwrap();
+        let b = derive_password(&sk, &[b"me5@domain.com"], 10_000).unwrap();
+        let c = derive_password(&sk, &[b"me5@domain.com", b"2020"], 10_000).unwrap();
         assert_eq!(&*a, &*b);
         assert_ne!(&*a, &*c);
         assert!(!a.is_empty() && a.len() <= PWD_LEN);
@@ -240,8 +240,8 @@ mod tests {
 
     #[test]
     fn derive_password_rejects_bad_arguments() {
-        let sk = store_key(100);
-        assert!(derive_password(&sk, &[], 100).is_err());
-        assert!(derive_password(&sk, &[b"has space"], 100).is_err());
+        let sk = store_key(10_000);
+        assert!(derive_password(&sk, &[], 10_000).is_err());
+        assert!(derive_password(&sk, &[b"has space"], 10_000).is_err());
     }
 }

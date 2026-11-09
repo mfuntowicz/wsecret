@@ -627,13 +627,8 @@ impl Store {
             if read < BLOCK {
                 break;
             }
-            let decrypted = hydrogen_sys::secretbox_decrypt_into(
-                &mut plain[..],
-                &block[..],
-                format::SECRETBOX_MSG_ID,
-                &format::CTX_SECRET,
-                key.as_bytes(),
-            );
+            let decrypted =
+                hydrogen_sys::secret_decrypt_into(&mut plain[..], &block[..], key.as_bytes());
             if decrypted {
                 let entry = EntryRef::decode(&plain[..]).ok();
                 if !visit(offset, entry) {
@@ -982,15 +977,15 @@ mod tests {
         let path = dir.file("store");
         assert!(matches!(
             Store::create(&path, 99),
-            Err(Error::OpslimitTooSmall(100))
+            Err(Error::OpslimitTooSmall(format::MIN_OPSLIMIT))
         ));
         assert!(!path.exists(), "nothing may be created on a rejected init");
-        assert!(Store::create(&path, 100).is_ok());
+        assert!(Store::create(&path, format::MIN_OPSLIMIT).is_ok());
     }
 
-    /// SECURITY-R1 H-01 / REVIEW-R2 R2-1, write side: `init` has upstream's floor
-    /// and **no** ceiling, so every `secret init opslimit N` with `N >= 100`
-    /// produces a store here too. The validator is asserted; no huge KDF is run.
+    /// Write side: `init` has upstream 0.21's floor and **no** ceiling, so every
+    /// `secret init opslimit N` with `N >= 10000` produces a store here too.
+    /// The validator is asserted; no huge KDF is run.
     #[test]
     fn r2_1_create_accepts_every_upstream_legal_opslimit() {
         let dir = TestDir::new("create-opslimit-max");
@@ -1071,7 +1066,7 @@ mod tests {
         let path = dir.file("ok");
         let block = Header::new(master_00_1f(), format::DEFAULT_OPSLIMIT).to_block();
         std::fs::write(&path, &block[..]).unwrap();
-        assert_eq!(Store::open(&path).unwrap().opslimit(), 10_000);
+        assert_eq!(Store::open(&path).unwrap().opslimit(), 100_000);
 
         // REVIEW-R2 R2-1: an upstream store above the *warn* threshold opens with
         // no ceiling at all — the parity case this finding is about.
