@@ -145,6 +145,14 @@ pub enum Error {
     /// The per-use gate could not be proven; enrolment/unlock refused
     /// (owner decision 5 — no consent-only mode).
     Gate(&'static str),
+    /// Reading the current user's SID failed; contains only a Windows error
+    /// code, never the SID or any key material.
+    Sid {
+        /// Which Win32 operation failed.
+        what: &'static str,
+        /// The raw `GetLastError` value.
+        status: i32,
+    },
     /// A `wsecret-core` failure while checking the unwrapped key.
     Core(wsecret_core::Error),
 }
@@ -173,6 +181,9 @@ impl fmt::Display for Error {
             ),
             Error::Gate(reason) => {
                 write!(f, "no per-use Windows Hello gesture is proven: {reason}")
+            }
+            Error::Sid { what, status } => {
+                write!(f, "{what} failed (Windows error {status:#010x})")
             }
             Error::Core(error) => write!(f, "secret store: {error}"),
         }
@@ -509,11 +520,17 @@ pub fn gate_proven(state: &GateState) -> Result<()> {
     }
 }
 
-/// The key name `wsecret//<id>`, `<id>` = 32 hex of SHA-256(master key)
-/// (`WINDOWS-HELLO-PLAN.md` §2). One store, one credential.
-pub fn key_name(master: &[u8; 32]) -> String {
+/// The current user's Passport key name `<SID>//wsecret//<id>`, where `<id>`
+/// is 32 hex of SHA-256(master key). The SID qualification is required by the
+/// Passport KSP; omitting it fails with `ERROR_INVALID_SID` (0x80070539).
+pub fn key_name(master: &[u8; 32]) -> Result<String> {
+    let sid = platform::current_user_sid()?;
+    Ok(key_name_for_sid(&sid, master))
+}
+
+fn key_name_for_sid(sid: &str, master: &[u8; 32]) -> String {
     let digest = sha256(master);
-    let mut name = String::from(KEY_NAME_PREFIX);
+    let mut name = format!("{sid}//{KEY_NAME_PREFIX}");
     for byte in &digest[..16] {
         name.push_str(&format!("{byte:02x}"));
     }
@@ -551,7 +568,7 @@ pub fn enrol(
     gate: &GateCheck,
 ) -> Result<Enrolment> {
     let header = store.header();
-    let name = key_name(header.master());
+    let name = key_name(header.master())?;
     let provider = platform::open_provider(provider_name)?;
     let key = platform::create_key(&provider, ALG_RSA, &name, true)?;
     let outcome = enrol_with_key(&key, header, store_key, gate);
@@ -624,7 +641,7 @@ pub fn unlock(
     if !parsed.matches(header) {
         return Err(Error::WrongStore);
     }
-    let name = key_name(header.master());
+    let name = key_name(header.master())?;
     let provider = platform::open_provider(provider_name)?;
     let key = platform::open_key(&provider, &name)?;
     // Anti-substitution before the prompt (WINDOWS-HELLO-API.md §2.B.2): the
@@ -676,7 +693,15 @@ pub fn status(provider_name: &str, header: &Header, blob: Option<&[u8]>) -> Stat
             Err(_) => BlobStatus::Unusable("unusable"),
         },
     };
-    let name = key_name(header.master());
+    let name = match key_name(header.master()) {
+        Ok(name) => name,
+        Err(_) => {
+            return Status {
+                blob: blob_status,
+                key: KeyStatus::Unavailable,
+            };
+        }
+    };
     let key_status = match platform::open_provider(provider_name) {
         Err(_) => KeyStatus::Unavailable,
         Ok(provider) => match platform::open_key(&provider, &name) {
@@ -703,7 +728,7 @@ pub fn status(provider_name: &str, header: &Header, blob: Option<&[u8]>) -> Stat
 /// A missing key and an undeletable one (`ERROR_INVALID_STATE`) both report
 /// "gone"; only a real KSP failure is an error.
 pub fn remove(provider_name: &str, header: &Header) -> Result<Removed> {
-    let name = key_name(header.master());
+    let name = key_name(header.master())?;
     let provider = platform::open_provider(provider_name)?;
     let key = match platform::open_key(&provider, &name) {
         Ok(key) => key,
@@ -882,6 +907,13 @@ mod platform {
         description: *const u16,
     }
 
+    /// `SID_AND_ATTRIBUTES`; `TokenUser` starts with this structure.
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *const c_void,
+        _attributes: u32,
+    }
+
     // SAFETY: every declaration matches the Windows SDK's `ncrypt.h` prototype
     // (`extern "system"` = stdcall), handles are opaque pointer-sized values the
     // wrappers below acquire from the same API, and every call site upholds the
@@ -958,6 +990,23 @@ mod platform {
             written: *mut u32,
             flags: u32,
         ) -> Status;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetTokenInformation(
+            token: Handle,
+            class: u32,
+            information: *mut c_void,
+            length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
     /// An owned provider handle.
@@ -1043,6 +1092,72 @@ mod platform {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    fn sid_error(what: &'static str) -> Error {
+        let status = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        Error::Sid { what, status }
+    }
+
+    /// String form of the current process token's user SID. The Passport KSP
+    /// requires persisted key names to be qualified by this SID.
+    pub fn current_user_sid() -> Result<String> {
+        const TOKEN_USER: u32 = 1;
+        const ERROR_INVALID_DATA: i32 = 13;
+        // GetCurrentProcessToken() is the documented pseudo-handle (HANDLE)-4;
+        // unlike a real token handle it must not be closed.
+        let token = usize::MAX.wrapping_sub(3) as Handle;
+        let mut needed = 0u32;
+        // SAFETY: the pseudo-handle identifies this process token; a null buffer
+        // with length zero is the documented size query and `needed` is valid.
+        let _ = unsafe { GetTokenInformation(token, TOKEN_USER, ptr::null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            return Err(sid_error("sizing the current user SID"));
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut storage = vec![0usize; words];
+        // SAFETY: `storage` is aligned and holds at least `needed` bytes; the
+        // pseudo-handle and out-parameter remain valid for this call.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER,
+                storage.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(sid_error("reading the current user SID"));
+        }
+        // SAFETY: a successful TokenUser query returns SID_AND_ATTRIBUTES first;
+        // `storage` provides the required alignment and lifetime.
+        let user = unsafe { &*(storage.as_ptr() as *const SidAndAttributes) };
+        let mut wide = ptr::null_mut();
+        // SAFETY: `user.sid` belongs to the live token-information buffer and
+        // `wide` is a valid out-parameter owned by LocalFree on success.
+        let ok = unsafe { ConvertSidToStringSidW(user.sid, &mut wide) };
+        if ok == 0 {
+            return Err(sid_error("formatting the current user SID"));
+        }
+        // SAFETY: ConvertSidToStringSidW returns a NUL-terminated UTF-16 string;
+        // scan only that allocation, then copy it before releasing it.
+        let mut length = 0usize;
+        unsafe {
+            while *wide.add(length) != 0 {
+                length += 1;
+            }
+        }
+        let units = unsafe { std::slice::from_raw_parts(wide, length) };
+        let converted = String::from_utf16(units);
+        // SAFETY: `wide` was returned by ConvertSidToStringSidW and is released
+        // exactly once after the Rust copy has been attempted.
+        let _ = unsafe { LocalFree(wide.cast()) };
+        let sid = converted.map_err(|_| Error::Sid {
+            what: "encoding the current user SID",
+            status: ERROR_INVALID_DATA,
+        })?;
+        Ok(sid)
     }
 
     pub fn open_provider(name: &str) -> Result<Provider> {
@@ -1402,6 +1517,10 @@ mod platform {
     pub struct Provider;
     pub struct Key;
 
+    pub fn current_user_sid() -> Result<String> {
+        Err(Error::Unsupported("Windows Hello key wrapping"))
+    }
+
     pub fn open_provider(_name: &str) -> Result<Provider> {
         Err(Error::Unsupported("Windows Hello key wrapping"))
     }
@@ -1467,7 +1586,7 @@ mod tests {
     use super::*;
 
     fn header() -> Header {
-        Header::new([0x5au8; 32], 100)
+        Header::new([0x5au8; 32], 10_000)
     }
 
     fn fingerprint(fill: u8) -> [u8; 32] {
@@ -1503,7 +1622,7 @@ mod tests {
         assert_eq!(bytes[8], HELLO_VERSION);
         assert_eq!(bytes[9], 0, "PKCS#1 is tag 0");
         assert_eq!(&bytes[10..42], &[0x5au8; 32]);
-        assert_eq!(&bytes[42..50], &100u64.to_le_bytes());
+        assert_eq!(&bytes[42..50], &10_000u64.to_le_bytes());
         assert_eq!(&bytes[50..82], &fingerprint(0xab));
         assert_eq!(&bytes[82..86], &256u32.to_le_bytes());
         assert_eq!(&bytes[86..], &[7u8; 256][..]);
@@ -1551,20 +1670,28 @@ mod tests {
     fn the_blob_binds_the_master_and_the_opslimit() {
         let decoded = Blob::decode(&blob().encode()).unwrap();
         assert!(decoded.matches(&header()));
-        assert!(!decoded.matches(&Header::new([0x00u8; 32], 100)));
-        assert!(!decoded.matches(&Header::new([0x5au8; 32], 101)));
+        assert!(!decoded.matches(&Header::new([0x00u8; 32], 10_000)));
+        assert!(!decoded.matches(&Header::new([0x5au8; 32], 10_001)));
     }
 
     #[test]
     fn the_key_name_is_derived_from_the_store_master() {
-        let name = key_name(&[0x5au8; 32]);
-        assert!(name.starts_with(KEY_NAME_PREFIX), "{name}");
-        assert_eq!(name.len(), KEY_NAME_PREFIX.len() + 32);
-        assert!(name[KEY_NAME_PREFIX.len()..]
-            .chars()
-            .all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(name, key_name(&[0x5au8; 32]), "deterministic");
-        assert_ne!(name, key_name(&[0x5bu8; 32]), "one store, one credential");
+        let sid = "S-1-5-21-1-2-3-1001";
+        let prefix = format!("{sid}//{KEY_NAME_PREFIX}");
+        let name = key_name_for_sid(sid, &[0x5au8; 32]);
+        assert!(name.starts_with(&prefix), "{name}");
+        assert_eq!(name.len(), prefix.len() + 32);
+        assert!(name[prefix.len()..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(name, key_name_for_sid(sid, &[0x5au8; 32]), "deterministic");
+        assert_ne!(
+            name,
+            key_name_for_sid(sid, &[0x5bu8; 32]),
+            "one store, one credential"
+        );
+        #[cfg(windows)]
+        assert!(key_name(&[0x5au8; 32])
+            .unwrap()
+            .ends_with(&name[prefix.len() - KEY_NAME_PREFIX.len()..]));
     }
 
     #[test]
@@ -1737,7 +1864,7 @@ mod tests {
             // `wsecret//<id>` with a *different* key (created **and finalized**
             // — an unfinalized create is discarded and would change nothing).
             let provider = platform::open_provider(MS_KEY_STORAGE_PROVIDER).unwrap();
-            let name = key_name(fx.store.header().master());
+            let name = key_name(fx.store.header().master()).unwrap();
             let replacement = platform::create_key(&provider, ALG_RSA, &name, true).unwrap();
             platform::set_dword(&replacement, PROP_LENGTH, 2048).unwrap();
             platform::finalize(&replacement).unwrap();
