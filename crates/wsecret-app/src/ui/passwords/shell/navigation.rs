@@ -1,7 +1,7 @@
 //! Navigation chrome. Counts are root-derived; this module never queries a store.
 
 use windows_reactor::{
-    Border, ChildrenControl, ContentControl, Grid, GridChildExt, GridLength, LayoutControl,
+    AutomationExt, Border, ComboBox, HorizontalAlignment, ChildrenControl, ContentControl, Grid, GridChildExt, GridLength, LayoutControl,
     ScrollBarVisibility, ScrollViewer, StackPanel, Thickness, VerticalAlignment, View, ViewContext,
 };
 
@@ -180,13 +180,21 @@ pub(crate) fn navigation(
     if let Some(label) = section_label(palette, "Vaults", compact) {
         rows.push(("vaults-label".to_string(), label));
     }
-    for choice in vault_choices {
-        rows.push((
-            format!("vault-{}", vault_choice_key(choice.key.as_ref())),
-            vault_choice_row(palette, shared, choice, compact, context),
-        ));
-    }
-
+    let keys: Vec<_> = vault_choices.iter().map(|choice| choice.key.clone()).collect();
+    let selected = keys.iter().position(|key| key.as_ref() == shared.active_vault.as_ref());
+    let selector = ComboBox::new()
+        .items_source(vault_choices.iter().map(|choice| choice.label.replace('_', " ")).collect::<Vec<_>>())
+        .selected_index(selected)
+        .height(tokens::CONTROL_HEIGHT)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .automation_name("Select vault")
+        .on_selection_changed(context.callback(move |index: Option<usize>| {
+            match index.and_then(|index| keys.get(index)) {
+                Some(key) => RootMsg::Shell(Msg::VaultSelected(key.clone())),
+                None => RootMsg::Shell(Msg::VaultSelected(None)),
+            }
+        }));
+    rows.push(("vault-selector".to_string(), selector.into()));
     if let Some(label) = section_label(palette, "Items", compact) {
         rows.push(("items-label".to_string(), label));
     }
