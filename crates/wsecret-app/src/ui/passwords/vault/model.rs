@@ -319,6 +319,11 @@ impl VaultModel {
         self.code_runtime.view(record)
     }
 
+    pub fn code_website(&self, record: RecordId) -> Option<&str> {
+        let container = self.code_index.entries.get(&record)?.container.as_ref()?;
+        self.group_website(container)
+    }
+
     pub fn code_panel(&self, shared: &SharedState) -> Option<CodeView> {
         let record = shared
             .selected_id

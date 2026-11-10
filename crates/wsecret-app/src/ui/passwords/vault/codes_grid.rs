@@ -10,6 +10,18 @@ pub fn codes_grid(model: &VaultModel, shared: &SharedState, palette: &Palette, w
         let id = item.id;
         let code = model.code_view(id);
         let label = code.as_ref().map(|code| code.label.as_str()).unwrap_or(&item.title);
+        let heading = Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .column_spacing(12.0)
+            .children((
+                Border::new().grid_column(0).content(
+                    super::view::website_icon(model.code_website(id).unwrap_or(""), palette),
+                ),
+                typography::body_strong(palette, super::view::display_name(label))
+                    .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .text_trimming(TextTrimming::CharacterEllipsis),
+            ));
         let (value, seconds, period, enabled) = match code.as_ref() {
             Some(code) => match &code.display {
                 CodeDisplay::Ready(snapshot) => (snapshot.code.as_bytes().chunks(3).map(|part| String::from_utf8_lossy(part)).collect::<Vec<_>>().join(" "), snapshot.remaining_seconds, code.period, true),
@@ -26,7 +38,7 @@ pub fn codes_grid(model: &VaultModel, shared: &SharedState, palette: &Palette, w
             .is_enabled(enabled).automation_name(format!("Copy code for {}", super::view::display_name(label)))
             .on_click(context.callback(move |()| app::Msg::Vault(Msg::CopyCode(id))))
             .content(controls::porcelain_panel(palette, StackPanel::new().spacing(16.0).children((
-                typography::body_strong(palette, super::view::display_name(label)).text_trimming(TextTrimming::CharacterEllipsis),
+                heading,
                 typography::detail_title(palette, value).font_size(32.0), progress,
                 typography::secondary(palette, if enabled { format!("{seconds}s · Click to copy") } else { "Code unavailable".to_string() }),
             ))));
