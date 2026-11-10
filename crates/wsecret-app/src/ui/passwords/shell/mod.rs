@@ -197,6 +197,10 @@ fn unlocked_workspace(
             ));
     }
 
+    if shared.filter == crate::ui::passwords::contracts::VaultFilter::Codes {
+        return Grid::new().columns([GridLength::Star(20.0), GridLength::Star(80.0)])
+            .children((placed(0, navigation), placed(1, vault_list)));
+    }
     match state.layout() {
         LayoutMode::Wide => Grid::new().columns(wide_vault_columns()).children((
             placed(0, navigation),

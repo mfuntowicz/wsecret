@@ -854,13 +854,13 @@ impl Component for PasswordsApp {
         let content = if self.shared.locked {
             ShellContent::new(View::empty(), View::empty(), View::empty(), locked)
         } else {
-            let list = vault::list_view(
+            let list = if self.shared.filter == super::contracts::VaultFilter::Codes { vault::codes_grid(&self.vault, &self.shared, &palette, self.shell.window_size().width * 0.8, context) } else { vault::list_view(
                 &self.vault,
                 &self.shared,
                 &palette,
                 self.native_selection_ready,
                 context,
-            );
+            ) };
             let detail = vault::detail_view(&self.vault, &self.shared, &palette, motion, context);
             let mapping_reviews = self.vault.mapping_reviews();
             let settings = supporting::settings_view(

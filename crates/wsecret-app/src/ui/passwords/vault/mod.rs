@@ -10,6 +10,8 @@
 //! [`VaultModel::save_draft`] so new items become selected coherently.
 
 mod detail;
+mod codes_grid;
+pub use codes_grid::codes_grid;
 mod list;
 mod model;
 mod store;

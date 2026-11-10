@@ -444,7 +444,7 @@ fn masked_container_payload(
     )
 }
 
-fn countdown_color(seconds: u64) -> windows_reactor::Color {
+pub(super) fn countdown_color(seconds: u64) -> windows_reactor::Color {
     use windows_reactor::Color;
     if seconds > 20 { Color::rgb(84, 200, 115) }
     else if seconds > 10 { Color::rgb(245, 172, 66) }
