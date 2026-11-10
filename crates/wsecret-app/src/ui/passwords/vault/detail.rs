@@ -677,9 +677,7 @@ fn entry_row(
     } else {
         item_type_label(item.item_type)
     };
-    let leading = if matches!(parts.leaf.to_ascii_lowercase().as_str(), "url" | "website") {
-        super::view::website_icon(&item.dummy_password, palette)
-    } else { View::empty() };
+    let leading = View::empty();
     let value = if !is_code && item.item_type.is_secret_value() && !item.dummy_password.is_empty() {
         if revealed || !masks_value(item) { item.dummy_password.as_str() } else { tokens::MASKED_VALUE }
     } else if !item.username.is_empty() { item.username.as_str() }

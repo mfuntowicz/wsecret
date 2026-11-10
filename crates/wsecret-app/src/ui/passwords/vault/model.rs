@@ -434,6 +434,15 @@ impl VaultModel {
         nodes
     }
 
+    pub fn group_website(&self, group: &NodeId) -> Option<&str> {
+        self.store.items().iter().find_map(|item| {
+            let leaf = super::view::title_parts(&item.title).leaf;
+            if !matches!(leaf.to_ascii_lowercase().as_str(), "url" | "website") { return None; }
+            let node = self.hierarchy.record_nodes.get(&item.id)?;
+            self.hierarchy.breadcrumbs(node).iter().any(|node| &node.id == group)
+                .then_some(item.dummy_password.as_str())
+        })
+    }
     pub fn current_container(&self, shared: &SharedState) -> Option<&HierarchyNode> {
         shared
             .container_path

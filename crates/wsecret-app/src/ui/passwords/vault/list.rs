@@ -113,7 +113,7 @@ pub fn list_view(
 
     let body = match status {
         ListStatus::Populated if showing_containers => {
-            populated_containers(shared, palette, &containers, searching, &view_key, context)
+            populated_containers(model, shared, palette, &containers, searching, &view_key, context)
         }
         ListStatus::Populated => populated_list(
             shared,
@@ -235,6 +235,7 @@ fn search_subtitle(container: &HierarchyNode, show_vault: bool) -> String {
 }
 
 fn container_list_row(
+    model: Option<&VaultModel>,
     shared: &SharedState,
     palette: &Palette,
     container: &HierarchyNode,
@@ -260,6 +261,8 @@ fn container_list_row(
         },
         &format!("{} {kind}", container.label),
     );
+    let leading = model.and_then(|model| model.group_website(&container.id))
+        .map(|url| super::view::website_icon(url, palette)).unwrap_or(leading);
     let content = StackPanel::new().spacing(tokens::SPACE_1).children((
         typography::body_strong(palette, display_name(&container.label))
             .text_trimming(TextTrimming::CharacterEllipsis)
@@ -293,6 +296,7 @@ fn container_list_row(
 }
 
 fn populated_containers(
+    model: &VaultModel,
     shared: &SharedState,
     palette: &Palette,
     containers: &[HierarchyNode],
@@ -302,7 +306,7 @@ fn populated_containers(
 ) -> View {
     let rows: Vec<KeyedView> = containers
         .iter()
-        .map(|container| container_list_row(shared, palette, container, searching, context))
+        .map(|container| container_list_row(Some(model), shared, palette, container, searching, context))
         .collect();
     let list = ListView::new()
         .automation_name(if searching {
@@ -330,7 +334,7 @@ fn populated_list(
 ) -> View {
     let mut rows: Vec<KeyedView> = containers
         .iter()
-        .map(|container| container_list_row(shared, palette, container, false, context))
+        .map(|container| container_list_row(None, shared, palette, container, false, context))
         .collect();
     rows.extend(visible.iter().map(|item| {
         let id = item.id;
