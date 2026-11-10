@@ -444,6 +444,13 @@ fn masked_container_payload(
     )
 }
 
+fn countdown_color(seconds: u64) -> windows_reactor::Color {
+    use windows_reactor::Color;
+    if seconds > 20 { Color::rgb(84, 200, 115) }
+    else if seconds > 10 { Color::rgb(245, 172, 66) }
+    else { Color::rgb(244, 92, 103) }
+}
+
 fn code_countdown(remaining_seconds: u64) -> String {
     match remaining_seconds {
         0 => "Refreshing now".to_string(),
@@ -482,9 +489,20 @@ fn code_panel(view: &CodeView, palette: &Palette, context: &mut ViewContext<Pass
     let mut children = vec![KeyedView::new("heading", heading)];
     match &view.display {
         CodeDisplay::Ready(snapshot) => {
+            let remaining = snapshot.remaining_seconds.min(view.period) as f64;
+            let elapsed = view.period.saturating_sub(snapshot.remaining_seconds) as f64;
+            children.push(KeyedView::new(
+                "progress",
+                Border::new().height(6.0).corner_radius(3.0).background(palette.divider)
+                    .automation_name(format!("{} seconds remaining", snapshot.remaining_seconds))
+                    .content(Grid::new()
+                        .columns([GridLength::Star(remaining.max(0.001)), GridLength::Star(elapsed.max(0.001))])
+                        .children((Border::new().grid_column(0).height(6.0).corner_radius(3.0)
+                            .background(countdown_color(snapshot.remaining_seconds)),))),
+            ));
             children.push(KeyedView::new(
                 "code",
-                typography::pane_heading(palette, &snapshot.code)
+                typography::detail_title(palette, snapshot.code.as_bytes().chunks(3).map(|part| String::from_utf8_lossy(part)).collect::<Vec<_>>().join(" ")).font_size(40.0)
                     .automation_name(format!("One-time code {}", snapshot.code))
                     .text_wrapping(TextWrapping::Wrap),
             ));
@@ -1496,6 +1514,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn countdown_thresholds_and_field_visibility() {
+        assert_eq!(countdown_color(21), windows_reactor::Color::rgb(84, 200, 115));
+        assert_eq!(countdown_color(20), countdown_color(11));
+        assert_eq!(countdown_color(10), countdown_color(0));
+        for name in ["username", "url", "email", "notes"] {
+            assert!(!masks_value(&VaultItem::draft(VaultItemType::Secret, format!("Account/{name}"))));
+        }
+        assert!(masks_value(&VaultItem::draft(VaultItemType::Secret, "Account/password")));
+    }
+    #[test]
     fn vault_labels_keep_virtual_and_named_default_distinct() {
         let choices = vec![
             VaultChoice {
@@ -1545,7 +1573,7 @@ mod tests {
 
     #[test]
     fn masked_row_subtitles_are_length_independent() {
-        let mut item = VaultItem::draft(VaultItemType::Secret, "Private/Token");
+        let mut item = VaultItem::draft(VaultItemType::Secret, "Private/password");
         item.username = "account".to_string();
         item.dummy_password = "x".to_string();
         let short = entry_subtitle(&item, false, false);

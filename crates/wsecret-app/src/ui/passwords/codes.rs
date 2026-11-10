@@ -240,6 +240,8 @@ pub enum CodeDisplay {
 /// All display data for one code panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeView {
+    /// Configured duration, used to scale the countdown bar.
+    pub period: u64,
     /// Stable original backend record ID.
     pub record: RecordId,
     /// Display label.
@@ -384,6 +386,10 @@ impl CodeRuntime {
             ),
         };
         Some(CodeView {
+            period: match &runtime.configuration {
+                CodeConfiguration::Valid(config) => config.parameters.period,
+                CodeConfiguration::Invalid(_) => 30,
+            },
             record: runtime.entry.record,
             label: runtime.entry.label.clone(),
             source_path: runtime.entry.source_path.clone(),
