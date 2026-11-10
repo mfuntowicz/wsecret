@@ -10,6 +10,32 @@ pub(crate) fn display_name(raw: &str) -> String {
     raw.replace('_', " ")
 }
 
+/// Request only the site's public icon: credentials, paths and queries never leave the app.
+pub(crate) fn favicon_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    let rest = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")).unwrap_or(value);
+    let host = rest.split(['/', '?', '#']).next()?;
+    if !host.contains('.') || host.starts_with('.') || host.ends_with('.')
+        || host.split('.').any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
+        || !host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')) {
+        return None;
+    }
+    Some(format!("https://{host}/favicon.ico"))
+}
+
+pub(crate) fn website_icon(value: &str, palette: &crate::ui::passwords::design::Palette) -> windows_reactor::View {
+    use windows_reactor::{Border, ChildrenControl, ContentControl, Grid, Image, LayoutControl, HorizontalAlignment, VerticalAlignment, Stretch};
+    let fallback = glyphs::icon(glyphs::WEBSITE, glyphs::GlyphSize::Tile);
+    let Some(url) = favicon_url(value) else { return fallback; };
+    let Ok(image) = Image::new().source(url) else { return fallback; };
+    Border::new().width(40.0).height(40.0).corner_radius(10.0)
+        .background(palette.icon_tile)
+        .content(Grid::new().children((fallback, image
+            .width(28.0).height(28.0).stretch(Some(Stretch::Uniform))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .on_failed(|| {}))))
+}
 pub(crate) fn filter_title(filter: VaultFilter) -> &'static str {
     match filter {
         VaultFilter::AllItems => "All items",
@@ -116,6 +142,14 @@ fn utc_timestamp_date(timestamp: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn icons_only_request_origin_and_never_url_credentials_or_parameters() {
+        assert_eq!(favicon_url("https://example.com/private?token=secret#fragment"), Some("https://example.com/favicon.ico".to_string()));
+        assert_eq!(favicon_url("example.com/login"), Some("https://example.com/favicon.ico".to_string()));
+        for value in ["https://user:password@example.com", "file:///secret", "javascript:alert(1)", "bad host.com", "https://example.com\\@other.com"] {
+            assert_eq!(favicon_url(value), None);
+        }
+    }
     #[test]
     fn footer_reflects_the_configured_timeout() {
         assert_eq!(
