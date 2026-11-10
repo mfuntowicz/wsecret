@@ -121,8 +121,8 @@ impl RealVaultStore {
             )?;
         }
         item.id = stable_id(&item.title);
-        wsecret_ops::preferences::write_string(FAVORITES_KEY, &favorite_key(session.path(), item.id), if item.is_favorite { "1" } else { "0" })
-            .map_err(|error| format!("Entry saved, but its favorite could not be saved: {error}"))?;
+        if item.is_favorite { wsecret_ops::preferences::write_string(FAVORITES_KEY, &favorite_key(session.path(), item.id), "1")
+            .map_err(|error| format!("Entry saved, but its favorite could not be saved: {error}"))?; }
         item.last_modified_at = now;
         item.last_modified_at_known = true;
         item.collection = collection_for_name(&item.title);
@@ -353,6 +353,25 @@ mod tests {
         directory.join("vault.secret")
     }
 
+    #[test]
+    fn favorites_survive_reopening_and_can_be_removed() {
+        let path = scratch();
+        let mut store = Store::create(&path, wsecret_core::format::DEFAULT_OPSLIMIT).expect("store");
+        let key = store.unlock(b"pw");
+        store.insert(&key, &Entry::new(b"Account/password", b"fixture").expect("entry")).expect("insert");
+        drop(store);
+        let mut opened = RealVaultStore::open(path.clone(), b"pw".to_vec()).expect("open");
+        let id = opened.items()[0].id;
+        opened.set_favorite(id, true).expect("persist favorite");
+        drop(opened);
+        let mut reopened = RealVaultStore::open(path.clone(), b"pw".to_vec()).expect("reopen");
+        assert!(reopened.items()[0].is_favorite);
+        reopened.set_favorite(id, false).expect("remove favorite");
+        drop(reopened);
+        assert!(!RealVaultStore::open(path.clone(), b"pw".to_vec()).expect("reload").items()[0].is_favorite);
+        wsecret_ops::preferences::delete_string(FAVORITES_KEY, &favorite_key(&path, id)).expect("clean preference");
+        std::fs::remove_file(path).expect("clean fixture");
+    }
     #[test]
     fn real_store_unlocks_adds_and_renames_without_losing_entries() {
         let path = scratch();
