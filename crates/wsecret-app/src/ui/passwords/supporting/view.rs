@@ -3,7 +3,7 @@
 
 use windows_reactor::{
     AcceleratorKey, AcceleratorModifiers, AutomationExt, Border, Button, Callback, CheckBox,
-    ChildrenControl, ComboBox, ContentControl, ContentDialogResult, CornerRadius, ElementRef, Grid,
+    ChildrenControl, Color, EncodedImage, Image, Stretch, ComboBox, ContentControl, ContentDialogResult, CornerRadius, ElementRef, Grid,
     GridChildExt, GridLength, HorizontalAlignment, HyperlinkButton, IntoPayloadCallback,
     KeyAccelerator, KeyAccelerators, LayoutControl, Orientation, PasswordBox, PasswordRevealMode,
     ProgressRing, ScrollBarVisibility, ScrollViewer, StackPanel, TextBox, TextWrapping, Thickness,
@@ -683,12 +683,12 @@ fn hello_unlock_action(
         .spacing(tokens::SPACE_1)
         .vertical_alignment(VerticalAlignment::Center)
         .children((
-            typography::action(palette, "Use Windows Hello"),
-            typography::metadata(palette, "Your device’s sign-in method"),
+            typography::action(palette, "Use Windows Hello").font_size(18.0).foreground(palette.accent),
+            typography::secondary(palette, "Your device’s sign-in method"),
         ));
     HyperlinkButton::new()
-        .min_height(tokens::CONTROL_HEIGHT)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .min_height(64.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
         .is_enabled(enabled)
         .automation_id("Use Windows Hello")
         .automation_name("Use Windows Hello")
@@ -720,6 +720,7 @@ fn hello_unlock_action(
 
 fn hello_unlock_divider(palette: &Palette) -> View {
     Grid::new()
+        .margin(Thickness::new(52.0, 4.0, 52.0, 4.0))
         .columns([GridLength::STAR, GridLength::Auto, GridLength::STAR])
         .column_spacing(tokens::SPACE_2)
         .children((
@@ -765,7 +766,26 @@ fn unlock_feedback(model: &SupportingModel, palette: &Palette) -> View {
     } else {
         View::empty()
     };
-    Border::new().min_height(tokens::SPACE_6).content(content)
+    content
+}
+
+fn unlock_keyboard_hint(palette: &Palette) -> View {
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .spacing(tokens::SPACE_3)
+        .margin(Thickness::new(0.0, 12.0, 0.0, 0.0))
+        .children((
+            Border::new()
+                .border_brush(palette.secondary_text)
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(4.0)
+                .padding(Thickness::new(8.0, 2.0, 8.0, 2.0))
+                .content(typography::secondary(palette, "Enter").foreground(palette.primary_text)),
+            typography::body(palette, "Press Enter to unlock")
+                .foreground(palette.secondary_text)
+                .vertical_alignment(VerticalAlignment::Center),
+        ))
 }
 
 /// Locked surface with no item, draft, or vault-navigation content. Real mode
@@ -780,12 +800,28 @@ pub fn lock_view(
     let mut children: Vec<View> = vec![
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
-            .content(controls::icon_tile(
-                palette,
-                controls::IconTileSize::List,
-                glyphs::LOCK,
-                "Locked vault",
-            )),
+            .width(80.0)
+            .height(80.0)
+            .background(palette.icon_tile)
+            .border_brush(palette.border)
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(20.0)
+            .automation_name("Locked vault")
+            .content(if palette.is_contrast_safe() {
+                glyphs::icon(glyphs::LOCK, glyphs::GlyphSize::Hero)
+            } else {
+                Image::new()
+                    .source_data(EncodedImage::from_static(include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"), "/../../assets/unlock-lock.png"
+                    ))))
+                    .stretch(Some(Stretch::Uniform))
+                    .width(40.0)
+                    .height(40.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .on_failed(|| {})
+                    .into()
+            }),
         typography::detail_title(palette, "Unlock your vault")
             .horizontal_alignment(HorizontalAlignment::Center)
             .into(),
@@ -798,6 +834,8 @@ pub fn lock_view(
         };
         children.push(
             typography::body(palette, description)
+                .font_size(18.0)
+                .foreground(palette.secondary_text)
                 .text_wrapping(TextWrapping::Wrap)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .into(),
@@ -834,7 +872,7 @@ pub fn lock_view(
                 .spacing(tokens::SPACE_2)
                 .children([
                     password,
-                    typography::metadata(palette, "Press Enter to unlock").into(),
+                    unlock_keyboard_hint(palette),
                     unlock_feedback(model, palette),
                 ]),
         );
@@ -870,20 +908,25 @@ pub fn lock_view(
     let card = Border::new()
         .width(tokens::UNLOCK_CARD_WIDTH)
         .horizontal_alignment(HorizontalAlignment::Center)
-        .background(palette.porcelain)
+        .vertical_alignment(VerticalAlignment::Center)
+        .background(if palette.theme == ThemePreference::Dark {
+            Color::argb(235, 44, 48, 57)
+        } else { palette.porcelain })
         .border_brush(palette.border)
         .border_thickness(Thickness::uniform(tokens::BORDER_WIDTH))
-        .corner_radius(CornerRadius::uniform(20.0))
-        .padding(Thickness::uniform(tokens::CARD_PADDING))
+        .corner_radius(CornerRadius::uniform(28.0))
+        .padding(Thickness::new(28.0, 32.0, 28.0, 24.0))
         .content(
-            motion_stack(motion, tokens::SPACE_4).keyed_children(children.into_iter().enumerate()),
+            motion_stack(motion, tokens::SPACE_5).keyed_children(children.into_iter().enumerate()),
         );
-    controls::content_surface(
-        palette,
-        StackPanel::new()
-            .orientation(Orientation::Vertical)
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children([card]),
-    )
+    let background: View = if palette.theme == ThemePreference::Dark && !palette.is_contrast_safe() {
+        Image::new()
+            .source_data(EncodedImage::from_static(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/unlock-background.png"))))
+            .stretch(Some(Stretch::Fill))
+            .on_failed(|| {})
+            .into()
+    } else {
+        Border::new().background(palette.list).into()
+    };
+    Grid::new().children([background, card])
 }

@@ -965,9 +965,11 @@ fn password_field_impl(
     trailing: Option<View>,
     on_password_changed: impl IntoPayloadCallback<String>,
 ) -> View {
+    // The unlock form has its own Enter accelerator and a roomier input well.
+    let is_unlock = accelerators.is_some();
     let input = PasswordBox::new()
         .margin(Thickness::uniform(0.0))
-        .height(tokens::CONTROL_HEIGHT)
+        .height(if is_unlock { 56.0 } else { tokens::CONTROL_HEIGHT })
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .password(value)
         .placeholder_text(placeholder)
