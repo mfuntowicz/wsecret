@@ -42,6 +42,11 @@ impl fmt::Debug for RealVaultStore {
     }
 }
 
+const FAVORITES_KEY: &str = r"Software\wsecret\Favorites";
+fn favorite_key(path: &std::path::Path, id: VaultItemId) -> String {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    format!("{:016x}-{id:016x}", stable_id(&path.to_string_lossy().to_lowercase()))
+}
 impl RealVaultStore {
     pub fn locked(path: PathBuf) -> Self {
         Self {
@@ -75,6 +80,11 @@ impl RealVaultStore {
             opened
                 .items
                 .push(Self::item_from_secret(&name, std::mem::take(&mut *display)));
+        }
+        for item in &mut opened.items {
+            item.is_favorite = wsecret_ops::preferences::read_string(
+                FAVORITES_KEY, &favorite_key(&opened.path, item.id)
+            ).map_err(|error| format!("Could not load favorites: {error}"))?.as_deref() == Some("1");
         }
         opened.session = Some(Arc::new(session));
         Ok(opened)
@@ -111,6 +121,8 @@ impl RealVaultStore {
             )?;
         }
         item.id = stable_id(&item.title);
+        wsecret_ops::preferences::write_string(FAVORITES_KEY, &favorite_key(session.path(), item.id), if item.is_favorite { "1" } else { "0" })
+            .map_err(|error| format!("Entry saved, but its favorite could not be saved: {error}"))?;
         item.last_modified_at = now;
         item.last_modified_at_known = true;
         item.collection = collection_for_name(&item.title);
@@ -221,6 +233,8 @@ impl VaultStore for RealVaultStore {
             .iter_mut()
             .find(|item| item.id == id)
             .ok_or(StoreError::NotFound(id))?;
+        wsecret_ops::preferences::write_string(FAVORITES_KEY, &favorite_key(&self.path, id), if value { "1" } else { "0" })
+            .map_err(|error| StoreError::Other(format!("Could not save favorite: {error}")))?;
         item.is_favorite = value;
         self.events.push(StoreEvent::FavoriteChanged {
             id,
