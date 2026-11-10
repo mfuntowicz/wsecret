@@ -619,7 +619,7 @@ fn entry_context(item: &VaultItem) -> String {
 fn masks_value(item: &VaultItem) -> bool {
     item.item_type == VaultItemType::Password || matches!(
         title_parts(&item.title).leaf.to_ascii_lowercase().as_str(),
-        "password" | "passphrase" | "passwd" | "pwd"
+        "password" | "passphrase" | "passwd" | "pwd" | "secret"
     )
 }
 
