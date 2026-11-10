@@ -598,8 +598,15 @@ fn entry_context(item: &VaultItem) -> String {
     }
 }
 
+fn masks_value(item: &VaultItem) -> bool {
+    item.item_type == VaultItemType::Password || matches!(
+        title_parts(&item.title).leaf.to_ascii_lowercase().as_str(),
+        "password" | "passphrase" | "passwd" | "pwd"
+    )
+}
+
 fn entry_has_revealable_value(item: &VaultItem, is_code: bool) -> bool {
-    !is_code && item.item_type.is_secret_value() && !item.dummy_password.is_empty()
+    !is_code && masks_value(item) && item.item_type.is_secret_value() && !item.dummy_password.is_empty()
 }
 
 fn entry_subtitle(item: &VaultItem, is_code: bool, revealed: bool) -> String {
@@ -653,8 +660,8 @@ fn entry_row(
         item_type_label(item.item_type)
     };
     let leading = View::empty();
-    let value = if entry_has_revealable_value(item, is_code) {
-        if revealed { item.dummy_password.as_str() } else { tokens::MASKED_VALUE }
+    let value = if !is_code && item.item_type.is_secret_value() && !item.dummy_password.is_empty() {
+        if revealed || !masks_value(item) { item.dummy_password.as_str() } else { tokens::MASKED_VALUE }
     } else if !item.username.is_empty() { item.username.as_str() }
     else { kind_label };
     let content = StackPanel::new().spacing(tokens::SPACE_1).children((
@@ -662,7 +669,7 @@ fn entry_row(
             .text_trimming(TextTrimming::CharacterEllipsis),
         typography::body(palette, value)
             .text_trimming(TextTrimming::CharacterEllipsis)
-            .automation_name(entry_subtitle_accessibility(item, is_code, revealed)),
+            .automation_name(if masks_value(item) { entry_subtitle_accessibility(item, is_code, revealed) } else { value.to_string() }),
     ));
     let copy_kind = RowCopy::for_item(item, is_code);
     let copy_available = if is_code {
@@ -1257,7 +1264,7 @@ fn credential_card(
     if item.item_type.is_secret_value() && !item.dummy_password.is_empty() {
         add_separator(&mut children, &mut field_count, palette);
         let generic_secret = item.item_type == VaultItemType::Secret;
-        let revealed = model.is_password_revealed(id);
+        let revealed = !masks_value(item) || model.is_password_revealed(id);
         let reveal_label = match (generic_secret, revealed) {
             (true, true) => "Hide secret",
             (true, false) => "Show secret",
@@ -1296,7 +1303,7 @@ fn credential_card(
             if generic_secret { "Value" } else { "Password" },
             &item.dummy_password,
             revealed,
-            Some(two_action_slot(reveal, Some(copy))),
+            Some(if masks_value(item) { two_action_slot(reveal, Some(copy)) } else { copy }),
         );
         children.push(KeyedView::new("secret-value", field));
     }
