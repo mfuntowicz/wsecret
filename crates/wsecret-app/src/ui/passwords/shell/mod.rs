@@ -200,17 +200,17 @@ fn unlocked_workspace(
     match state.layout() {
         LayoutMode::Wide => Grid::new().columns(wide_vault_columns()).children((
             placed(0, navigation),
-            placed(1, scroll_pane(palette.list, motion, vault_list)),
-            placed(2, scroll_pane(palette.detail, motion, vault_detail)),
+            placed(1, vault_list),
+            placed(2, vault_detail),
         )),
         LayoutMode::Medium => Grid::new().columns(medium_vault_columns()).children((
             placed(0, navigation),
-            placed(1, scroll_pane(palette.list, motion, vault_list)),
-            placed(2, scroll_pane(palette.detail, motion, vault_detail)),
+            placed(1, vault_list),
+            placed(2, vault_detail),
         )),
         LayoutMode::Compact => {
             let content = match state.compact_pane() {
-                CompactPane::List => scroll_pane(palette.list, motion, vault_list),
+                CompactPane::List => vault_list,
                 CompactPane::Detail => compact_detail(&palette, motion, vault_detail, context),
             };
             Grid::new()
