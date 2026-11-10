@@ -143,11 +143,11 @@ fn vault_choice_row(
     } else {
         None
     };
-    let label = compact_label.as_deref().unwrap_or(&choice.label);
+    let label = compact_label.as_deref().unwrap_or(&choice.label).replace('_', " ");
     action_row(
         palette,
         glyphs::VAULT,
-        label,
+        &label,
         selected,
         compact,
         trailing.map(Into::into),

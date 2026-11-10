@@ -8,12 +8,12 @@ use windows_reactor::{
 };
 
 use crate::ui::passwords::app::{self, PasswordsApp};
-use crate::ui::passwords::contracts::{SharedState, VaultItem};
+use crate::ui::passwords::contracts::{SharedState, VaultFilter, VaultItem};
 use crate::ui::passwords::design::{controls, glyphs, tokens, typography, Palette};
 use crate::ui::passwords::hierarchy::{HierarchyNode, VaultKey};
 
 use super::model::{sort_index, ListStatus, Msg, VaultModel};
-use super::view::{filter_title, item_glyph, item_type_label, title_parts};
+use super::view::{display_name, item_glyph, item_type_label, title_parts};
 
 const SORT_CONTROL_HEIGHT: f64 = 36.0;
 const SORT_LABELS: [&str; 3] = [
@@ -45,30 +45,15 @@ pub fn list_view(
     context: &mut ViewContext<PasswordsApp>,
 ) -> View {
     let searching = !shared.search_query.trim().is_empty();
-    let container_open = !shared.container_path.is_empty();
-    let showing_containers = !searching && !container_open;
-    let containers = if showing_containers || searching {
-        model.visible_containers(shared)
-    } else if container_open {
-        model.child_containers(shared)
-    } else {
-        Vec::new()
-    };
-    let visible = if showing_containers || searching {
-        Vec::new()
-    } else {
-        model.container_entries(shared)
-    };
-    let selected_index = if !showing_containers && !searching && native_selection_ready {
-        visible
-            .iter()
-            .position(|item| Some(item.id) == shared.selected_id)
-            .map(|index| index + containers.len())
-    } else {
-        None
-    };
+    let codes = shared.filter == VaultFilter::Codes;
+    let showing_containers = !codes;
+    let containers = if codes { Vec::new() } else { model.visible_containers(shared) };
+    let visible = if codes { model.visible_items(shared) } else { Vec::new() };
+    let selected_index = if codes && native_selection_ready {
+        visible.iter().position(|item| Some(item.id) == shared.selected_id)
+    } else { None };
     let result_count = containers.len() + visible.len();
-    let view_key = container_view_key(shared);
+    let view_key = format!("groups-{}-{:?}", vault_scope_key(shared.active_vault.as_ref()), shared.filter);
     let status = if model.store().items().is_empty() {
         ListStatus::EmptyStore
     } else if result_count == 0 {
@@ -77,68 +62,27 @@ pub fn list_view(
         ListStatus::Populated
     };
 
-    let breadcrumbs = model.breadcrumbs(shared);
-    let back = container_open.then(|| {
-        controls::secondary_action(
-            palette,
-            "Back",
-            true,
-            context.callback(|()| app::Msg::Vault(Msg::CloseContainer)),
-        )
-    });
-    let title = if searching {
-        "Search results"
-    } else {
-        breadcrumbs
-            .last()
-            .map(|container| container.label.as_str())
-            .unwrap_or_else(|| filter_title(shared.filter))
-    };
-    let heading = Grid::new()
-        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-        .column_spacing(tokens::SPACE_3)
-        .children((
-            Border::new()
-                .grid_column(0)
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(back.unwrap_or_else(View::empty)),
-            Border::new()
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(
-                    typography::pane_heading(palette, title)
-                        .text_trimming(TextTrimming::CharacterEllipsis),
-                ),
-            Border::new()
-                .grid_column(2)
-                .content(NEW_ITEM_FOCUS.with(|reference| {
-                    controls::primary_action_with_ref(
-                        palette,
-                        "New entry",
-                        true,
-                        reference,
-                        context.callback(|()| app::Msg::Vault(Msg::NewItem)),
-                    )
-                })),
-        ));
+
+    let title = if searching { "Search results" } else if codes { "Codes" } else { "Groups" };
+    let heading = typography::pane_heading(palette, title);
     let count = if status == ListStatus::EmptyStore {
         "No items".to_string()
     } else if searching {
         count_label(result_count, "result")
     } else if showing_containers {
-        count_label(containers.len(), "folder")
+        count_label(containers.len(), "group")
     } else {
         match (containers.len(), visible.len()) {
             (0, _) => count_label(visible.len(), "item"),
-            (_, 0) => count_label(containers.len(), "folder"),
+            (_, 0) => count_label(containers.len(), "group"),
             _ => format!(
                 "{} · {}",
-                count_label(containers.len(), "folder"),
+                count_label(containers.len(), "group"),
                 count_label(visible.len(), "item")
             ),
         }
     };
-    let context_label = result_context(shared, &breadcrumbs, searching);
+    let context_label = shared.active_vault.as_ref().map(|vault| display_name(vault_label(vault))).unwrap_or_default();
     let result_count = typography::secondary(
         palette,
         if context_label.is_empty() || status == ListStatus::EmptyStore {
@@ -160,14 +104,14 @@ pub fn list_view(
                 .border_brush(palette.input_border)
                 .border_thickness(Thickness::uniform(tokens::BORDER_WIDTH))
                 .text(&shared.search_query)
-                .placeholder_text("Search title, username, or website")
+                .placeholder_text("Search vault")
                 .is_enabled(true)
                 .automation_id("vault-search")
                 .automation_name("Search vault items")
                 .on_text_changed(
                     context.callback(|query: String| app::Msg::Vault(Msg::Search(query))),
                 )
-                .tooltip("Search title, username, or website"),
+                .tooltip("Search vault"),
         );
     let current_sort = SORT_LABELS[sort_index(shared.sort)];
     let sort = ComboBox::new()
@@ -187,7 +131,7 @@ pub fn list_view(
             .children((heading, result_count, search, sort));
 
     let body = match status {
-        ListStatus::Populated if showing_containers || searching => {
+        ListStatus::Populated if showing_containers => {
             populated_containers(shared, palette, &containers, searching, &view_key, context)
         }
         ListStatus::Populated => populated_list(
@@ -288,7 +232,7 @@ fn container_subtitle(container: &HierarchyNode, show_vault: bool) -> String {
     let summary = format!(
         "{} · {}",
         count_label(container.recursive_records, "entry"),
-        count_label(container.direct_folders, "folder")
+        count_label(container.direct_folders, "group")
     );
     if show_vault {
         format!("{} · {summary}", vault_label(&container.vault))
@@ -336,13 +280,13 @@ fn container_list_row(
         &format!("{} {kind}", container.label),
     );
     let content = StackPanel::new().spacing(tokens::SPACE_1).children((
-        typography::body_strong(palette, &container.label)
+        typography::body_strong(palette, display_name(&container.label))
             .text_trimming(TextTrimming::CharacterEllipsis)
             .automation_name(container.label.as_str()),
         typography::secondary(palette, &subtitle).text_trimming(TextTrimming::CharacterEllipsis),
     ));
     let id = container.id.clone();
-    let selected = shared.container_path.last() == Some(&id);
+    let selected = shared.container_path.contains(&id);
     let on_click = context.callback(move |()| app::Msg::Vault(Msg::OpenContainer(id.clone())));
     let row = controls::compact_row(
         palette,
@@ -383,7 +327,7 @@ fn populated_containers(
         .automation_name(if searching {
             "Scoped vault search results"
         } else {
-            "Vault folders"
+            "Vault groups"
         })
         .selection_mode(ListViewSelectionMode::Single)
         .selected_index(None)
@@ -409,7 +353,13 @@ fn populated_list(
         .collect();
     rows.extend(visible.iter().map(|item| {
         let id = item.id;
-        let parts = title_parts(&item.title);
+        let logical = item.title.strip_prefix("totp/")
+            .or_else(|| item.title.strip_prefix("totp32/"))
+            .unwrap_or(&item.title);
+        let logical = logical.strip_suffix("/totp")
+            .or_else(|| logical.strip_suffix("/totp32"))
+            .unwrap_or(logical);
+        let parts = title_parts(logical);
         let subtitle = item_subtitle(item);
         let accessible_name = format!(
             "{}, {}, {}, {}{}",
@@ -426,7 +376,7 @@ fn populated_list(
             &format!("{}, {}", item.title, item_type_label(item.item_type)),
         );
         let content = StackPanel::new().spacing(tokens::SPACE_1).children((
-            typography::body_strong(palette, parts.leaf)
+            typography::body_strong(palette, display_name(parts.leaf))
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .automation_name(item.title.as_str()),
             typography::secondary(palette, subtitle).text_trimming(TextTrimming::CharacterEllipsis),
@@ -567,10 +517,10 @@ mod tests {
         let mut node = container("GitHub", VaultKey::Named("Private".to_string()));
         node.recursive_records = 3;
         node.direct_folders = 1;
-        assert_eq!(container_subtitle(&node, false), "3 entries · 1 folder");
+        assert_eq!(container_subtitle(&node, false), "3 entries · 1 group");
         assert_eq!(
             container_subtitle(&node, true),
-            "Private · 3 entries · 1 folder"
+            "Private · 3 entries · 1 group"
         );
 
         node.vault = VaultKey::Default;
@@ -578,7 +528,7 @@ mod tests {
         node.direct_folders = 0;
         assert_eq!(
             container_subtitle(&node, true),
-            "Default · 0 entries · 0 folders"
+            "Default · 0 entries · 0 groups"
         );
     }
 
@@ -641,7 +591,7 @@ mod tests {
         result.recursive_records = 1;
         assert_eq!(
             search_subtitle(&result, false),
-            "Private/GitHub · 1 entry · 0 folders"
+            "Private/GitHub · 1 entry · 0 groups"
         );
     }
 }

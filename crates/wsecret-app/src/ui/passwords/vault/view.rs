@@ -5,6 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::ui::passwords::contracts::{VaultFilter, VaultItem, VaultItemType};
 use crate::ui::passwords::design::glyphs;
 
+/// Presentation only: source paths and backend identity remain unchanged.
+pub(crate) fn display_name(raw: &str) -> String {
+    raw.replace('_', " ")
+}
+
 pub(crate) fn filter_title(filter: VaultFilter) -> &'static str {
     match filter {
         VaultFilter::AllItems => "All items",

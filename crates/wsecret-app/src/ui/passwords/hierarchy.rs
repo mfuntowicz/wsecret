@@ -152,16 +152,16 @@ impl Hierarchy {
                 .then(|| format!("{}#{}", item.title, item.id));
             let leaf_origin = duplicate_origin
                 .as_deref()
-                .or(parsed_item.imported_totp32.then_some(item.title.as_str()));
+                .or(parsed_item.prefixed_code.then_some(item.title.as_str()));
             let leaf_id = if parsed_item.standalone {
                 let segments = [UNGROUPED, item.title.as_str()];
                 builder.ensure_path(&vault, branch, &segments, None)
-            } else if parsed_item.imported_totp32 {
-                // The importer writes totp32/<vault>/<account>. Project that
+            } else if parsed_item.prefixed_code {
+                // Prefixed codes use totp[32]/<vault>/<account>. Project that
                 // record below the structurally identified account instead of
                 // merging its payload with the account's own password record.
                 let mut segments = segments_without_vault.to_vec();
-                segments.push(TOTP32);
+                segments.push(parsed_item.raw_segments[0]);
                 builder.ensure_path(&vault, branch, &segments, leaf_origin)
             } else {
                 builder.ensure_path(&vault, branch, segments_without_vault, None)
@@ -205,9 +205,9 @@ const TOTP32: &str = "totp32";
 struct ParsedItem<'a> {
     item: &'a VaultItem,
     raw_segments: Vec<&'a str>,
-    /// One for the importer's leading `totp32` namespace, otherwise zero.
+    /// One for the importer's leading `totp` or `totp32` namespace, otherwise zero.
     skipped_segments: usize,
-    imported_totp32: bool,
+    prefixed_code: bool,
     standalone: bool,
     reserved: bool,
     malformed: bool,
@@ -230,19 +230,19 @@ fn parse_items(items: &[VaultItem]) -> Vec<ParsedItem<'_>> {
         .iter()
         .map(|item| {
             let raw_segments: Vec<&str> = item.title.split('/').collect();
-            let imported_totp32 = raw_segments.len() >= 3 && raw_segments[0] == TOTP32;
-            let skipped_segments = usize::from(imported_totp32);
+            let prefixed_code = raw_segments.len() >= 3 && matches!(raw_segments[0], TOTP | TOTP32);
+            let skipped_segments = usize::from(prefixed_code);
             let segments = &raw_segments[skipped_segments..];
-            let standalone = !imported_totp32 && segments.len() == 1;
+            let standalone = !prefixed_code && segments.len() == 1;
             let reserved = !standalone
-                && !imported_totp32
+                && !prefixed_code
                 && matches!(segments.first(), Some(&TOTP) | Some(&TOTP32));
             let malformed = segments.iter().any(|segment| segment.is_empty());
             ParsedItem {
                 item,
                 raw_segments,
                 skipped_segments,
-                imported_totp32,
+                prefixed_code,
                 standalone,
                 reserved,
                 malformed,

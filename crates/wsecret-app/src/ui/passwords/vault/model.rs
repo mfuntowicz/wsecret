@@ -399,6 +399,7 @@ impl VaultModel {
             return true;
         }
         if node.label.to_lowercase().contains(folded_query)
+            || node.label.replace('_', " ").to_lowercase().contains(folded_query)
             || node
                 .source_path
                 .as_deref()
@@ -416,7 +417,7 @@ impl VaultModel {
 
     pub fn visible_containers(&self, shared: &SharedState) -> Vec<HierarchyNode> {
         let query = shared.search_query.trim().to_lowercase();
-        self.hierarchy
+        let mut nodes: Vec<_> = self.hierarchy
             .nodes
             .iter()
             .filter(|node| {
@@ -426,7 +427,23 @@ impl VaultModel {
                     && self.node_matches_query(node, &query)
             })
             .cloned()
-            .collect()
+            .collect();
+        nodes.sort_by_cached_key(|node| (
+            super::view::display_name(&node.label).to_lowercase(), node.id.clone()
+        ));
+        if shared.sort != VaultSort::Title {
+            let recent = |node: &HierarchyNode| {
+                self.store.items().iter()
+                    .filter(|item| self.hierarchy.record_nodes.get(&item.id).is_some_and(|id|
+                        self.hierarchy.breadcrumbs(id).iter().any(|parent| parent.id == node.id)))
+                    .map(|item| match shared.sort {
+                        VaultSort::RecentlyUsed => item.last_used_at.unwrap_or(UNIX_EPOCH),
+                        _ => item.last_modified_at,
+                    }).max().unwrap_or(UNIX_EPOCH)
+            };
+            nodes.sort_by_cached_key(|node| std::cmp::Reverse(recent(node)));
+        }
+        nodes
     }
 
     pub fn current_container(&self, shared: &SharedState) -> Option<&HierarchyNode> {
@@ -775,7 +792,7 @@ impl VaultModel {
     /// disappeared, and uses `None` only when there is no visible row. Selection
     /// changes always re-mask the password; filtering alone never writes items.
     pub fn reconcile_selection(&mut self, shared: &mut SharedState) {
-        let next = if shared.container_path.is_empty() {
+        let next = if shared.container_path.is_empty() && shared.filter != VaultFilter::Codes {
             None
         } else {
             let visible = self.visible_items(shared);
@@ -1201,6 +1218,7 @@ fn matches_filter(item: &VaultItem, filter: VaultFilter, codes: &CodeIndex) -> b
 fn matches_query(item: &VaultItem, folded_query: &str) -> bool {
     folded_query.is_empty()
         || item.title.to_lowercase().contains(folded_query)
+        || item.title.replace('_', " ").to_lowercase().contains(folded_query)
         || item.username.to_lowercase().contains(folded_query)
         || item.website.to_lowercase().contains(folded_query)
 }
@@ -1256,6 +1274,35 @@ mod tests {
         model
     }
 
+    #[test]
+    fn raw_totp_prefix_joins_account_and_codes_select_refresh_and_copy() {
+        let mut model = VaultModel::with_store(InMemoryVaultStore::empty());
+        let mut password = VaultItem::draft(VaultItemType::Secret, "Dev/Work_email/password");
+        password.dummy_password = "fixture".to_string();
+        model.store_mut().add(password).expect("password");
+        let code = model.store_mut().add(VaultItem::draft(
+            VaultItemType::Secret, "totp/Dev/Work_email"
+        )).expect("code");
+        model.refresh_projection();
+        let index = &model.code_index.entries[&code.id];
+        let parent = model.hierarchy.node(index.container.as_ref().expect("account")).expect("node");
+        assert_eq!(parent.label, "Work_email");
+        assert_eq!(index.source_path, "totp/Dev/Work_email");
+        model.rebuild_code_runtime(BTreeMap::from([(
+            code.id, Ok(wsecret_core::Zeroizing::new(b"12345678901234567890".to_vec()))
+        )]), 59);
+        let mut shared = SharedState::default();
+        model.update_at(&mut shared, Msg::Filter(VaultFilter::Codes), at(59));
+        assert_eq!(shared.selected_id, Some(code.id));
+        assert!(shared.container_path.is_empty());
+        let before = model.code_view(code.id).expect("code");
+        assert!(matches!(before.display, crate::ui::passwords::codes::CodeDisplay::Ready(ref value) if value.code == "287082"));
+        model.tick_codes(&shared, 60);
+        assert_ne!(model.code_view(code.id).expect("refreshed").display, before.display);
+        assert!(!model.update_at(&mut shared, Msg::CopyCode(code.id), at(60)).is_empty());
+        model.update_at(&mut shared, Msg::Search("Work email".to_string()), at(60));
+        assert_eq!(shared.selected_id, Some(code.id));
+    }
     #[test]
     fn codes_filter_uses_upstream_names_and_store_counts() {
         let model = grouped_model();

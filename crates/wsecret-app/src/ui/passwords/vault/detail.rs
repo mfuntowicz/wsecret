@@ -17,7 +17,7 @@ use crate::ui::passwords::hierarchy::{HierarchyNode, NodeId, RecordId, VaultChoi
 use crate::ui::passwords::shell;
 
 use super::model::{Msg, VaultModel};
-use super::view::{auto_lock_footer, item_glyph, item_type_label, timestamp_date, title_parts};
+use super::view::{display_name, auto_lock_footer, item_glyph, item_type_label, timestamp_date, title_parts};
 
 thread_local! {
     static EDIT_ITEM_FOCUS: ElementRef<Button> = ElementRef::new();
@@ -68,6 +68,13 @@ pub fn detail_view(
     let container_mode = current_container.is_some() || selected.is_none();
     let mut overflow_item = None;
     let mut sections = Vec::new();
+    sections.push(KeyedView::new(
+        "new-entry",
+        Border::new().horizontal_alignment(HorizontalAlignment::Right).content(
+            controls::primary_action(palette, "New entry", true,
+                context.callback(|()| app::Msg::Vault(Msg::NewItem))),
+        ),
+    ));
 
     if let Some(notice) = model.notice() {
         sections.push(KeyedView::new(
@@ -124,7 +131,7 @@ pub fn detail_view(
             }
         }
 
-        if let Some(view) = code.as_ref() {
+        if let Some(view) = code.as_ref().filter(|view| !entries.iter().any(|item| item.id == view.record)) {
             sections.push(KeyedView::new(
                 format!("code-panel-{}", view.record),
                 code_panel(view, palette, context),
@@ -266,6 +273,7 @@ fn breadcrumb_strip(
 
     let mut children = Vec::with_capacity(crumbs.len() * 2);
     for (index, (label, target)) in crumbs.into_iter().enumerate() {
+        let label = display_name(&label);
         if index > 0 {
             children.push(KeyedView::new(
                 format!("separator-{index}"),
@@ -357,7 +365,7 @@ fn container_heading(
             )),
             Border::new().grid_column(1).content(
                 StackPanel::new().spacing(tokens::SPACE_1).children((
-                    typography::pane_heading(palette, title)
+                    typography::pane_heading(palette, display_name(title))
                         .text_trimming(TextTrimming::CharacterEllipsis)
                         .automation_name(title),
                     typography::secondary(palette, summary).text_wrapping(TextWrapping::Wrap),
@@ -463,7 +471,7 @@ fn code_panel(view: &CodeView, palette: &Palette, context: &mut ViewContext<Pass
             Border::new().grid_column(0).content(
                 StackPanel::new().spacing(tokens::SPACE_1).children((
                     typography::section_heading(palette, "One-time code"),
-                    typography::secondary(palette, &view.label).text_wrapping(TextWrapping::Wrap),
+                    typography::secondary(palette, display_name(&view.label)).text_wrapping(TextWrapping::Wrap),
                 )),
             ),
             Border::new()
@@ -644,25 +652,18 @@ fn entry_row(
     } else {
         item_type_label(item.item_type)
     };
-    let leading = controls::icon_tile(
-        palette,
-        controls::IconTileSize::Compact,
-        if is_code {
-            glyphs::CODE
-        } else {
-            item_glyph(item)
-        },
-        &format!("{}, {kind_label}", item.title),
-    );
+    let leading = View::empty();
+    let value = if entry_has_revealable_value(item, is_code) {
+        if revealed { item.dummy_password.as_str() } else { tokens::MASKED_VALUE }
+    } else if !item.username.is_empty() { item.username.as_str() }
+    else { kind_label };
     let content = StackPanel::new().spacing(tokens::SPACE_1).children((
-        typography::body_strong(palette, parts.leaf)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .automation_name(item.title.as_str()),
-        typography::secondary(palette, entry_subtitle(item, is_code, revealed))
+        typography::secondary(palette, display_name(parts.leaf))
+            .text_trimming(TextTrimming::CharacterEllipsis),
+        typography::body(palette, value)
             .text_trimming(TextTrimming::CharacterEllipsis)
             .automation_name(entry_subtitle_accessibility(item, is_code, revealed)),
     ));
-
     let copy_kind = RowCopy::for_item(item, is_code);
     let copy_available = if is_code {
         code_view
@@ -775,15 +776,24 @@ fn container_entries(
     let rows = entries.iter().map(|item| {
         KeyedView::new(
             format!("container-entry-{}", item.id),
-            entry_row(model, shared, item, palette, context),
+            if let Some(code) = model.code_view(item.id) {
+                code_panel(&code, palette, context)
+            } else {
+                Border::new()
+                    .border_brush(palette.divider)
+                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                    .padding(Thickness::new(0.0, 4.0, 0.0, 8.0))
+                    .content(entry_row(model, shared, item, palette, context))
+            },
         )
     });
-    StackPanel::new().spacing(tokens::SPACE_3).children((
-        typography::section_heading(palette, "Items"),
-        StackPanel::new()
-            .spacing(tokens::SPACE_2)
-            .keyed_children(rows),
-    ))
+    controls::porcelain_panel(
+        palette,
+        StackPanel::new().spacing(tokens::SPACE_3).children((
+            typography::section_heading(palette, "Group details"),
+            StackPanel::new().spacing(tokens::SPACE_2).keyed_children(rows),
+        )),
+    )
 }
 
 fn child_folders(
@@ -811,7 +821,7 @@ fn child_folders(
             &format!("{} folder", node.label),
         );
         let content = StackPanel::new().spacing(tokens::SPACE_1).children((
-            typography::body_strong(palette, &node.label)
+            typography::body_strong(palette, display_name(&node.label))
                 .text_trimming(TextTrimming::CharacterEllipsis),
             typography::secondary(palette, &summary).text_trimming(TextTrimming::CharacterEllipsis),
         ));
@@ -831,7 +841,7 @@ fn child_folders(
         KeyedView::new(format!("container-folder-{}", node.id.0), row)
     });
     StackPanel::new().spacing(tokens::SPACE_3).children((
-        typography::section_heading(palette, "Folders"),
+        typography::section_heading(palette, "Groups"),
         StackPanel::new()
             .spacing(tokens::SPACE_2)
             .keyed_children(rows),
@@ -849,8 +859,8 @@ fn empty_container(
     let (glyph, title, guidance) = if !container_selected && container_available {
         (
             glyphs::FOLDER,
-            "Select a folder",
-            "Choose a folder in the middle pane to see its items and subfolders.",
+            "Select a group",
+            "Choose a group to see its fields and one-time codes.",
         )
     } else if filtered {
         (
@@ -1106,7 +1116,7 @@ fn item_hero(item: &VaultItem, palette: &Palette, context: &mut ViewContext<Pass
     }
     identity_children.push(KeyedView::new(
         "leaf",
-        typography::detail_title(palette, parts.leaf)
+        typography::detail_title(palette, display_name(parts.leaf))
             .text_wrapping(TextWrapping::Wrap)
             .automation_name(item.title.as_str()),
     ));
