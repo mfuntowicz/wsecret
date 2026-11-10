@@ -1,7 +1,7 @@
 //! Searchable, sortable vault list with native keyboard selection.
 
 use windows_reactor::{
-    AutomationExt, Border, Button, ChildrenControl, ComboBox, ContentControl, CornerRadius,
+    AutomationExt, Border, Button, ChildrenControl, ContentControl, CornerRadius,
     ElementRef, Grid, GridChildExt, GridLength, HorizontalAlignment, KeyedView, LayoutControl,
     ListView, ListViewItem, ListViewSelectionMode, ListViewSlot, SlotsControl, StackPanel, TextBox,
     TextTrimming, Thickness, TooltipExt, VerticalAlignment, View, ViewContext,
@@ -12,15 +12,8 @@ use crate::ui::passwords::contracts::{SharedState, VaultFilter, VaultItem};
 use crate::ui::passwords::design::{controls, glyphs, tokens, typography, Palette};
 use crate::ui::passwords::hierarchy::{HierarchyNode, VaultKey};
 
-use super::model::{sort_index, ListStatus, Msg, VaultModel};
+use super::model::{ListStatus, Msg, VaultModel};
 use super::view::{display_name, item_glyph, item_type_label, title_parts};
-
-const SORT_CONTROL_HEIGHT: f64 = 36.0;
-const SORT_LABELS: [&str; 3] = [
-    "Title (A–Z)",
-    "Recently used (newest first)",
-    "Recently updated (newest first)",
-];
 
 thread_local! {
     static VAULT_LIST_FOCUS: ElementRef<Button> = ElementRef::new();
@@ -113,22 +106,10 @@ pub fn list_view(
                 )
                 .tooltip("Search vault"),
         );
-    let current_sort = SORT_LABELS[sort_index(shared.sort)];
-    let sort = ComboBox::new()
-        .items_source(SORT_LABELS)
-        .selected_index(sort_index(shared.sort))
-        .placeholder_text("Sort items")
-        .height(SORT_CONTROL_HEIGHT)
-        .automation_name(format!("Sort vault items. Current sort: {current_sort}"))
-        .on_selection_changed(
-            context.callback(|index: Option<usize>| app::Msg::Vault(Msg::SortIndex(index))),
-        )
-        .tooltip(format!("Current sort: {current_sort}"));
-    // 44 + 17 + 44 + 36 DIP, separated by three 12-DIP gaps: about 177 DIP.
     let header =
         StackPanel::new()
             .spacing(tokens::SPACE_3)
-            .children((heading, result_count, search, sort));
+            .children((heading, result_count, search));
 
     let body = match status {
         ListStatus::Populated if showing_containers => {

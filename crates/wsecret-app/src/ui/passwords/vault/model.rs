@@ -431,18 +431,6 @@ impl VaultModel {
         nodes.sort_by_cached_key(|node| (
             super::view::display_name(&node.label).to_lowercase(), node.id.clone()
         ));
-        if shared.sort != VaultSort::Title {
-            let recent = |node: &HierarchyNode| {
-                self.store.items().iter()
-                    .filter(|item| self.hierarchy.record_nodes.get(&item.id).is_some_and(|id|
-                        self.hierarchy.breadcrumbs(id).iter().any(|parent| parent.id == node.id)))
-                    .map(|item| match shared.sort {
-                        VaultSort::RecentlyUsed => item.last_used_at.unwrap_or(UNIX_EPOCH),
-                        _ => item.last_modified_at,
-                    }).max().unwrap_or(UNIX_EPOCH)
-            };
-            nodes.sort_by_cached_key(|node| std::cmp::Reverse(recent(node)));
-        }
         nodes
     }
 
@@ -492,7 +480,7 @@ impl VaultModel {
             })
             .filter_map(|node| node.record.and_then(|record| self.store.item(record)))
             .collect();
-        sort_items(&mut items, shared.sort);
+        sort_items(&mut items, VaultSort::Title);
         items
     }
 
@@ -758,7 +746,7 @@ impl VaultModel {
                     }
                 }
             }
-            sort_items(&mut items, shared.sort);
+            sort_items(&mut items, VaultSort::Title);
             return items;
         }
         let query = shared.search_query.trim().to_lowercase();
@@ -770,7 +758,7 @@ impl VaultModel {
             .filter(|item| matches_filter(item, shared.filter, &self.code_index))
             .filter(|item| matches_query(item, &query))
             .collect();
-        sort_items(&mut items, shared.sort);
+        sort_items(&mut items, VaultSort::Title);
         items
     }
 
