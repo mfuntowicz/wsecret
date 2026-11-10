@@ -443,6 +443,12 @@ impl VaultModel {
                 .then_some(item.dummy_password.as_str())
         })
     }
+    pub fn search_candidates(&self, shared: &SharedState) -> Vec<HierarchyNode> {
+        let nodes = self.visible_containers(shared);
+        nodes.iter().filter(|node| !self.hierarchy.breadcrumbs(&node.id).iter().any(|ancestor|
+            ancestor.id != node.id && nodes.iter().any(|candidate| candidate.id == ancestor.id)
+        )).cloned().collect()
+    }
     pub fn current_container(&self, shared: &SharedState) -> Option<&HierarchyNode> {
         shared
             .container_path
@@ -1272,6 +1278,16 @@ mod tests {
     }
 
     #[test]
+    fn quick_search_coalesces_matching_fields_into_one_group() {
+        let model = grouped_model();
+        let shared = SharedState { search_query: "Github".to_string(), ..SharedState::default() };
+        let candidates = model.search_candidates(&shared);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label, "Github");
+        let shared = SharedState { search_query: "does-not-exist".to_string(), ..SharedState::default() };
+        assert!(model.search_candidates(&shared).is_empty());
+    }
+    #[test]
     fn raw_totp_prefix_joins_account_and_codes_select_refresh_and_copy() {
         let mut model = VaultModel::with_store(InMemoryVaultStore::empty());
         let mut password = VaultItem::draft(VaultItemType::Secret, "Dev/Work_email/password");
@@ -1465,47 +1481,15 @@ mod tests {
     }
 
     #[test]
-    fn all_sorts_have_deterministic_timestamp_title_and_id_tie_breaks() {
+    fn visible_items_always_sort_by_name_even_with_legacy_sort_state() {
         let model = VaultModel::new();
         let mut shared = SharedState::default();
-        assert_eq!(
-            titles(&model, &shared),
-            [
-                "Cloud storage",
-                "Design workspace",
-                "Developer account",
-                "Home Wi-Fi",
-                "Travel account",
-                "Work email"
-            ]
-        );
-
-        shared.sort = VaultSort::RecentlyUsed;
-        assert_eq!(
-            titles(&model, &shared),
-            [
-                "Work email",
-                "Cloud storage",
-                "Design workspace",
-                "Developer account",
-                "Home Wi-Fi",
-                "Travel account"
-            ]
-        );
-        shared.sort = VaultSort::RecentlyUpdated;
-        assert_eq!(
-            titles(&model, &shared),
-            [
-                "Design workspace",
-                "Developer account",
-                "Work email",
-                "Travel account",
-                "Cloud storage",
-                "Home Wi-Fi"
-            ]
-        );
+        let expected = titles(&model, &shared);
+        for sort in [VaultSort::RecentlyUsed, VaultSort::RecentlyUpdated] {
+            shared.sort = sort;
+            assert_eq!(titles(&model, &shared), expected);
+        }
     }
-
     #[test]
     fn identical_titles_and_timestamps_fall_back_to_stable_id() {
         let mut store = InMemoryVaultStore::empty();

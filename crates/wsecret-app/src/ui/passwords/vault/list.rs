@@ -109,7 +109,7 @@ pub fn list_view(
     let header =
         StackPanel::new()
             .spacing(tokens::SPACE_3)
-            .children((heading, result_count, search));
+            .children((heading, result_count, search, controls::secondary_action(palette, "Quick search · Alt+Shift+P", true, context.callback(|()| app::Msg::QuickToggle))));
 
     let body = match status {
         ListStatus::Populated if showing_containers => {

@@ -58,6 +58,11 @@ impl Default for PrototypeOptions {
 
 #[derive(Debug)]
 pub enum Msg {
+    QuickToggle,
+    QuickFocus,
+    QuickSearch(String),
+    QuickChoose(super::hierarchy::NodeId),
+    HotkeyPoll,
     Shell(shell::Msg),
     Vault(vault::Msg),
     Supporting(supporting::Msg),
@@ -103,6 +108,11 @@ pub enum Msg {
 #[derive(Debug)]
 pub struct PasswordsApp {
     pub shared: SharedState,
+    quick_saved: Option<SharedState>,
+    quick_query: String,
+    quick_input: ElementRef<TextBox>,
+    hotkey_failed: bool,
+    hotkey_event: std::sync::Arc<std::sync::atomic::AtomicU8>,
     demo_mode: bool,
     store_generation: u64,
     shell: ShellState,
@@ -149,6 +159,12 @@ impl PasswordsApp {
         });
     }
 
+    fn schedule_hotkey_poll(context: &ComponentContext<Self>) {
+        context.spawn_background(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            Msg::HotkeyPoll
+        });
+    }
     fn schedule_inactivity_tick(context: &ComponentContext<Self>) {
         context.spawn_background(|_| {
             std::thread::sleep(Duration::from_secs(1));
@@ -220,6 +236,8 @@ impl PasswordsApp {
     }
 
     fn lock_now(&mut self) {
+        self.quick_saved = None;
+        self.quick_query.clear();
         self.store_generation = self.store_generation.wrapping_add(1);
         if !self.demo_mode {
             self.focus_passphrase_on_next_update = true;
@@ -475,6 +493,7 @@ impl Component for PasswordsApp {
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         Self::schedule_capture_close(input, context);
+        Self::schedule_hotkey_poll(context);
         Self::schedule_inactivity_tick(context);
 
         let platform_preferences = crate::ui::passwords::sys::current();
@@ -511,6 +530,11 @@ impl Component for PasswordsApp {
             shell: ShellState::new(width, height),
             vault,
             supporting,
+            quick_saved: None,
+            quick_query: String::new(),
+            quick_input: ElementRef::new(),
+            hotkey_failed: false,
+            hotkey_event: Default::default(),
             passphrase_input: ElementRef::new(),
             clipboard: SystemClipboard,
             website: SystemWebsite,
@@ -552,7 +576,7 @@ impl Component for PasswordsApp {
     }
 
     fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
-        if !matches!(message, Msg::InactivityTick | Msg::CloseRequested) {
+        if !matches!(message, Msg::InactivityTick | Msg::HotkeyPoll | Msg::QuickFocus | Msg::CloseRequested) {
             self.inactivity.record_activity();
         }
         let opens_detail = matches!(
@@ -569,7 +593,53 @@ impl Component for PasswordsApp {
                 shell::Msg::Back | shell::Msg::FilterSelected(_) | shell::Msg::WindowSizeChanged(_)
             )
         );
+        if matches!(&message, Msg::Vault(vault::Msg::NewItem | vault::Msg::EditItem(_))) {
+            self.quick_saved = None;
+            self.quick_query.clear();
+        }
         match message {
+            Msg::QuickFocus => {
+                if self.quick_saved.is_some() { let _ = self.quick_input.request_focus(); }
+            }
+            Msg::HotkeyPoll => {
+                match self.hotkey_event.swap(0, std::sync::atomic::Ordering::Relaxed) {
+                    1 => self.update(Msg::QuickToggle, context),
+                    2 => self.hotkey_failed = true,
+                    _ => {},
+                }
+                Self::schedule_hotkey_poll(context);
+            }
+
+            Msg::QuickToggle => {
+                if let Some(saved) = self.quick_saved.take() {
+                    self.shared = saved;
+                    let _ = self.vault.update(&mut self.shared, vault::Msg::HidePassword);
+                    self.quick_query.clear();
+                } else if !self.shared.locked && self.supporting.active_dialog().is_none() {
+                    self.quick_saved = Some(self.shared.clone());
+                    context.spawn_background(|_| { std::thread::sleep(Duration::from_millis(100)); Msg::QuickFocus });
+                    self.quick_query.clear();
+                    self.shared.active_vault = None;
+                    self.shared.filter = super::contracts::VaultFilter::AllItems;
+                    self.shared.page = super::contracts::AppPage::Vault;
+                    let _ = self.vault.update(&mut self.shared, vault::Msg::Search(String::new()));
+                }
+            }
+            Msg::QuickSearch(query) => {
+                if self.quick_saved.is_some() && !self.shared.locked {
+                    self.quick_query = query.clone();
+                    let _ = self.vault.update(&mut self.shared, vault::Msg::Search(query));
+                    let candidates = self.vault.search_candidates(&self.shared);
+                    if let [candidate] = candidates.as_slice() {
+                        let _ = self.vault.update(&mut self.shared, vault::Msg::OpenContainer(candidate.id.clone()));
+                    }
+                }
+            }
+            Msg::QuickChoose(id) => {
+                if self.quick_saved.is_some() && !self.shared.locked {
+                    let _ = self.vault.update(&mut self.shared, vault::Msg::OpenContainer(id));
+                }
+            }
             Msg::Shell(message) => {
                 let vault_selection = match &message {
                     shell::Msg::VaultSelected(vault) => Some(vault.clone()),
@@ -920,7 +990,44 @@ impl Component for PasswordsApp {
                 None
             },
         );
-        context.on_color_scheme(context.callback(Msg::ColorSchemeChanged));
+        let event = self.hotkey_event.clone();
+        context.use_effect("search-hotkey", (), move || {
+            let stop = super::sys::search_hotkey(move |ok| { event.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed); });
+            Some(Box::new(move || stop.store(true, std::sync::atomic::Ordering::Relaxed)))
+        });
+        let content = if self.quick_saved.is_some() && !self.shared.locked {
+            let focus = self.quick_input.clone();
+            context.use_effect("quick-search-focus", (), move || { let _ = focus.request_focus(); None });
+            let input = TextBox::new().element_ref(&self.quick_input).height(48.0)
+                .text(&self.quick_query).placeholder_text("Search all vaults")
+                .automation_name("Quick search all vaults")
+                .on_text_changed(context.callback(Msg::QuickSearch));
+            let results = if !self.shared.container_path.is_empty() {
+                vault::detail_view(&self.vault, &self.shared, &palette, motion, context)
+            } else {
+                let candidates = self.vault.search_candidates(&self.shared);
+                let mut rows = candidates.into_iter().map(|node| {
+                    let id = node.id.clone();
+                    let label = node.source_path.as_deref().unwrap_or(&node.label).replace('_', " ");
+                    super::design::controls::secondary_action(&palette, &label, true,
+                        context.callback(move |()| Msg::QuickChoose(id.clone())))
+                }).collect::<Vec<_>>();
+                if rows.is_empty() { rows.push(super::design::typography::secondary(&palette, "No matching entries").into()); }
+                ScrollViewer::new().content(StackPanel::new().spacing(8.0).keyed_children(rows.into_iter().enumerate()))
+            };
+            let close = super::design::controls::secondary_action(&palette, "Close search", true, context.callback(|()| Msg::QuickToggle));
+            let overlay = Border::new().background(palette.scrim).padding(32.0).content(
+                Border::new().max_width(900.0).horizontal_alignment(HorizontalAlignment::Center)
+                    .background(palette.detail).corner_radius(20.0).padding(24.0)
+                    .content(Grid::new().rows([GridLength::Auto, GridLength::STAR]).row_spacing(16.0).children((
+                        StackPanel::new().grid_row(0).spacing(12.0).children([
+                            input.into(), close,
+                            super::design::typography::secondary(&palette, if self.hotkey_failed { "Alt+Shift+P is in use by another app. Use the Search button." } else { "Alt+Shift+P · Search all vaults" }).into(),
+                        ]),
+                        Border::new().grid_row(1).content(results),
+                    ))));
+            content.with_flyout(overlay)
+        } else { content };        context.on_color_scheme(context.callback(Msg::ColorSchemeChanged));
         shell::view(
             &self.shell,
             &self.shared,
@@ -945,6 +1052,11 @@ mod tests {
             shell: ShellState::default(),
             vault: VaultModel::new(),
             supporting: SupportingModel::default(),
+            quick_saved: None,
+            quick_query: String::new(),
+            quick_input: ElementRef::new(),
+            hotkey_failed: false,
+            hotkey_event: Default::default(),
             passphrase_input: ElementRef::new(),
             clipboard: SystemClipboard,
             website: SystemWebsite,
