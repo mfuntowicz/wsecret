@@ -617,10 +617,7 @@ fn entry_context(item: &VaultItem) -> String {
 }
 
 fn masks_value(item: &VaultItem) -> bool {
-    item.item_type == VaultItemType::Password || matches!(
-        title_parts(&item.title).leaf.to_ascii_lowercase().as_str(),
-        "password" | "passphrase" | "passwd" | "pwd" | "secret"
-    )
+    item.item_type.is_secret_value()
 }
 
 fn entry_has_revealable_value(item: &VaultItem, is_code: bool) -> bool {
@@ -1518,10 +1515,12 @@ mod tests {
         assert_eq!(countdown_color(21), windows_reactor::Color::rgb(84, 200, 115));
         assert_eq!(countdown_color(20), countdown_color(11));
         assert_eq!(countdown_color(10), countdown_color(0));
-        for name in ["username", "url", "email", "notes"] {
-            assert!(!masks_value(&VaultItem::draft(VaultItemType::Secret, format!("Account/{name}"))));
+        for name in ["username", "url", "email", "notes", "token", "password"] {
+            assert!(masks_value(&VaultItem::draft(
+                VaultItemType::Secret,
+                format!("Account/{name}")
+            )));
         }
-        assert!(masks_value(&VaultItem::draft(VaultItemType::Secret, "Account/password")));
     }
     #[test]
     fn vault_labels_keep_virtual_and_named_default_distinct() {
@@ -1572,10 +1571,12 @@ mod tests {
     }
 
     #[test]
-    fn masked_row_subtitles_are_length_independent() {
-        let mut item = VaultItem::draft(VaultItemType::Secret, "Private/password");
+    fn generic_secret_rows_stay_masked_until_revealed() {
+        let mut item = VaultItem::draft(VaultItemType::Secret, "Service/token");
         item.username = "account".to_string();
         item.dummy_password = "x".to_string();
+        assert!(masks_value(&item));
+        assert!(entry_has_revealable_value(&item, false));
         let short = entry_subtitle(&item, false, false);
         let short_accessible = entry_subtitle_accessibility(&item, false, false);
         item.dummy_password = "a much longer secret value".to_string();
@@ -1585,7 +1586,10 @@ mod tests {
             short_accessible
         );
         assert!(!short.contains('x'));
+        assert!(!short.contains("much longer"));
+        assert!(!short_accessible.contains('x'));
         assert!(!short_accessible.contains("much longer"));
+        assert!(short_accessible.ends_with("Secret: value hidden"));
         assert!(entry_subtitle(&item, false, true).contains("a much longer secret value"));
         assert!(
             entry_subtitle_accessibility(&item, false, true).contains("a much longer secret value")

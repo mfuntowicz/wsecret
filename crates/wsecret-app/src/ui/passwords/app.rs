@@ -10,11 +10,11 @@ use super::codes::CodeIndex;
 use super::hierarchy::RecordId;
 
 use crate::ui::passwords::contracts::{
-    ClipboardService, DialogRequest, InactivityClock, InactivityService, SharedState, VaultItem,
-    VaultItemId, WebsiteService,
+    DialogRequest, InactivityClock, InactivityService, SharedState, VaultItem, VaultItemId,
+    WebsiteService,
 };
 use crate::ui::passwords::design::{MaterialPreference, ThemePreference};
-use crate::ui::passwords::services::{RealVaultStore, SystemClipboard, SystemWebsite};
+use crate::ui::passwords::services::{RealVaultStore, SystemWebsite};
 use crate::ui::passwords::shell::{
     self, NavigationCounts, ShellContent, ShellState, VisualPreferences,
 };
@@ -56,6 +56,84 @@ impl Default for PrototypeOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipboardCopy {
+    serial: u64,
+    stamp: [u8; 20],
+}
+
+#[derive(Debug, Default)]
+struct ClipboardState {
+    latest_serial: u64,
+    current: Option<ClipboardCopy>,
+}
+
+impl ClipboardState {
+    fn begin_copy(&mut self) -> u64 {
+        self.latest_serial = self.latest_serial.wrapping_add(1);
+        self.latest_serial
+    }
+
+    fn finish_copy(&mut self, copy: ClipboardCopy) -> bool {
+        if copy.serial != self.latest_serial {
+            return false;
+        }
+        self.current = Some(copy);
+        true
+    }
+
+    fn is_latest(&self, serial: u64) -> bool {
+        serial == self.latest_serial
+    }
+
+    fn should_clear(&self, copy: ClipboardCopy) -> bool {
+        copy.serial == self.latest_serial && self.current == Some(copy)
+    }
+
+    fn fail_copy(&mut self, serial: u64) -> Option<ClipboardCopy> {
+        if self.is_latest(serial) {
+            self.current.take()
+        } else {
+            None
+        }
+    }
+
+    fn finish_clear(&mut self, copy: ClipboardCopy) -> bool {
+        if !self.should_clear(copy) {
+            return false;
+        }
+        self.current = None;
+        true
+    }
+
+    fn take_for_lock(&mut self) -> Option<ClipboardCopy> {
+        // Also invalidate a copy operation which has not reported its stamp yet.
+        self.latest_serial = self.latest_serial.wrapping_add(1);
+        self.current.take()
+    }
+}
+
+fn confirm_capture_exclusion(
+    demo_mode: bool,
+    probe: impl FnOnce() -> Result<u32, String>,
+) -> Result<(), String> {
+    if demo_mode {
+        return Ok(());
+    }
+    probe().map(|_| ()).map_err(|reason| {
+        format!(
+            "Screenshot protection (WDA_EXCLUDEFROMCAPTURE) could not be confirmed ({reason}), \
+             so Passwords will not show secrets. Retry after the window finishes opening; if \
+             this keeps failing, update Windows (the API needs Windows 10 2004 or later), or \
+             use `wsecret show`/`wsecret dump` from a terminal."
+        )
+    })
+}
+
+fn protect_passwords_window() -> Result<u32, String> {
+    crate::sys::exclude_from_capture(crate::sys::find_own_window(Some(shell::WINDOW_TITLE)))
+}
+
 #[derive(Debug)]
 pub enum Msg {
     QuickToggle,
@@ -93,6 +171,18 @@ pub enum Msg {
         generation: u64,
         result: Result<RealVaultStore, String>,
     },
+    ClipboardCopyFinished {
+        serial: u64,
+        result: Result<[u8; 20], String>,
+    },
+    ClipboardClearDue {
+        serial: u64,
+        stamp: [u8; 20],
+    },
+    ClipboardClearFinished {
+        serial: u64,
+        stamp: [u8; 20],
+    },
     CodeMaterialFinished {
         generation: u64,
         result: BTreeMap<RecordId, Result<Zeroizing<Vec<u8>>, String>>,
@@ -119,7 +209,7 @@ pub struct PasswordsApp {
     vault: VaultModel,
     supporting: SupportingModel,
     passphrase_input: ElementRef<PasswordBox>,
-    clipboard: SystemClipboard,
+    clipboard: ClipboardState,
     website: SystemWebsite,
     inactivity: InactivityClock,
     platform_preferences: crate::ui::passwords::sys::PlatformPreferences,
@@ -169,6 +259,28 @@ impl PasswordsApp {
         context.spawn_background(|_| {
             std::thread::sleep(Duration::from_secs(1));
             Msg::InactivityTick
+        });
+    }
+
+    fn schedule_clipboard_clear(context: &ComponentContext<Self>, copy: ClipboardCopy) {
+        context.spawn_background(move |_| {
+            std::thread::sleep(Duration::from_millis(u64::from(
+                wsecret_ops::clipboard::CLEAR_AFTER_MS,
+            )));
+            Msg::ClipboardClearDue {
+                serial: copy.serial,
+                stamp: copy.stamp,
+            }
+        });
+    }
+
+    fn clear_clipboard(context: &ComponentContext<Self>, copy: ClipboardCopy) {
+        context.spawn_background(move |_| {
+            let _ = wsecret_ops::clipboard::clear_if_unchanged(&copy.stamp);
+            Msg::ClipboardClearFinished {
+                serial: copy.serial,
+                stamp: copy.stamp,
+            }
         });
     }
 
@@ -235,7 +347,15 @@ impl PasswordsApp {
         self.apply_visual_preferences(material, current.reduced_motion);
     }
 
-    fn lock_now(&mut self) {
+    fn lock_now(&mut self, context: Option<&ComponentContext<Self>>) {
+        if let Some(copy) = self.clipboard.take_for_lock() {
+            // No newer copy can belong to this generation yet. The clear itself
+            // runs in the background and still verifies the clipboard contents.
+            wsecret_ops::clipboard::forget_pending();
+            if let Some(context) = context {
+                Self::clear_clipboard(context, copy);
+            }
+        }
         self.quick_saved = None;
         self.quick_query.clear();
         self.store_generation = self.store_generation.wrapping_add(1);
@@ -253,6 +373,18 @@ impl PasswordsApp {
         self.supporting.on_lock();
         self.shell.back();
         self.inactivity.record_activity();
+    }
+
+    fn guard_secret_transition(&mut self, context: &ComponentContext<Self>) {
+        if self.demo_mode || self.shared.locked {
+            return;
+        }
+        if let Err(error) = confirm_capture_exclusion(false, protect_passwords_window) {
+            // A WinUI HWND can be recreated without its old display affinity.
+            // Evict the open store rather than letting the next transition paint it.
+            self.lock_now(Some(context));
+            self.supporting.report_unlock_error(error);
+        }
     }
 
     fn unlock_demo(&mut self) {
@@ -298,12 +430,11 @@ impl PasswordsApp {
                 }
                 vault::Effect::CopyText { text, .. } => {
                     let text = wsecret_core::Zeroizing::new(text);
-                    match self.clipboard.copy_text(&text) {
-                        Ok(()) => self.vault.clear_action_error(),
-                        Err(error) => self
-                            .vault
-                            .report_action_error(format!("Copy failed: {error}")),
-                    }
+                    let serial = self.clipboard.begin_copy();
+                    context.spawn_background(move |_| Msg::ClipboardCopyFinished {
+                        serial,
+                        result: wsecret_ops::clipboard::copy(&text),
+                    });
                     context.spawn_background(|_| {
                         std::thread::sleep(Duration::from_millis(100));
                         Msg::RestoreOverflowFocus
@@ -337,6 +468,17 @@ impl PasswordsApp {
         context: Option<&ComponentContext<Self>>,
     ) {
         for effect in effects {
+            if matches!(
+                &effect,
+                supporting::Effect::UnlockWithPassphrase(_) | supporting::Effect::UnlockWithHello
+            ) {
+                if let Err(error) =
+                    confirm_capture_exclusion(self.demo_mode, protect_passwords_window)
+                {
+                    self.supporting.report_unlock_error(error);
+                    continue;
+                }
+            }
             match effect {
                 supporting::Effect::SaveItem(item) => {
                     if let Some(session) = self.vault.store().real_connection() {
@@ -463,7 +605,7 @@ impl PasswordsApp {
                         ));
                     }
                 }
-                supporting::Effect::LockNow => self.lock_now(),
+                supporting::Effect::LockNow => self.lock_now(context),
                 supporting::Effect::UnlockDemo => self.unlock_demo(),
                 // Native invoking buttons own and open these attached flyouts.
                 supporting::Effect::ShowProfileFlyout
@@ -536,7 +678,7 @@ impl Component for PasswordsApp {
             hotkey_failed: false,
             hotkey_event: Default::default(),
             passphrase_input: ElementRef::new(),
-            clipboard: SystemClipboard,
+            clipboard: ClipboardState::default(),
             website: SystemWebsite,
             inactivity: InactivityClock::new(Duration::from_secs(5 * 60)),
             platform_preferences,
@@ -563,7 +705,7 @@ impl Component for PasswordsApp {
                 DemoState::Editor => {
                     app.open_dialog_with_context(DialogRequest::EditItem(1), context)
                 }
-                DemoState::Locked => app.lock_now(),
+                DemoState::Locked => app.lock_now(None),
             }
             if input.demo_state == DemoState::Detail {
                 app.shell.open_selected_detail();
@@ -576,6 +718,23 @@ impl Component for PasswordsApp {
     }
 
     fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
+        let secret_transition = matches!(
+            &message,
+            Msg::QuickToggle
+                | Msg::QuickFocus
+                | Msg::QuickSearch(_)
+                | Msg::QuickChoose(_)
+                | Msg::Shell(_)
+                | Msg::Vault(_)
+                | Msg::Supporting(_)
+                | Msg::CodeMaterialFinished { .. }
+                | Msg::SaveFinished { .. }
+                | Msg::PositionWindow(_)
+                | Msg::ColorSchemeChanged(_)
+        );
+        if secret_transition {
+            self.guard_secret_transition(context);
+        }
         if !matches!(message, Msg::InactivityTick | Msg::HotkeyPoll | Msg::QuickFocus | Msg::CloseRequested) {
             self.inactivity.record_activity();
         }
@@ -652,7 +811,7 @@ impl Component for PasswordsApp {
                 self.vault.reconcile_selection(&mut self.shared);
                 for effect in effects {
                     match effect {
-                        shell::Effect::Lock => self.lock_now(),
+                        shell::Effect::Lock => self.lock_now(Some(context)),
                         shell::Effect::OpenDialog(request) => {
                             self.open_dialog_with_context(request, context)
                         }
@@ -735,6 +894,13 @@ impl Component for PasswordsApp {
             }
             Msg::HelloDisableFinished { .. } => {}
             Msg::UnlockFinished { generation, result } if generation == self.store_generation => {
+                // The HWND may have been recreated while the KDF or Hello gesture
+                // was in flight. Do not install the opened store without a fresh
+                // apply/read-back; dropping `store` wipes the uninstalled session.
+                let result = result.and_then(|store| {
+                    confirm_capture_exclusion(self.demo_mode, protect_passwords_window)
+                        .map(|()| store)
+                });
                 match result {
                     Ok(store) => {
                         self.store_generation = self.store_generation.wrapping_add(1);
@@ -763,6 +929,45 @@ impl Component for PasswordsApp {
                 }
             }
             Msg::UnlockFinished { .. } => {}
+            Msg::ClipboardCopyFinished { serial, result } => match result {
+                Ok(stamp) => {
+                    let copy = ClipboardCopy { serial, stamp };
+                    let current = self.clipboard.finish_copy(copy);
+                    Self::schedule_clipboard_clear(context, copy);
+                    if current {
+                        wsecret_ops::clipboard::remember_pending(stamp);
+                        self.vault.clear_action_error();
+                    } else if self.shared.locked {
+                        // Lock invalidated an in-flight copy before its stamp was
+                        // known. Remove that late copy now, without waiting 30 s.
+                        Self::clear_clipboard(context, copy);
+                    }
+                }
+                Err(error) => {
+                    if self.clipboard.is_latest(serial) && !self.shared.locked {
+                        self.vault
+                            .report_action_error(format!("Copy failed: {error}"));
+                        if let Some(previous) = self.clipboard.fail_copy(serial) {
+                            // Starting this copy retired the previous timer. If the
+                            // replacement failed, do not leave the old secret behind.
+                            wsecret_ops::clipboard::forget_pending();
+                            Self::clear_clipboard(context, previous);
+                        }
+                    }
+                }
+            },
+            Msg::ClipboardClearDue { serial, stamp } => {
+                let copy = ClipboardCopy { serial, stamp };
+                if self.clipboard.should_clear(copy) {
+                    Self::clear_clipboard(context, copy);
+                }
+            }
+            Msg::ClipboardClearFinished { serial, stamp } => {
+                if self.clipboard.finish_clear(ClipboardCopy { serial, stamp }) {
+                    // A stale completion must not forget a newer pending stamp.
+                    wsecret_ops::clipboard::forget_pending();
+                }
+            }
             Msg::CodeMaterialFinished { generation, result }
                 if generation == self.store_generation && !self.shared.locked =>
             {
@@ -881,7 +1086,7 @@ impl Component for PasswordsApp {
                         .tick_codes(&self.shared, wsecret_core::totp::unix_now());
                 }
                 if !self.shared.locked && self.inactivity.is_expired() {
-                    self.lock_now();
+                    self.lock_now(Some(context));
                 }
                 Self::schedule_inactivity_tick(context);
             }
@@ -1058,7 +1263,7 @@ mod tests {
             hotkey_failed: false,
             hotkey_event: Default::default(),
             passphrase_input: ElementRef::new(),
-            clipboard: SystemClipboard,
+            clipboard: ClipboardState::default(),
             website: SystemWebsite,
             inactivity: InactivityClock::new(Duration::from_secs(300)),
             platform_preferences: crate::ui::passwords::sys::PlatformPreferences::default(),
@@ -1097,7 +1302,7 @@ mod tests {
         assert!(app.supporting.active_dialog().is_some());
         assert!(app.vault.is_password_revealed(1));
 
-        app.lock_now();
+        app.lock_now(None);
         assert!(app.shared.locked);
         assert!(app.supporting.active_dialog().is_none());
         assert!(app.vault.revealed_password_id().is_none());
@@ -1107,5 +1312,75 @@ mod tests {
         assert_eq!(app.shared.selected_id, None);
         assert!(app.shared.container_path.is_empty());
         assert!(app.vault.revealed_password_id().is_none());
+    }
+
+    #[test]
+    fn real_unlock_requires_a_fresh_actionable_capture_confirmation() {
+        assert!(confirm_capture_exclusion(false, || Ok(0x11)).is_ok());
+
+        // A later refusal is not hidden by an earlier successful probe.
+        let error = confirm_capture_exclusion(false, || {
+            Err("GetWindowDisplayAffinity was refused".to_string())
+        })
+        .unwrap_err();
+        assert!(error.contains("WDA_EXCLUDEFROMCAPTURE"), "{error}");
+        assert!(error.contains("will not show secrets"), "{error}");
+        assert!(error.contains("update Windows"), "{error}");
+        assert!(error.contains("wsecret show"), "{error}");
+    }
+
+    #[test]
+    fn fictional_demo_unlock_does_not_probe_capture_exclusion() {
+        confirm_capture_exclusion(true, || {
+            panic!("fictional demo evidence must remain capturable")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn clipboard_serial_ignores_stale_timers_and_clear_results() {
+        let mut state = ClipboardState::default();
+        let first = ClipboardCopy {
+            serial: state.begin_copy(),
+            stamp: [1; 20],
+        };
+        assert!(state.finish_copy(first));
+        assert!(state.should_clear(first));
+
+        let second = ClipboardCopy {
+            serial: state.begin_copy(),
+            stamp: [2; 20],
+        };
+        assert!(!state.should_clear(first));
+        assert!(!state.finish_copy(first));
+        assert!(state.finish_copy(second));
+        assert!(!state.should_clear(first));
+        assert!(state.should_clear(second));
+
+        // A late clear for the first copy cannot retire the second copy's stamp.
+        assert!(!state.finish_clear(first));
+        assert!(state.should_clear(second));
+        assert!(state.finish_clear(second));
+        assert!(!state.should_clear(second));
+    }
+
+    #[test]
+    fn lock_takes_the_pending_stamp_and_invalidates_in_flight_copies() {
+        let mut state = ClipboardState::default();
+        let copied = ClipboardCopy {
+            serial: state.begin_copy(),
+            stamp: [3; 20],
+        };
+        assert!(state.finish_copy(copied));
+        let in_flight = ClipboardCopy {
+            serial: state.begin_copy(),
+            stamp: [4; 20],
+        };
+
+        assert_eq!(state.take_for_lock(), Some(copied));
+        assert!(!state.finish_copy(in_flight));
+        assert!(!state.should_clear(copied));
+        assert!(!state.should_clear(in_flight));
+        assert!(!state.finish_clear(copied));
     }
 }

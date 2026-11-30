@@ -15,8 +15,8 @@ use super::codes::{CodeConfiguration, CodeIndex};
 use super::hierarchy::RecordId;
 
 use crate::ui::passwords::contracts::{
-    ClipboardService, Collection, StoreError, StoreEvent, VaultItem, VaultItemId, VaultItemType,
-    VaultStore, WebsiteService,
+    Collection, StoreError, StoreEvent, VaultItem, VaultItemId, VaultItemType, VaultStore,
+    WebsiteService,
 };
 
 /// A Passwords-model view over the real wsecret encrypted store.
@@ -113,12 +113,21 @@ impl RealVaultStore {
                 .ok_or_else(|| {
                     "That entry no longer exists; unlock and refresh the vault.".to_string()
                 })?;
-            crate::vault::replace_password_entry(
-                &session,
-                &old_name,
-                &item.title,
-                secret.as_bytes(),
-            )?;
+            let original = crate::vault::secret_bytes(&session, &old_name)?;
+            let stored_value = if std::str::from_utf8(original.as_slice()).is_ok() {
+                secret.as_bytes()
+            } else {
+                let displayed = String::from_utf8_lossy(original.as_slice());
+                if secret.as_str() != displayed.as_ref() {
+                    return Err(
+                        "binary secrets cannot be edited in Passwords; rename without changing \
+                         the value, or use `wsecret update` from the CLI"
+                            .to_string(),
+                    );
+                }
+                original.as_slice()
+            };
+            crate::vault::replace_password_entry(&session, &old_name, &item.title, stored_value)?;
         }
         item.id = stable_id(&item.title);
         if item.is_favorite { wsecret_ops::preferences::write_string(FAVORITES_KEY, &favorite_key(session.path(), item.id), "1")
@@ -294,23 +303,6 @@ fn collection_for_name(name: &str) -> Collection {
 }
 
 #[derive(Debug, Default)]
-pub struct SystemClipboard;
-
-impl ClipboardService for SystemClipboard {
-    fn copy_text(&mut self, text: &str) -> Result<(), String> {
-        let stamp = wsecret_ops::clipboard::copy(text)?;
-        wsecret_ops::clipboard::remember_pending(stamp);
-        Ok(())
-    }
-}
-
-impl Drop for SystemClipboard {
-    fn drop(&mut self) {
-        let _ = wsecret_ops::clipboard::clear_pending();
-    }
-}
-
-#[derive(Debug, Default)]
 pub struct SystemWebsite;
 
 impl WebsiteService for SystemWebsite {
@@ -440,5 +432,66 @@ mod tests {
             .any(|item| { item.title == "Personal/new" && item.dummy_password == "new-secret" }));
         drop(reopened);
         let _ = std::fs::remove_dir_all(path.parent().expect("temporary parent"));
+    }
+
+    #[test]
+    fn renaming_a_binary_secret_preserves_every_byte() {
+        let path = scratch();
+        let original = [0xff, 0x80, 0x00, b'k', 0xfe];
+        let mut store = Store::create(&path, wsecret_core::format::DEFAULT_OPSLIMIT)
+            .expect("create binary store");
+        let key = store.unlock(b"pw");
+        store
+            .insert(
+                &key,
+                &Entry::new(b"Binary/key", &original).expect("binary entry"),
+            )
+            .expect("insert binary entry");
+        drop(store);
+
+        let opened = RealVaultStore::open(path.clone(), b"pw".to_vec()).expect("open binary store");
+        assert!(opened.items()[0].dummy_password.contains('\u{fffd}'));
+        let mut edited = opened.items()[0].clone();
+        edited.title = "Binary/renamed".to_string();
+        let session = opened.session.clone().expect("unlocked session");
+        RealVaultStore::commit(session, edited).expect("rename without changing the value");
+        drop(opened);
+
+        assert_stored_secret(&path, b"Binary/renamed", &original);
+        let _ = std::fs::remove_dir_all(path.parent().expect("temporary parent"));
+    }
+
+    #[test]
+    fn editing_a_binary_secret_is_refused_without_replacing_it() {
+        let path = scratch();
+        let original = [0xff, 0x80, 0x00, b'k', 0xfe];
+        let mut store = Store::create(&path, wsecret_core::format::DEFAULT_OPSLIMIT)
+            .expect("create binary store");
+        let key = store.unlock(b"pw");
+        store
+            .insert(
+                &key,
+                &Entry::new(b"Binary/key", &original).expect("binary entry"),
+            )
+            .expect("insert binary entry");
+        drop(store);
+
+        let opened = RealVaultStore::open(path.clone(), b"pw".to_vec()).expect("open binary store");
+        let mut edited = opened.items()[0].clone();
+        edited.dummy_password = "replacement".to_string();
+        let session = opened.session.clone().expect("unlocked session");
+        let error = RealVaultStore::commit(session, edited).expect_err("reject binary edit");
+        assert!(error.contains("binary secrets cannot be edited"));
+        drop(opened);
+
+        assert_stored_secret(&path, b"Binary/key", &original);
+        let _ = std::fs::remove_dir_all(path.parent().expect("temporary parent"));
+    }
+
+    fn assert_stored_secret(path: &std::path::Path, name: &[u8], expected: &[u8]) {
+        let store = Store::open(path).expect("reopen binary store");
+        let key = store.unlock(b"pw");
+        let entry = store.require(&key, name).expect("decrypt binary entry");
+        assert_eq!(entry.secret(), expected);
     }
 }
