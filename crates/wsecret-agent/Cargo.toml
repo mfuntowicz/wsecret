@@ -1,6 +1,6 @@
 [package]
 name = "wsecret-agent"
-description = "L1 per-user, headless OpenSSH agent with Ed25519 in-process key custody"
+description = "Per-user OpenSSH agent with L1 process and L2 VBS-enclave Ed25519 custody"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 # D7: reviewed Ed25519 implementation; no new cryptography or key format.
 ed25519-dalek = "2"
+sha2 = "0.10"
 wsecret-core = { workspace = true }
 wsecret-ssh = { workspace = true }
 

@@ -488,6 +488,7 @@ name = "wsecret-agent"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "sha2",
  "wsecret-core",
  "wsecret-ssh",
 ]

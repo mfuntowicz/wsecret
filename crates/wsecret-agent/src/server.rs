@@ -1,14 +1,14 @@
 //! Native listener, connection workers, request deadlines and clean shutdown.
 
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use wsecret_core::Zeroizing;
 use wsecret_ssh::proto;
 
-use crate::custody::KeyStore;
+use crate::backend::{CustodyConfig, CustodyRouter, CustodyStatus};
 use crate::error::{Error, Result};
 use crate::sys::{Accept, Listener, PipeStream, Shutdown};
 
@@ -42,16 +42,30 @@ pub struct AgentServer {
     config: ServerConfig,
     shutdown: Shutdown,
     listener: Option<Listener>,
+    custody: Option<Arc<CustodyRouter>>,
+    status: CustodyStatus,
 }
 
 impl AgentServer {
-    /// Bind the first owner-only pipe instance with default limits.
+    /// Bind L1 with default limits, preserving the original compatible default.
     pub fn bind(path: &str) -> Result<Self> {
         Self::bind_with_config(path, ServerConfig::default())
     }
 
-    /// Bind the first owner-only pipe instance with explicit limits.
+    /// Bind L1 with explicit limits.
     pub fn bind_with_config(path: &str, config: ServerConfig) -> Result<Self> {
+        Self::bind_with_custody(path, config, CustodyConfig::default())
+    }
+
+    /// Construct the selected custody backend before binding a pipe. Required
+    /// enclave failures therefore fail closed before private input is accepted.
+    pub fn bind_with_custody(
+        path: &str,
+        config: ServerConfig,
+        custody: CustodyConfig,
+    ) -> Result<Self> {
+        let router = CustodyRouter::new(&custody)?;
+        let status = router.status();
         let listener = Listener::bind(path, true)
             .map_err(|error| Error::io("creating the owner-scoped agent pipe", error))?;
         Ok(Self {
@@ -60,12 +74,28 @@ impl AgentServer {
             shutdown: Shutdown::new()
                 .map_err(|error| Error::io("creating the agent shutdown event", error))?,
             listener: Some(listener),
+            custody: Some(router),
+            status,
         })
     }
 
     /// The explicit native endpoint this server owns.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Actual backend selected after capability and signed-image probing.
+    pub fn custody_status(&self) -> CustodyStatus {
+        self.status
+    }
+
+    /// Non-secret enclave address range for isolation diagnostics and tests.
+    pub fn enclave_region(&self) -> Option<(usize, usize)> {
+        #[cfg(windows)]
+        if let Some(custody) = &self.custody {
+            return custody.enclave_region();
+        }
+        None
     }
 
     /// Clone the token that cleanly stops acceptance and all in-flight I/O.
@@ -75,15 +105,15 @@ impl AgentServer {
 
     /// Serve until [`Shutdown::request`], then disconnect clients and wipe keys.
     pub fn run(mut self) -> Result<()> {
-        let store = Arc::new(Mutex::new(KeyStore::new()));
+        let store = self.custody.take().ok_or(Error::WorkerTerminated)?;
         let result = self.run_loop(&store);
         self.shutdown.request();
-        // Arc drops after every worker is joined, so all SigningKeys are wiped
-        // before run returns, including when listener creation or a worker fails.
+        // Arc drops after every worker is joined, so L1 keys are wiped and L2
+        // clears/terminates before run returns, including worker failures.
         result
     }
 
-    fn run_loop(&mut self, store: &Arc<Mutex<KeyStore>>) -> Result<()> {
+    fn run_loop(&mut self, store: &Arc<CustodyRouter>) -> Result<()> {
         let mut listener = self.listener.take().ok_or(Error::WorkerTerminated)?;
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
         let result = loop {
@@ -153,7 +183,7 @@ fn reap_workers(workers: &mut Vec<JoinHandle<()>>) -> Result<()> {
 
 fn serve_connection(
     mut stream: PipeStream,
-    store: Arc<Mutex<KeyStore>>,
+    store: Arc<CustodyRouter>,
     shutdown: Shutdown,
     timeout: Duration,
 ) {
@@ -174,10 +204,7 @@ fn serve_connection(
             Err(_) => return,
         };
         let response = match proto::decode_request(&payload) {
-            Ok(request) => match store.lock() {
-                Ok(mut keys) => keys.dispatch(request).unwrap_or_else(|_| failure()),
-                Err(_) => failure(),
-            },
+            Ok(request) => store.dispatch(request).unwrap_or_else(|_| failure()),
             Err(_) => failure(),
         };
         if write_response(&mut stream, &response, timeout).is_err() {
@@ -213,18 +240,29 @@ fn deadline_after(timeout: Duration) -> Instant {
 pub struct RunningAgent {
     shutdown: Shutdown,
     join: Option<JoinHandle<Result<()>>>,
+    status: CustodyStatus,
 }
 
 impl RunningAgent {
-    /// Bind and start a server on a unique caller-selected endpoint.
+    /// Bind and start an L1 server on a unique caller-selected endpoint.
     pub fn start(path: &str) -> Result<Self> {
         Self::start_with_config(path, ServerConfig::default())
     }
 
-    /// Bind and start a server with explicit limits.
+    /// Bind and start an L1 server with explicit limits.
     pub fn start_with_config(path: &str, config: ServerConfig) -> Result<Self> {
-        let server = AgentServer::bind_with_config(path, config)?;
+        Self::start_with_custody(path, config, CustodyConfig::default())
+    }
+
+    /// Bind and start with explicit custody/fallback policy.
+    pub fn start_with_custody(
+        path: &str,
+        config: ServerConfig,
+        custody: CustodyConfig,
+    ) -> Result<Self> {
+        let server = AgentServer::bind_with_custody(path, config, custody)?;
         let shutdown = server.shutdown_handle();
+        let status = server.custody_status();
         let join = thread::Builder::new()
             .name("wsecret-agent-listener".to_string())
             .spawn(move || server.run())
@@ -232,7 +270,13 @@ impl RunningAgent {
         Ok(Self {
             shutdown,
             join: Some(join),
+            status,
         })
+    }
+
+    /// Actual active custody backend and fallback state.
+    pub fn custody_status(&self) -> CustodyStatus {
+        self.status
     }
 
     /// Stop the server, join every worker and return any listener/worker error.

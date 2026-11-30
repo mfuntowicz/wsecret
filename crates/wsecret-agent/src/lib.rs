@@ -1,9 +1,11 @@
-//! `wsecret-agent`: the L1, ordinary-Windows OpenSSH agent.
+//! `wsecret-agent`: L1 host-memory and L2 VBS-enclave OpenSSH custody.
 //!
-//! The headless server speaks the stock `PROTOCOL.agent` framing over a
-//! per-user named pipe and implements Ed25519 add, list, remove and sign. It
-//! reuses `wsecret-ssh`'s client, key and wire codecs. No Windows Hello, VBS,
-//! TPM, key store file, new cryptographic algorithm or new key format is used.
+//! The headless server speaks stock `PROTOCOL.agent` framing over a per-user
+//! named pipe and implements Ed25519 add, list, remove and sign. L1 remains the
+//! compatible default. Explicit L2 selection loads a signed, volatile VBS
+//! enclave; private seeds cross its provisioning ABI once and only public
+//! identity data and signatures return. No Hello, persistence, ECDH, new key
+//! format or new SSH algorithm is used.
 //!
 //! # Endpoint and stock OpenSSH
 //!
@@ -34,6 +36,20 @@
 //! ordinary dropped-buffer residue; they do not turn L1 into hardware-backed or
 //! enclave-backed custody. L1 also has no per-use authorization or confirmation.
 //!
+//! # Volatile VBS custody (L2)
+//!
+//! `--custody enclave` requires a signed, non-debug primary image and fails
+//! before binding the agent pipe if VBS, image deployment or the identity
+//! self-check fails. `--custody auto` makes the L1 fallback explicitly visible
+//! in [`CustodyStatus`]. An L2 private seed crosses the VTL0 provisioning buffer
+//! once and all host copies are zeroized after dispatch; only public identities
+//! and Ed25519 signatures cross back. Keys disappear on shutdown. L2 has no
+//! per-use Hello authorization, so the owner pipe still permits same-user silent
+//! signing, but ordinary host-memory scans cannot retrieve the enclave-resident
+//! seed after provisioning. Production isolation requires a production-signed
+//! image; a rejected test signature never selects a simulated or L1 backend in
+//! required-enclave mode.
+//!
 //! # Robustness
 //!
 //! Frames are bounded before allocation, every request is parsed exactly,
@@ -48,12 +64,17 @@
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
 
+extern crate alloc;
+
+mod backend;
 mod custody;
+mod enclave_abi;
 mod error;
 mod server;
 #[allow(unsafe_code)]
 mod sys;
 
+pub use backend::{probe_custody, CustodyBackendKind, CustodyConfig, CustodyMode, CustodyStatus};
 pub use custody::KeyStore;
 pub use error::{Error, Result};
 pub use server::{AgentServer, RunningAgent, ServerConfig, DEFAULT_REQUEST_TIMEOUT};

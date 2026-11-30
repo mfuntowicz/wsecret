@@ -697,7 +697,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
-fn current_user_sid() -> io::Result<String> {
+pub(crate) fn current_user_sid() -> io::Result<String> {
     // GetCurrentProcessToken() is the pseudo-handle (HANDLE)-4 and must not close.
     let token = usize::MAX.wrapping_sub(3) as RawHandle;
     let mut needed = 0u32;

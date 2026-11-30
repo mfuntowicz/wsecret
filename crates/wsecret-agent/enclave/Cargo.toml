@@ -1,0 +1,29 @@
+[package]
+name = "wsecret-enclave"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "ISC"
+publish = false
+build = "build.rs"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = false
