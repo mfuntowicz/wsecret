@@ -4,6 +4,7 @@ members = [
     "crates/hydrogen-sys",
     "crates/wsecret-core",
     "crates/wsecret-ssh",
+    "crates/wsecret-agent",
     "crates/wsecret-ops",
     "crates/wsecret-import",
     "crates/wsecret-cli",
@@ -22,6 +23,7 @@ publish = false
 hydrogen-sys = { path = "crates/hydrogen-sys" }
 wsecret-core = { path = "crates/wsecret-core" }
 wsecret-ssh = { path = "crates/wsecret-ssh" }
+wsecret-agent = { path = "crates/wsecret-agent" }
 wsecret-ops = { path = "crates/wsecret-ops" }
 wsecret-import = { path = "crates/wsecret-import" }
 wsecret-cli = { path = "crates/wsecret-cli" }

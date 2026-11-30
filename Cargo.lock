@@ -484,6 +484,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wsecret-agent"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "wsecret-core",
+ "wsecret-ssh",
+]
+
+[[package]]
 name = "wsecret-app"
 version = "0.1.0"
 dependencies = [

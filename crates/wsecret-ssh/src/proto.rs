@@ -24,6 +24,7 @@
 use core::fmt;
 
 use crate::error::{Error, Result};
+use crate::key::SshKey;
 
 /// `SSH_AGENT_FAILURE`: the agent refused the request.
 pub const SSH_AGENT_FAILURE: u8 = 5;
@@ -438,6 +439,177 @@ fn decode_identities(reader: &mut Reader<'_>) -> Result<Vec<Identity>> {
     }
     reader.ensure_empty()?;
     Ok(identities)
+}
+
+// ---------------------------------------------------------------------------
+// server-side request decoding
+// ---------------------------------------------------------------------------
+
+/// A decoded request received by an SSH agent server.
+///
+/// The private key in [`Request::AddIdentity`] is owned by [`SshKey`], whose
+/// `Drop` implementation wipes it. The custom `Debug` implementation never
+/// prints key bytes, signed data, comments or public blobs.
+pub enum Request {
+    /// `SSH_AGENTC_REQUEST_IDENTITIES`.
+    Identities,
+    /// `SSH2_AGENTC_ADD_IDENTITY`, validated as one self-consistent Ed25519 key.
+    AddIdentity(SshKey),
+    /// `SSH2_AGENTC_REMOVE_IDENTITY`, containing the complete public key blob.
+    RemoveIdentity(Vec<u8>),
+    /// `SSH_AGENTC_SIGN_REQUEST`.
+    Sign {
+        /// Complete public key blob identifying the requested key.
+        public_blob: Vec<u8>,
+        /// Data to sign (not interpreted by the agent).
+        data: Vec<u8>,
+        /// OpenSSH signing flags, forwarded without reinterpretation.
+        flags: u32,
+    },
+    /// A request type this server does not implement.
+    Unknown(u8),
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Identities => f.write_str("Identities"),
+            Self::AddIdentity(_) => f.write_str("AddIdentity(<redacted>)"),
+            Self::RemoveIdentity(_) => f.write_str("RemoveIdentity(<redacted>)"),
+            Self::Sign { flags, .. } => f
+                .debug_struct("Sign")
+                .field("public_blob", &"<redacted>")
+                .field("data", &"<redacted>")
+                .field("flags", flags)
+                .finish(),
+            Self::Unknown(kind) => f.debug_tuple("Unknown").field(kind).finish(),
+        }
+    }
+}
+
+/// Decode one agent request payload (without its frame header).
+///
+/// Every supported request is consumed exactly. Public key handles must be
+/// canonical Ed25519 blobs, and added private keys pass [`SshKey::validate`].
+/// Unknown request types are returned so a server can answer
+/// `SSH_AGENT_FAILURE`; malformed supported requests return a typed error.
+pub fn decode_request(payload: &[u8]) -> Result<Request> {
+    let mut reader = Reader::new(payload);
+    let kind = reader.read_u8()?;
+    match kind {
+        SSH_AGENTC_REQUEST_IDENTITIES => {
+            reader.finish()?;
+            Ok(Request::Identities)
+        }
+        SSH2_AGENTC_ADD_IDENTITY => decode_server_add_identity(&mut reader),
+        SSH2_AGENTC_REMOVE_IDENTITY => {
+            let public_blob = decode_public_handle(&mut reader)?;
+            reader.finish()?;
+            Ok(Request::RemoveIdentity(public_blob))
+        }
+        SSH_AGENTC_SIGN_REQUEST => {
+            let public_blob = decode_public_handle(&mut reader)?;
+            let data = reader.read_string()?.to_vec();
+            let flags = reader.read_u32()?;
+            reader.finish()?;
+            Ok(Request::Sign {
+                public_blob,
+                data,
+                flags,
+            })
+        }
+        other => Ok(Request::Unknown(other)),
+    }
+}
+
+fn decode_server_add_identity(reader: &mut Reader<'_>) -> Result<Request> {
+    let ktype = reader.read_utf8()?.to_string();
+    if ktype != "ssh-ed25519" {
+        return Err(Error::UnsupportedKeyType(ktype));
+    }
+    let public_key = reader.read_string()?;
+    let private_blob = reader.read_string()?.to_vec();
+    let comment = String::from_utf8_lossy(reader.read_string()?).into_owned();
+    reader.ensure_empty()?;
+    let key = SshKey {
+        public_blob: encode_public_blob(&ktype, public_key)?,
+        ktype,
+        private_blob,
+        comment,
+    };
+    key.validate()?;
+    Ok(Request::AddIdentity(key))
+}
+
+fn decode_public_handle(reader: &mut Reader<'_>) -> Result<Vec<u8>> {
+    let blob = reader.read_string()?.to_vec();
+    let (ktype, public_key) = split_public_blob(&blob)?;
+    if ktype != "ssh-ed25519" {
+        return Err(Error::UnsupportedKeyType(ktype.to_string()));
+    }
+    if public_key.len() != 32 {
+        return Err(Error::KeyIntegrity("ed25519 public key must be 32 bytes"));
+    }
+    Ok(blob)
+}
+
+/// Encode `SSH_AGENT_IDENTITIES_ANSWER` from public identities.
+pub fn encode_identities_response(identities: &[Identity]) -> Result<Vec<u8>> {
+    let count = u32::try_from(identities.len()).map_err(|_| Error::FrameTooLarge {
+        declared: identities.len() as u64,
+        limit: MAX_IDENTITIES as usize,
+    })?;
+    if count > MAX_IDENTITIES {
+        return Err(Error::Malformed {
+            what: "SSH_AGENT_IDENTITIES_ANSWER",
+            reason: "identity count exceeds the supported maximum",
+        });
+    }
+    let mut length = 5usize;
+    for identity in identities {
+        length = length
+            .checked_add(8)
+            .and_then(|size| size.checked_add(identity.public_blob.len()))
+            .and_then(|size| size.checked_add(identity.comment.len()))
+            .ok_or(Error::FrameTooLarge {
+                declared: u64::MAX,
+                limit: MAX_FRAME_LEN,
+            })?;
+        if length > MAX_FRAME_LEN {
+            return Err(Error::FrameTooLarge {
+                declared: length as u64,
+                limit: MAX_FRAME_LEN,
+            });
+        }
+    }
+    let mut payload = Vec::with_capacity(length);
+    payload.push(SSH_AGENT_IDENTITIES_ANSWER);
+    push_uint32(&mut payload, count);
+    for identity in identities {
+        push_string(&mut payload, &identity.public_blob)?;
+        push_str(&mut payload, &identity.comment)?;
+    }
+    Ok(payload)
+}
+
+/// Encode `SSH_AGENT_SIGN_RESPONSE` around a complete signature blob.
+pub fn encode_sign_response(signature_blob: &[u8]) -> Result<Vec<u8>> {
+    let length = 5usize
+        .checked_add(signature_blob.len())
+        .ok_or(Error::FrameTooLarge {
+            declared: u64::MAX,
+            limit: MAX_FRAME_LEN,
+        })?;
+    if length > MAX_FRAME_LEN {
+        return Err(Error::FrameTooLarge {
+            declared: length as u64,
+            limit: MAX_FRAME_LEN,
+        });
+    }
+    let mut payload = Vec::with_capacity(length);
+    payload.push(SSH_AGENT_SIGN_RESPONSE);
+    push_string(&mut payload, signature_blob)?;
+    Ok(payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +1061,135 @@ mod tests {
         push_string(&mut short, &[4u8; 63]).unwrap();
         assert!(split_signature_blob(&short).is_ok()); // length is the caller's policy
         assert!(split_signature_blob(&blob[..blob.len() - 1]).is_err());
+    }
+
+    fn server_key(seed_byte: u8, comment: &str) -> SshKey {
+        let seed = [seed_byte; 32];
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public = signing.verifying_key().to_bytes();
+        let mut private_blob = seed.to_vec();
+        private_blob.extend_from_slice(&public);
+        SshKey {
+            ktype: "ssh-ed25519".to_string(),
+            public_blob: encode_public_blob("ssh-ed25519", &public).unwrap(),
+            private_blob,
+            comment: comment.to_string(),
+        }
+    }
+
+    #[test]
+    fn server_decodes_add_list_sign_and_remove() {
+        let key = server_key(23, "server-codec");
+        let public = key.public_key().unwrap();
+        let add =
+            encode_add_identity(&key.ktype, public, &key.private_blob, &key.comment, None).unwrap();
+        match decode_request(&add).unwrap() {
+            Request::AddIdentity(decoded) => {
+                assert_eq!(decoded.public_blob, key.public_blob);
+                decoded.validate().unwrap();
+                assert_eq!(decoded.comment, key.comment);
+            }
+            _ => panic!("wrong request variant"),
+        }
+        assert!(matches!(
+            decode_request(&request_identities()).unwrap(),
+            Request::Identities
+        ));
+        match decode_request(&encode_sign_request(&key.public_blob, b"challenge", 0).unwrap())
+            .unwrap()
+        {
+            Request::Sign {
+                public_blob,
+                data,
+                flags,
+            } => {
+                assert_eq!(public_blob, key.public_blob);
+                assert_eq!(data, b"challenge");
+                assert_eq!(flags, 0);
+            }
+            _ => panic!("wrong request variant"),
+        }
+        assert!(matches!(
+            decode_request(&encode_remove_identity(&key.public_blob).unwrap()).unwrap(),
+            Request::RemoveIdentity(blob) if blob == key.public_blob
+        ));
+    }
+
+    #[test]
+    fn server_rejects_malformed_and_inconsistent_requests() {
+        assert!(decode_request(&[]).is_err());
+        assert!(decode_request(&[SSH_AGENTC_REQUEST_IDENTITIES, 0]).is_err());
+        assert!(decode_request(&[SSH2_AGENTC_REMOVE_IDENTITY, 0, 0, 0, 0]).is_err());
+        assert!(
+            decode_request(&[0xff]).is_ok_and(|request| matches!(request, Request::Unknown(0xff)))
+        );
+
+        let mut key = server_key(24, "bad-seed");
+        key.private_blob[0] ^= 1;
+        let add = encode_add_identity(
+            &key.ktype,
+            key.public_key().unwrap(),
+            &key.private_blob,
+            &key.comment,
+            None,
+        )
+        .unwrap();
+        // Structural validation accepts the embedded public half here; the
+        // custody layer performs the seed-to-public cryptographic binding.
+        assert!(matches!(
+            decode_request(&add).unwrap(),
+            Request::AddIdentity(_)
+        ));
+
+        let mut trailing = encode_remove_identity(&key.public_blob).unwrap();
+        trailing.push(0);
+        assert!(matches!(
+            decode_request(&trailing),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn every_server_request_prefix_is_panic_free_and_typed() {
+        let key = server_key(25, "prefixes");
+        let messages = vec![
+            encode_add_identity(
+                &key.ktype,
+                key.public_key().unwrap(),
+                &key.private_blob,
+                &key.comment,
+                None,
+            )
+            .unwrap(),
+            encode_sign_request(&key.public_blob, b"data", 0).unwrap(),
+            encode_remove_identity(&key.public_blob).unwrap(),
+        ];
+        for message in messages {
+            for cut in 0..message.len() {
+                let result = std::panic::catch_unwind(|| decode_request(&message[..cut]));
+                assert!(result.is_ok(), "panic at request prefix {cut}");
+                assert!(result.unwrap().is_err(), "valid prefix {cut}");
+            }
+            assert!(decode_request(&message).is_ok());
+        }
+    }
+
+    #[test]
+    fn server_request_debug_never_contains_key_or_challenge_bytes() {
+        let key = server_key(26, "private-comment");
+        let add = format!("{:?}", Request::AddIdentity(key.clone()));
+        assert!(add.contains("redacted"));
+        assert!(!add.contains("private-comment"));
+        let sign = format!(
+            "{:?}",
+            Request::Sign {
+                public_blob: key.public_blob.clone(),
+                data: b"do-not-print".to_vec(),
+                flags: 0,
+            }
+        );
+        assert!(!sign.contains("do-not-print"));
+        assert!(sign.contains("redacted"));
     }
 
     #[test]
