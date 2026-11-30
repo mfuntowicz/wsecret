@@ -8,9 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use wsecret_agent::{
-    probe_hello, CredentialRemoval, Error, HelloAgent, HelloStoreConfig, StoreBinding,
+    probe_hello, CredentialRemoval, CustodyConfig, CustodyMode, Error, HelloAgent,
+    HelloStoreConfig, RunningAgent, ServerConfig, StoreBinding,
 };
-use wsecret_ssh::{proto, SshKey};
+use wsecret_core::Zeroizing;
+use wsecret_ssh::{proto, AgentTransport, PipeTransport, SshKey};
 
 #[test]
 fn hello_capability_probe_never_substitutes_a_lower_tier() {
@@ -84,7 +86,7 @@ fn real_hello_enroll_restart_sign_tamper_and_remove() {
     };
     assert_eq!(identities.len(), 1);
     assert_eq!(identities[0].public_blob, key.public_blob);
-    assert!(!agent.is_unlocked(), "listing must not unseal or prompt");
+    assert!(!agent.is_unlocked(), "listing must not unlock or prompt");
 
     for challenge in [
         b"first exact device payload".as_slice(),
@@ -93,7 +95,7 @@ fn real_hello_enroll_restart_sign_tamper_and_remove() {
         let response = agent
             .dispatch(proto::Request::Sign {
                 public_blob: key.public_blob.clone(),
-                data: challenge.to_vec(),
+                data: Zeroizing::new(challenge.to_vec()),
                 flags: 0,
             })
             .unwrap();
@@ -120,22 +122,16 @@ fn real_hello_enroll_restart_sign_tamper_and_remove() {
         Err(Error::WrongStore)
     ));
 
-    // The final sidecar field is the sealed blob. Public recovery still works,
-    // but a protected operation must fail closed without emitting a signature.
+    // The final sidecar field is the sealed blob. Recovery must reject it before
+    // publishing the public manifest or asking for a Hello proof.
     let mut bytes = std::fs::read(&config.sidecar_path).unwrap();
     let last = bytes.last_mut().unwrap();
     *last ^= 1;
     std::fs::write(&config.sidecar_path, bytes).unwrap();
-    let agent = HelloAgent::open(std::path::Path::new(&image), &config).unwrap();
-    let response = agent
-        .dispatch(proto::Request::Sign {
-            public_blob: key.public_blob.clone(),
-            data: b"tampered seal must fail".to_vec(),
-            flags: 0,
-        })
-        .unwrap();
-    assert_eq!(response, vec![proto::SSH_AGENT_FAILURE]);
-    drop(agent);
+    assert!(matches!(
+        HelloAgent::open(std::path::Path::new(&image), &config),
+        Err(Error::EnrollmentStale | Error::EnrollmentCorrupt(_))
+    ));
 
     let removed = HelloAgent::remove_enrollment(&config).unwrap();
     assert!(matches!(
@@ -143,4 +139,77 @@ fn real_hello_enroll_restart_sign_tamper_and_remove() {
         CredentialRemoval::Deleted | CredentialRemoval::AlreadyGone
     ));
     cleanup.armed = false;
+}
+
+#[test]
+#[ignore = "requires WSECRET_TEST_ENCLAVE_IMAGE and an interactive disposable Hello prompt"]
+fn running_agent_stop_cancels_in_flight_hello_sign_with_failure() {
+    let image = std::env::var_os("WSECRET_TEST_ENCLAVE_IMAGE")
+        .expect("set WSECRET_TEST_ENCLAVE_IMAGE to a disposable test-signed image");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sidecar = std::env::temp_dir().join(format!(
+        "wsecret-agent-cancel-{}-{nonce}.agent.hello",
+        std::process::id()
+    ));
+    let pipe = format!(
+        r"\\.\pipe\wsecret-agent-cancel-{}-{nonce}",
+        std::process::id()
+    );
+    let config = HelloStoreConfig::new(sidecar, StoreBinding::new([0x61; 32], 100_000));
+    let mut cleanup = Cleanup {
+        config: config.clone(),
+        armed: true,
+    };
+    let key = SshKey::generate_ed25519("disposable-hello-cancellation").unwrap();
+    let enrolled = HelloAgent::enroll(
+        std::path::Path::new(&image),
+        &config,
+        std::slice::from_ref(&key),
+    )
+    .unwrap();
+    drop(enrolled);
+    let running = RunningAgent::start_with_custody(
+        &pipe,
+        ServerConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            max_clients: 1,
+        },
+        CustodyConfig::new(CustodyMode::RequireHello)
+            .with_enclave_image(PathBuf::from(&image))
+            .with_hello_store(config.clone()),
+    )
+    .unwrap();
+
+    let mut client = PipeTransport::connect(&pipe, std::time::Duration::from_secs(2)).unwrap();
+    let request =
+        proto::encode_sign_request(&key.public_blob, b"cancel this Hello prompt", 0).unwrap();
+    let (reply, response) = std::sync::mpsc::sync_channel(1);
+    let client_worker = std::thread::spawn(move || {
+        let _ignored = reply.send(client.exchange(&request, std::time::Duration::from_secs(10)));
+    });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    let (stopped, stop_result) = std::sync::mpsc::sync_channel(1);
+    let stop_worker = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let result = running.stop();
+        let _ignored = stopped.send((result, started.elapsed()));
+    });
+    let (result, elapsed) = stop_result
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("RunningAgent::stop remained blocked on the Hello prompt");
+    result.unwrap();
+    assert!(elapsed < std::time::Duration::from_secs(3));
+    stop_worker.join().unwrap();
+    let response = response
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("cancelled sign did not answer")
+        .unwrap();
+    assert_eq!(response, vec![proto::SSH_AGENT_FAILURE]);
+    client_worker.join().unwrap();
+    cleanup.armed = false;
+    let _ignored = HelloAgent::remove_enrollment(&config);
 }

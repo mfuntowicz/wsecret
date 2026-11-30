@@ -10,9 +10,9 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{fill_random, require_agent_service, Pipe};
+pub(crate) use windows::{fill_random, require_agent_service, verify_server, Pipe};
 
 #[cfg(not(windows))]
 mod other;
 #[cfg(not(windows))]
-pub(crate) use other::{fill_random, require_agent_service, Pipe};
+pub(crate) use other::{fill_random, require_agent_service, verify_server, Pipe};

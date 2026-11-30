@@ -220,7 +220,9 @@ fn spawn_agent(pipe: &str, custody: &str, image: &Path, report_region: bool) -> 
 }
 
 fn connect(path: &str) -> Agent<PipeTransport> {
-    Agent::connect(path).unwrap().with_timeout(CLIENT_TIMEOUT)
+    Agent::connect_checked(path)
+        .unwrap()
+        .with_timeout(CLIENT_TIMEOUT)
 }
 
 fn parse_enclave_region(line: &str) -> EnclaveRegion {

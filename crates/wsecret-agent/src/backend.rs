@@ -208,16 +208,30 @@ impl CustodyRouter {
         }
     }
 
-    pub(crate) fn dispatch(&self, request: Request) -> wsecret_ssh::Result<Vec<u8>> {
+    pub(crate) fn dispatch(
+        &self,
+        request: Request,
+        shutdown: Option<&crate::sys::Shutdown>,
+    ) -> wsecret_ssh::Result<Vec<u8>> {
         match &self.backend {
             Backend::Process(store) => match store.lock() {
                 Ok(mut store) => store.dispatch(request),
                 Err(_) => Ok(failure()),
             },
             #[cfg(windows)]
-            Backend::Enclave(worker) => Ok(worker.dispatch(request)),
+            Backend::Enclave(worker) => Ok(worker.dispatch(request, shutdown)),
             #[cfg(windows)]
-            Backend::Hello(agent) => agent.dispatch(request),
+            Backend::Hello(agent) => Ok(agent.dispatch_with_shutdown(request, shutdown)),
+        }
+    }
+
+    pub(crate) fn cancel_pending(&self) {
+        match &self.backend {
+            Backend::Process(_) => {}
+            #[cfg(windows)]
+            Backend::Enclave(worker) => worker.cancel_pending(),
+            #[cfg(windows)]
+            Backend::Hello(agent) => agent.worker.cancel_pending(),
         }
     }
 }
@@ -263,9 +277,10 @@ impl EnclaveWorker {
         let region = Arc::new(Mutex::new(Some(client.enclave.region())));
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, receiver) = std::sync::mpsc::channel();
+        let thread_cancel = cancel.clone();
         let join = std::thread::Builder::new()
             .name("wsecret-enclave-worker".to_string())
-            .spawn(move || l2_loop(client, receiver))
+            .spawn(move || l2_loop(client, receiver, thread_cancel))
             .map_err(|error| Error::io("spawning the enclave custody worker", error))?;
         Ok(Self {
             sender,
@@ -327,14 +342,16 @@ impl EnclaveWorker {
                     if !crate::sys::vbs_supported() {
                         return Err(Error::VbsUnsupported);
                     }
-                    let hello = crate::sys::HelloClient::new(thread_cancel)?;
+                    let hello = crate::sys::HelloClient::new(thread_cancel.clone())?;
                     let owner = hello.capabilities().owner_id;
-                    {
-                        let sidecar = lock_manifest(&thread_manifest)?;
-                        if sidecar.owner_id != owner {
-                            return Err(Error::EnrollmentStale);
-                        }
+                    let sidecar = lock_manifest(&thread_manifest)?.clone();
+                    if sidecar.owner_id != owner {
+                        return Err(Error::EnrollmentStale);
                     }
+                    let mut candidate = EnclaveClient::with_owner(&image, owner)?;
+                    candidate.self_check()?;
+                    candidate.validate_sidecar(&sidecar)?;
+                    drop(candidate);
                     Ok(HelloRuntime {
                         image,
                         config,
@@ -348,7 +365,7 @@ impl EnclaveWorker {
                 match runtime {
                     Ok(runtime) => {
                         if setup.send(Ok(())).is_ok() {
-                            hello_loop(runtime, receiver);
+                            hello_loop(runtime, receiver, thread_cancel);
                         }
                     }
                     Err(error) => {
@@ -403,7 +420,7 @@ impl EnclaveWorker {
                     if !crate::sys::vbs_supported() {
                         return Err(Error::VbsUnsupported);
                     }
-                    let hello = crate::sys::HelloClient::new(thread_cancel)?;
+                    let hello = crate::sys::HelloClient::new(thread_cancel.clone())?;
                     let owner_id = hello.capabilities().owner_id;
                     let mut candidate = EnclaveClient::with_owner(&image, owner_id)?;
                     candidate.self_check()?;
@@ -484,7 +501,7 @@ impl EnclaveWorker {
                     // Prove a clear -> load -> OpenAsync -> sign -> verify cycle
                     // before replacing any prior sidecar.
                     candidate.clear()?;
-                    let load = encode_load(config.store, &transaction.sidecar().sealed)?;
+                    let load = encode_load(transaction.sidecar())?;
                     let (status, output) =
                         candidate.exchange(crate::enclave_abi::OP_LOAD_SEALED, &load, 1024)?;
                     expect_status(
@@ -534,7 +551,7 @@ impl EnclaveWorker {
                     Ok(runtime) => {
                         let manifest = runtime.manifest.clone();
                         if setup.send(Ok(manifest)).is_ok() {
-                            hello_loop(runtime, receiver);
+                            hello_loop(runtime, receiver, thread_cancel);
                         }
                     }
                     Err(error) => {
@@ -604,13 +621,25 @@ impl EnclaveWorker {
         self.region.lock().ok().and_then(|region| *region)
     }
 
-    pub(crate) fn dispatch(&self, request: Request) -> Vec<u8> {
+    pub(crate) fn dispatch(
+        &self,
+        request: Request,
+        shutdown: Option<&crate::sys::Shutdown>,
+    ) -> Vec<u8> {
+        if self.cancelled(shutdown) {
+            return failure();
+        }
         // A Hello prompt must not block public listing or poison the global router.
         if matches!(&request, Request::Identities) {
             if let Some(manifest) = &self.manifest {
-                return match lock_manifest(manifest) {
+                let reply = match lock_manifest(manifest) {
                     Ok(sidecar) => encode_manifest_response(&sidecar.identities),
                     Err(_) => failure(),
+                };
+                return if self.cancelled(shutdown) {
+                    failure()
+                } else {
+                    reply
                 };
             }
         }
@@ -622,16 +651,51 @@ impl EnclaveWorker {
         {
             return failure();
         }
-        receiver.recv().unwrap_or_else(|_| failure())
+        receive_dispatch_response(&receiver, &self.cancel, shutdown)
+    }
+
+    fn cancelled(&self, shutdown: Option<&crate::sys::Shutdown>) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+            || shutdown.is_some_and(crate::sys::Shutdown::is_requested)
+    }
+
+    pub(crate) fn cancel_pending(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ignored = self.sender.send(WorkerMessage::Close);
+    }
+}
+
+#[cfg(windows)]
+fn receive_dispatch_response(
+    receiver: &std::sync::mpsc::Receiver<Vec<u8>>,
+    cancel: &std::sync::atomic::AtomicBool,
+    shutdown: Option<&crate::sys::Shutdown>,
+) -> Vec<u8> {
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Acquire)
+            || shutdown.is_some_and(crate::sys::Shutdown::is_requested)
+        {
+            return failure();
+        }
+        match receiver.recv_timeout(std::time::Duration::from_millis(10)) {
+            Ok(_)
+                if cancel.load(std::sync::atomic::Ordering::Acquire)
+                    || shutdown.is_some_and(crate::sys::Shutdown::is_requested) =>
+            {
+                return failure();
+            }
+            Ok(reply) => return reply,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return failure(),
+        }
     }
 }
 
 #[cfg(windows)]
 impl Drop for EnclaveWorker {
     fn drop(&mut self) {
-        self.cancel
-            .store(true, std::sync::atomic::Ordering::Release);
-        let _ignored = self.sender.send(WorkerMessage::Close);
+        self.cancel_pending();
         if let Ok(join) = self.join.get_mut() {
             if let Some(join) = join.take() {
                 let _ignored = join.join();
@@ -708,6 +772,7 @@ impl HelloRuntime {
             input.extend_from_slice(&sidecar.store.opslimit().to_le_bytes());
             push_u32(&mut input, sidecar.sealed.len() as u32);
             input.extend_from_slice(&sidecar.sealed);
+            input.extend_from_slice(sidecar.manifest_id());
             input.extend_from_slice(&public);
             input.extend_from_slice(data);
             let (status, output) = candidate.exchange(OP_UNLOCK_SIGN, &input, 1024)?;
@@ -816,6 +881,7 @@ impl HelloRuntime {
             crate::enclave_abi::STATUS_OK,
         )?;
         sidecar.sealed = sealed;
+        sidecar.rebind_manifest()?;
         // Removal never prompts and is persisted only after the unlocked enclave
         // has resealed the smaller key set. Locked removal fails without touching
         // either the old sidecar or the public manifest.
@@ -826,14 +892,21 @@ impl HelloRuntime {
 }
 
 #[cfg(windows)]
-fn l2_loop(mut client: EnclaveClient, receiver: std::sync::mpsc::Receiver<WorkerMessage>) {
+fn l2_loop(
+    mut client: EnclaveClient,
+    receiver: std::sync::mpsc::Receiver<WorkerMessage>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
     while let Ok(message) = receiver.recv() {
         match message {
             WorkerMessage::Dispatch { request, response } => {
-                let reply = client
-                    .dispatch(request)
-                    .unwrap_or_else(|_| vec![proto::SSH_AGENT_FAILURE]);
-                let _ignored = response.send(reply);
+                let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
+                let reply = if cancelled() {
+                    failure()
+                } else {
+                    client.dispatch(request).unwrap_or_else(|_| failure())
+                };
+                let _ignored = response.send(if cancelled() { failure() } else { reply });
             }
             WorkerMessage::Close => break,
         }
@@ -842,25 +915,41 @@ fn l2_loop(mut client: EnclaveClient, receiver: std::sync::mpsc::Receiver<Worker
 }
 
 #[cfg(windows)]
-fn hello_loop(mut runtime: HelloRuntime, receiver: std::sync::mpsc::Receiver<WorkerMessage>) {
+fn hello_loop(
+    mut runtime: HelloRuntime,
+    receiver: std::sync::mpsc::Receiver<WorkerMessage>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
     while let Ok(message) = receiver.recv() {
         match message {
             WorkerMessage::Dispatch { request, response } => {
-                let reply = match request {
-                    Request::Identities => match lock_manifest(&runtime.manifest) {
-                        Ok(sidecar) => encode_manifest_response(&sidecar.identities),
-                        Err(_) => failure(),
-                    },
-                    Request::AddIdentity(_) => failure(),
-                    Request::RemoveIdentity(public) => runtime.remove(&public),
-                    Request::Sign {
-                        public_blob,
-                        data,
-                        flags: _,
-                    } => runtime.sign(&public_blob, &data),
-                    Request::Unknown(_) => failure(),
+                let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
+                let reply = if cancelled() {
+                    failure()
+                } else {
+                    match request {
+                        Request::Identities => match lock_manifest(&runtime.manifest) {
+                            Ok(sidecar) => encode_manifest_response(&sidecar.identities),
+                            Err(_) => failure(),
+                        },
+                        Request::AddIdentity(_) => failure(),
+                        Request::RemoveIdentity(public) => runtime.remove(&public),
+                        Request::Sign {
+                            public_blob,
+                            data,
+                            flags: _,
+                        } => runtime.sign(&public_blob, &data),
+                        Request::Unknown(_) => failure(),
+                    }
                 };
-                let _ignored = response.send(reply);
+                if cancelled() {
+                    // A signature that raced shutdown is never released. Drop the
+                    // candidate and its pending authorization before the Close join.
+                    runtime.clear_client();
+                    let _ignored = response.send(failure());
+                } else {
+                    let _ignored = response.send(reply);
+                }
             }
             WorkerMessage::Close => break,
         }
@@ -905,6 +994,29 @@ impl EnclaveClient {
                 "the enclave rejected its VBS identity self-check",
             ))
         }
+    }
+
+    fn validate_sidecar(&mut self, sidecar: &crate::hello::Sidecar) -> Result<()> {
+        let input = Zeroizing::new(encode_load(sidecar)?);
+        let (status, output) = self.exchange(crate::enclave_abi::OP_LOAD_SEALED, &input, 1024)?;
+        expect_status(
+            "validating the sealed Hello manifest",
+            status,
+            crate::enclave_abi::STATUS_AUTH_REQUIRED,
+        )?;
+        let request = parse_auth_request(
+            &output,
+            crate::enclave_abi::AUTH_LOAD,
+            sidecar.store,
+            self.owner_id,
+            None,
+        )?;
+        if request.name != sidecar.credential_name {
+            return Err(Error::EnrollmentCorrupt(
+                "sealed credential does not match the public manifest",
+            ));
+        }
+        Ok(())
     }
 
     fn clear(&mut self) -> Result<()> {
@@ -1145,16 +1257,18 @@ fn encode_enrollment(
 }
 
 #[cfg(windows)]
-fn encode_load(store: crate::hello::StoreBinding, sealed: &[u8]) -> Result<Vec<u8>> {
-    if sealed.is_empty() || sealed.len() > crate::enclave_abi::MAX_ABI_LEN - 40 {
+fn encode_load(sidecar: &crate::hello::Sidecar) -> Result<Vec<u8>> {
+    if sidecar.sealed.is_empty() || sidecar.sealed.len() > crate::enclave_abi::MAX_ABI_LEN - 76 {
         return Err(Error::HelloProtocol(
             "sealed enrollment exceeds the ABI bound",
         ));
     }
-    let mut output = Vec::with_capacity(40 + sealed.len());
-    output.extend_from_slice(store.master());
-    output.extend_from_slice(&store.opslimit().to_le_bytes());
-    output.extend_from_slice(sealed);
+    let mut output = Vec::with_capacity(76 + sidecar.sealed.len());
+    output.extend_from_slice(sidecar.store.master());
+    output.extend_from_slice(&sidecar.store.opslimit().to_le_bytes());
+    crate::enclave_abi::push_u32(&mut output, sidecar.sealed.len() as u32);
+    output.extend_from_slice(&sidecar.sealed);
+    output.extend_from_slice(sidecar.manifest_id());
     Ok(output)
 }
 
@@ -1181,6 +1295,9 @@ fn expect_status(operation: &'static str, actual: i32, expected: i32) -> Result<
     Err(match actual {
         crate::enclave_abi::STATUS_WRONG_STORE => Error::WrongStore,
         crate::enclave_abi::STATUS_STALE => Error::EnrollmentStale,
+        crate::enclave_abi::STATUS_MANIFEST => {
+            Error::EnrollmentCorrupt("the sealed record does not match the public Hello manifest")
+        }
         crate::enclave_abi::STATUS_AUTH_FAILED => {
             Error::HelloProtocol("the enclave rejected the Hello authorization proof")
         }
@@ -1385,5 +1502,51 @@ mod tests {
             Some((&public, data)),
         )
         .is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dispatch_wait_cancels_promptly_and_discards_late_success() {
+        let (response, receiver) = std::sync::mpsc::sync_channel(1);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            worker_cancel.store(true, std::sync::atomic::Ordering::Release);
+            let _ignored = response.send(success());
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(
+            receive_dispatch_response(&receiver, &cancel, None),
+            failure()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
+        worker.join().unwrap();
+
+        let (response, receiver) = std::sync::mpsc::sync_channel(1);
+        response.send(success()).unwrap();
+        assert_eq!(
+            receive_dispatch_response(&receiver, &std::sync::atomic::AtomicBool::new(false), None),
+            success()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dispatch_wait_observes_server_shutdown_even_with_queued_candidate() {
+        let shutdown = crate::sys::Shutdown::new().unwrap();
+        let (response, receiver) = std::sync::mpsc::sync_channel(1);
+        response.send(success()).unwrap();
+        shutdown.request();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            receive_dispatch_response(
+                &receiver,
+                &std::sync::atomic::AtomicBool::new(false),
+                Some(&shutdown)
+            ),
+            failure()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 }

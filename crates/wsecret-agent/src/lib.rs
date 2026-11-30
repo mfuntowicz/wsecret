@@ -21,7 +21,12 @@
 //!
 //! `ssh-add` uses its own `SSH_AUTH_SOCK` setting in the child process. Wsecret's
 //! client deliberately continues to ignore that variable; callers use
-//! `wsecret_ssh::Agent::connect` with the explicit pipe path.
+//! `wsecret_ssh::Agent::connect_checked` with the explicit pipe path so its PID,
+//! image and same-user checks run before ADD_IDENTITY. Stock OpenSSH clients do
+//! not perform those checks: a same-user process can still create a pipe instance
+//! and race for their connections. L2 therefore protects a seed only after it
+//! reaches the genuine enclave, not against same-user interception by stock
+//! `ssh-add`; image-name verification is not publisher authentication.
 //!
 //! # Ordinary-process memory risk (L1)
 //!
@@ -55,8 +60,10 @@
 //! [`HelloAgent::enroll`] provisions a candidate with the exact `GetSecureId`
 //! owner and a separate sign-only RSA-2048 `KeyCredential`. The candidate must
 //! prove enrollment, clear, reload and authorize before an owner-only sidecar is
-//! atomically replaced. [`HelloAgent::open`] serves only its public manifest until
-//! a signature request. Each load/signature has a fresh enclave nonce and exact
+//! atomically replaced. [`HelloAgent::open`] verifies the private sidecar DACL,
+//! owner and sealed manifest binding in a transient enclave, clears it, and then
+//! serves the verified public manifest without a Hello prompt. Each load/signature
+//! has a fresh enclave nonce and exact
 //! store/key/payload binding, and the RSA-PSS/SHA-256 proof is verified in VTL1
 //! before Ed25519 signing. No ECDH, RSA private-key export/wrapping, host-trusted
 //! consent boolean or vault `.unlock.hello` format is involved. `RequireHello`

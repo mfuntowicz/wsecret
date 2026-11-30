@@ -349,7 +349,7 @@ impl Listener {
             let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
             match code {
                 ERROR_PIPE_CONNECTED => {}
-                ERROR_IO_PENDING => match wait_for_io(self.event.raw(), shutdown, None) {
+                ERROR_IO_PENDING => match wait_for_io(self.event.raw(), Some(shutdown), None) {
                     Err(error) => {
                         cancel_and_wait(pipe.raw(), self.event.raw(), &mut overlapped);
                         return Err(error);
@@ -455,6 +455,7 @@ pub struct PipeStream {
     event: Handle,
     shutdown: Shutdown,
     deadline: Option<Instant>,
+    final_response: bool,
 }
 
 impl fmt::Debug for PipeStream {
@@ -470,11 +471,16 @@ impl PipeStream {
             event: Handle::event()?,
             shutdown,
             deadline: None,
+            final_response: false,
         })
     }
 
     pub(crate) fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
+    }
+
+    pub(crate) fn allow_final_response(&mut self) {
+        self.final_response = true;
     }
 
     fn finish_io(&self, overlapped: &mut Overlapped) -> io::Result<u32> {
@@ -529,7 +535,7 @@ impl Read for PipeStream {
             let code = last_error_code();
             match code {
                 ERROR_IO_PENDING => {
-                    match wait_for_io(self.event.raw(), &self.shutdown, self.deadline) {
+                    match wait_for_io(self.event.raw(), Some(&self.shutdown), self.deadline) {
                         Ok(IoWait::Completed) => {}
                         Ok(IoWait::Shutdown) => {
                             cancel_and_wait(self.pipe.raw(), self.event.raw(), &mut overlapped);
@@ -582,7 +588,12 @@ impl Write for PipeStream {
             let code = last_error_code();
             match code {
                 ERROR_IO_PENDING => {
-                    match wait_for_io(self.event.raw(), &self.shutdown, self.deadline) {
+                    let shutdown = if self.final_response {
+                        None
+                    } else {
+                        Some(&self.shutdown)
+                    };
+                    match wait_for_io(self.event.raw(), shutdown, self.deadline) {
                         Ok(IoWait::Completed) => {}
                         Ok(IoWait::Shutdown) => {
                             cancel_and_wait(self.pipe.raw(), self.event.raw(), &mut overlapped);
@@ -614,17 +625,21 @@ impl Write for PipeStream {
 
 fn wait_for_io(
     event: RawHandle,
-    shutdown: &Shutdown,
+    shutdown: Option<&Shutdown>,
     deadline: Option<Instant>,
 ) -> io::Result<IoWait> {
-    if shutdown.is_requested() {
+    if shutdown.is_some_and(Shutdown::is_requested) {
         return Ok(IoWait::Shutdown);
     }
-    let handles = [event, shutdown.inner.event.raw()];
+    let handles = [
+        event,
+        shutdown.map_or(ptr::null_mut(), |shutdown| shutdown.inner.event.raw()),
+    ];
+    let count = if shutdown.is_some() { 2 } else { 1 };
     let timeout = deadline.map_or(INFINITE, deadline_millis);
-    // SAFETY: both handles remain live for the wait; the array has exactly two
-    // entries and wait_all=false means either event can wake the thread.
-    let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) };
+    // SAFETY: every handle in the counted prefix remains live; wait_all=false
+    // means I/O completion or (when present) shutdown can wake the thread.
+    let result = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout) };
     match result {
         WAIT_OBJECT_0 => Ok(IoWait::Completed),
         value if value == WAIT_OBJECT_0 + 1 => Ok(IoWait::Shutdown),

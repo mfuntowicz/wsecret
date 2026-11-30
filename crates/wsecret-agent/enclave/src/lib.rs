@@ -18,10 +18,8 @@ use zeroize::{Zeroize, Zeroizing};
 mod enclave_abi;
 use enclave_abi::*;
 
-const ENCLAVE_TYPE_VBS: u32 = 0x10;
 const IMAGE_ENCLAVE_POLICY_STRICT_MEMORY: u32 = 2;
 const IMAGE_ENCLAVE_FLAG_PRIMARY_IMAGE: u32 = 1;
-const ENCLAVE_DEBUG_FLAGS: u32 = 7;
 const ENCLAVE_IDENTITY_POLICY_SEAL_SAME_IMAGE: u32 = 3;
 const ENCLAVE_UNSEAL_FLAG_STALE_KEY: u32 = 1;
 const HEAP_ZERO_MEMORY: u32 = 8;
@@ -29,7 +27,7 @@ const BCRYPT_PAD_PSS: u32 = 8;
 const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 const BCRYPT_RSAPUBLIC_MAGIC: u32 = 0x3141_5352;
 const SEALED_MAGIC: &[u8; 8] = b"WSAGKEY\0";
-const SEALED_VERSION: u32 = 1;
+const SEALED_VERSION: u32 = 2;
 const RSA_ALGORITHM: &[u16] = &[b'R' as u16, b'S' as u16, b'A' as u16, 0];
 const SHA256_ALGORITHM: &[u16] = &[
     b'S' as u16,
@@ -106,6 +104,21 @@ struct EnclaveIdentity {
     flags: u32,
     signing_level: u32,
     enclave_type: u32,
+}
+
+fn sealing_identity(identity: &EnclaveIdentity) -> SealingIdentity {
+    SealingIdentity {
+        owner_id: identity.owner_id,
+        unique_id: identity.unique_id,
+        author_id: identity.author_id,
+        family_id: identity.family_id,
+        image_id: identity.image_id,
+        enclave_svn: identity.enclave_svn,
+        secure_kernel_svn: identity.secure_kernel_svn,
+        platform_svn: identity.platform_svn,
+        flags: identity.flags,
+        enclave_type: identity.enclave_type,
+    }
 }
 
 #[repr(C)]
@@ -311,11 +324,12 @@ impl HelloConfig {
 struct HelloState {
     config: HelloConfig,
     keys: Vec<HeldKey>,
+    manifest_id: [u8; 32],
 }
 
 struct SignRequest {
     public: [u8; 32],
-    data: Vec<u8>,
+    data: Zeroizing<Vec<u8>>,
 }
 
 struct Pending {
@@ -523,7 +537,7 @@ fn current_identity() -> Result<EnclaveIdentity, i32> {
     let identity = information.identity;
     if information.enclave_type != ENCLAVE_TYPE_VBS
         || identity.enclave_type != ENCLAVE_TYPE_VBS
-        || identity.enclave_svn != ENCLAVE_SECURITY_VERSION
+        || identity.enclave_svn < ENCLAVE_SECURITY_VERSION
         || identity.flags & ENCLAVE_DEBUG_FLAGS != 0
     {
         return Err(STATUS_SELF_CHECK);
@@ -608,7 +622,7 @@ fn sign(input: &[u8]) -> Result<Vec<u8>, i32> {
     let (public, data) = decode_sign(input).ok_or(STATUS_INVALID)?;
     let request = SignRequest {
         public,
-        data: data.to_vec(),
+        data: Zeroizing::new(data.to_vec()),
     };
     if hello().is_some() {
         let challenge = make_challenge(
@@ -667,23 +681,24 @@ fn load_sealed(input: &[u8], and_sign: bool) -> Result<Vec<u8>, i32> {
     if hello().is_some() {
         return Err(STATUS_FAILURE);
     }
-    let (master, opslimit, sealed, sign) = if and_sign {
-        let (master, opslimit, sealed, public, data) =
+    let (master, opslimit, sealed, manifest_id, sign) = if and_sign {
+        let (master, opslimit, sealed, manifest_id, public, data) =
             decode_unlock_sign(input).ok_or(STATUS_INVALID)?;
         (
             master,
             opslimit,
             sealed,
+            manifest_id,
             Some(SignRequest {
                 public,
-                data: data.to_vec(),
+                data: Zeroizing::new(data.to_vec()),
             }),
         )
     } else {
-        let (master, opslimit, sealed) = decode_load(input).ok_or(STATUS_INVALID)?;
-        (master, opslimit, sealed, None)
+        let (master, opslimit, sealed, manifest_id) = decode_load(input).ok_or(STATUS_INVALID)?;
+        (master, opslimit, sealed, manifest_id, None)
     };
-    let (state, resealed) = unseal_record(sealed, master, opslimit)?;
+    let (state, resealed) = unseal_record(sealed, master, opslimit, manifest_id)?;
     if let Some(request) = sign.as_ref() {
         if !state.keys.iter().any(|key| key.public == request.public) {
             return Err(STATUS_FAILURE);
@@ -975,9 +990,30 @@ fn seal_record(config: &HelloConfig, store: &[HeldKey]) -> Result<Vec<u8>, i32> 
     Ok(sealed)
 }
 
+fn manifest_id(config: &HelloConfig, store: &[HeldKey]) -> Result<[u8; 32], i32> {
+    let owner_id = current_identity()?.owner_id;
+    let mut identities = Vec::with_capacity(store.len());
+    for key in store {
+        identities.push((
+            key.public.as_slice(),
+            core::str::from_utf8(&key.comment).map_err(|_| STATUS_INVALID)?,
+        ));
+    }
+    let binding = encode_manifest_binding(
+        &config.master,
+        config.opslimit,
+        &owner_id,
+        config.name().ok_or(STATUS_INVALID)?,
+        &identities,
+    )
+    .ok_or(STATUS_INVALID)?;
+    sha256(&binding)
+}
+
 fn encode_record(config: &HelloConfig, store: &[HeldKey]) -> Result<Vec<u8>, i32> {
+    let manifest_id = manifest_id(config, store)?;
     let mut length =
-        8 + 4 + 32 + 8 + 4 + config.credential_name.len() + 4 + config.hello_public.len() + 4;
+        8 + 4 + 32 + 8 + 32 + 4 + config.credential_name.len() + 4 + config.hello_public.len() + 4;
     for key in store {
         length = length
             .checked_add(4 + 32 + 64)
@@ -992,6 +1028,7 @@ fn encode_record(config: &HelloConfig, store: &[HeldKey]) -> Result<Vec<u8>, i32
     push_u32(&mut output, SEALED_VERSION);
     output.extend_from_slice(&config.master);
     push_u64(&mut output, config.opslimit);
+    output.extend_from_slice(&manifest_id);
     push_u32(&mut output, config.credential_name.len() as u32);
     output.extend_from_slice(&config.credential_name);
     push_u32(&mut output, config.hello_public.len() as u32);
@@ -1012,6 +1049,7 @@ fn unseal_record(
     sealed: &[u8],
     expected_master: [u8; 32],
     expected_opslimit: u64,
+    expected_manifest_id: [u8; 32],
 ) -> Result<(HelloState, Option<Vec<u8>>), i32> {
     if sealed.is_empty() || sealed.len() > MAX_ABI_LEN {
         return Err(STATUS_INVALID);
@@ -1060,18 +1098,17 @@ fn unseal_record(
     }
     // SAFETY: successful unseal initialized the complete fixed identity block.
     let identity = unsafe { identity.assume_init() };
-    if identity.owner_id != current.owner_id
-        || identity.author_id != current.author_id
-        || identity.family_id != current.family_id
-        || identity.image_id != current.image_id
-        || identity.enclave_type != ENCLAVE_TYPE_VBS
-        || identity.flags & ENCLAVE_DEBUG_FLAGS != 0
-    {
+    if !unseal_identity_is_current(&sealing_identity(&current), &sealing_identity(&identity)) {
         return Err(STATUS_STALE);
     }
     let state = decode_record(&plain)?;
     if state.config.master != expected_master || state.config.opslimit != expected_opslimit {
         return Err(STATUS_WRONG_STORE);
+    }
+    if state.manifest_id != expected_manifest_id
+        || manifest_id(&state.config, &state.keys)? != state.manifest_id
+    {
+        return Err(STATUS_MANIFEST);
     }
     let resealed = if flags & ENCLAVE_UNSEAL_FLAG_STALE_KEY != 0 {
         Some(seal_record(&state.config, &state.keys)?)
@@ -1118,6 +1155,7 @@ fn decode_record(input: &[u8]) -> Result<HelloState, i32> {
     }
     let master = cursor.array::<32>().ok_or(STATUS_INVALID)?;
     let opslimit = cursor.u64().ok_or(STATUS_INVALID)?;
+    let manifest_id = cursor.array::<32>().ok_or(STATUS_INVALID)?;
     let name_len = cursor.u32().ok_or(STATUS_INVALID)? as usize;
     if name_len == 0 || name_len > MAX_CREDENTIAL_NAME {
         return Err(STATUS_INVALID);
@@ -1163,5 +1201,6 @@ fn decode_record(input: &[u8]) -> Result<HelloState, i32> {
     Ok(HelloState {
         config,
         keys: store,
+        manifest_id,
     })
 }

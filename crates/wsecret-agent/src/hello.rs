@@ -1,8 +1,9 @@
 //! L3 Hello-bound enrollment, persistent manifest and recovery types.
 //!
 //! The sidecar contains no plaintext private key. Its sealed record is readable
-//! only by the same VBS image and secure Hello owner; the public manifest is
-//! sufficient for listing identities while locked.
+//! only by the same VBS image and secure Hello owner. Recovery validates the
+//! owner/private DACL and sealed manifest binding before the public identities
+//! may be listed; a transient validation enclave is then cleared.
 
 use core::fmt;
 use std::io::Read;
@@ -19,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::backend::EnclaveWorker;
 
 const SIDECAR_MAGIC: &[u8; 8] = b"WSAGHEL\0";
-const SIDECAR_VERSION: u32 = 1;
+const SIDECAR_VERSION: u32 = 2;
 const MAX_SIDECAR_LEN: usize = 2 * MAX_ABI_LEN;
 const HELLO_SIDECAR_SUFFIX: &str = ".agent.hello";
 
@@ -185,8 +186,9 @@ impl HelloAgent {
         }
     }
 
-    /// Recover only the public manifest. No enclave or plaintext key is created
-    /// until the first sign request; every sign still needs a fresh Hello proof.
+    /// Recover the public manifest only after a transient enclave verifies its
+    /// sealed binding. That enclave is cleared before this returns; no Hello
+    /// prompt occurs and every later sign still needs a fresh Hello proof.
     pub fn open(enclave_image: &Path, config: &HelloStoreConfig) -> Result<Self> {
         #[cfg(windows)]
         {
@@ -244,13 +246,22 @@ impl HelloAgent {
     pub fn dispatch(&self, request: Request) -> wsecret_ssh::Result<Vec<u8>> {
         #[cfg(windows)]
         {
-            Ok(self.worker.dispatch(request))
+            Ok(self.worker.dispatch(request, None))
         }
         #[cfg(not(windows))]
         {
             let _ = request;
             Ok(vec![proto::SSH_AGENT_FAILURE])
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn dispatch_with_shutdown(
+        &self,
+        request: Request,
+        shutdown: Option<&crate::sys::Shutdown>,
+    ) -> Vec<u8> {
+        self.worker.dispatch(request, shutdown)
     }
 }
 
@@ -296,6 +307,7 @@ pub(crate) struct Sidecar {
     pub credential_name: String,
     pub identities: Vec<Identity>,
     pub sealed: Vec<u8>,
+    manifest_id: [u8; 32],
 }
 
 impl Sidecar {
@@ -306,18 +318,19 @@ impl Sidecar {
         identities: Vec<Identity>,
         sealed: Vec<u8>,
     ) -> Result<Self> {
-        let sidecar = Self {
+        let mut sidecar = Self {
             store,
             owner_id,
             credential_name,
             identities,
             sealed,
+            manifest_id: [0; 32],
         };
-        sidecar.validate()?;
+        sidecar.rebind_manifest()?;
         Ok(sidecar)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    fn validate_fields(&self) -> Result<()> {
         if self.credential_name.is_empty()
             || self.credential_name.len() > MAX_CREDENTIAL_NAME
             || self.credential_name.contains('\0')
@@ -326,6 +339,22 @@ impl Sidecar {
             || self.sealed.len() > MAX_ABI_LEN
         {
             return Err(Error::EnrollmentCorrupt("invalid public field lengths"));
+        }
+        let mut parts = self.credential_name.split("//");
+        let sid = parts.next().unwrap_or_default();
+        let domain = parts.next().unwrap_or_default();
+        let store_id = parts.next().unwrap_or_default();
+        let candidate = parts.next().unwrap_or_default();
+        if !sid.starts_with("S-1-")
+            || domain != "wsecret-agent"
+            || store_id != hex(&self.store.id())
+            || candidate.len() != 32
+            || !candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || parts.next().is_some()
+        {
+            return Err(Error::EnrollmentCorrupt(
+                "credential name is outside this store's agent namespace",
+            ));
         }
         let mut unique = std::collections::BTreeSet::new();
         for identity in &self.identities {
@@ -344,6 +373,44 @@ impl Sidecar {
         Ok(())
     }
 
+    fn computed_manifest_id(&self) -> Result<[u8; 32]> {
+        let mut identities = Vec::with_capacity(self.identities.len());
+        for identity in &self.identities {
+            let (_, public) = proto::split_public_blob(&identity.public_blob)
+                .map_err(|_| Error::EnrollmentCorrupt("invalid manifest public key"))?;
+            identities.push((public, identity.comment.as_str()));
+        }
+        let binding = crate::enclave_abi::encode_manifest_binding(
+            self.store.master(),
+            self.store.opslimit(),
+            &self.owner_id,
+            &self.credential_name,
+            &identities,
+        )
+        .ok_or(Error::EnrollmentCorrupt("invalid manifest binding"))?;
+        Ok(Sha256::digest(&binding).into())
+    }
+
+    pub fn rebind_manifest(&mut self) -> Result<()> {
+        self.validate_fields()?;
+        self.manifest_id = self.computed_manifest_id()?;
+        Ok(())
+    }
+
+    pub fn manifest_id(&self) -> &[u8; 32] {
+        &self.manifest_id
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        if self.manifest_id != self.computed_manifest_id()? {
+            return Err(Error::EnrollmentCorrupt(
+                "public manifest does not match its integrity binding",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let mut output = Vec::new();
@@ -352,6 +419,7 @@ impl Sidecar {
         output.extend_from_slice(self.store.master());
         output.extend_from_slice(&self.store.opslimit().to_le_bytes());
         output.extend_from_slice(&self.owner_id);
+        output.extend_from_slice(&self.manifest_id);
         push_u32(&mut output, self.credential_name.len() as u32);
         output.extend_from_slice(self.credential_name.as_bytes());
         push_u32(&mut output, self.identities.len() as u32);
@@ -383,6 +451,7 @@ impl Sidecar {
         let master = cursor.array::<32>()?;
         let opslimit = cursor.u64()?;
         let owner_id = cursor.array::<32>()?;
+        let manifest_id = cursor.array::<32>()?;
         let name_len = cursor.u32()? as usize;
         let name = core::str::from_utf8(cursor.take(name_len)?)
             .map_err(|_| Error::EnrollmentCorrupt("credential name is not UTF-8"))?
@@ -409,13 +478,19 @@ impl Sidecar {
         if cursor.position != bytes.len() {
             return Err(Error::EnrollmentCorrupt("trailing sidecar bytes"));
         }
-        Self::new(
+        let sidecar = Self::new(
             StoreBinding::new(master, opslimit),
             owner_id,
             name,
             identities,
             sealed,
-        )
+        )?;
+        if sidecar.manifest_id != manifest_id {
+            return Err(Error::EnrollmentCorrupt(
+                "public manifest does not match its integrity binding",
+            ));
+        }
+        Ok(sidecar)
     }
 
     pub fn matches(&self, store: StoreBinding) -> bool {
@@ -426,11 +501,28 @@ impl Sidecar {
 pub(crate) fn read_sidecar(path: &Path) -> Result<Sidecar> {
     let file = std::fs::File::open(path)
         .map_err(|error| Error::io("reading the agent Hello sidecar", error))?;
+    #[cfg(windows)]
+    let owner = crate::sys::current_user_sid()
+        .map_err(|error| Error::io("reading the current-user Hello sidecar owner", error))?;
+    #[cfg(windows)]
+    wsecret_ops::private_file::verify_private_file(&file, &owner).map_err(|_| {
+        Error::EnrollmentCorrupt("sidecar owner or private DACL verification failed")
+    })?;
     let mut bytes = Vec::new();
     file.take((MAX_SIDECAR_LEN + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| Error::io("reading the agent Hello sidecar", error))?;
-    Sidecar::decode(&bytes)
+    let sidecar = Sidecar::decode(&bytes)?;
+    #[cfg(windows)]
+    if !sidecar
+        .credential_name
+        .starts_with(&format!("{owner}//wsecret-agent//"))
+    {
+        return Err(Error::EnrollmentCorrupt(
+            "sidecar credential belongs to another user",
+        ));
+    }
+    Ok(sidecar)
 }
 
 pub(crate) fn write_sidecar(path: &Path, sidecar: &Sidecar) -> Result<()> {
@@ -519,10 +611,19 @@ mod tests {
 
     fn sidecar() -> Sidecar {
         let public_blob = proto::encode_public_blob("ssh-ed25519", &[7; 32]).unwrap();
+        let store = StoreBinding::new([3; 32], 100_000);
+        #[cfg(windows)]
+        let sid = crate::sys::current_user_sid().unwrap();
+        #[cfg(not(windows))]
+        let sid = "S-1-5-21-test".to_string();
+        let name = format!(
+            "{sid}//wsecret-agent//{}//0123456789abcdef0123456789abcdef",
+            hex(&store.id())
+        );
         Sidecar::new(
-            StoreBinding::new([3; 32], 100_000),
+            store,
             [9; 32],
-            "S-1-5-21-test//wsecret-agent//candidate".to_string(),
+            name,
             vec![Identity {
                 public_blob,
                 comment: "disposable-test-key".to_string(),
@@ -569,6 +670,72 @@ mod tests {
         let mut foreign = encoded;
         foreign[0] ^= 1;
         assert!(Sidecar::decode(&foreign).is_err());
+    }
+
+    #[test]
+    fn manifest_edits_are_detected_and_rebinding_changes_the_sealed_digest() {
+        let original = sidecar();
+        let original_id = *original.manifest_id();
+        let encoded = original.encode().unwrap();
+        let comment_offset = encoded
+            .windows(b"disposable-test-key".len())
+            .position(|window| window == b"disposable-test-key")
+            .unwrap();
+        let mut tampered = encoded;
+        tampered[comment_offset] ^= 1;
+        assert!(Sidecar::decode(&tampered).is_err());
+
+        let mut recomputed = original;
+        recomputed.identities[0].comment = "attacker-controlled-comment".to_string();
+        recomputed.rebind_manifest().unwrap();
+        assert_ne!(recomputed.manifest_id(), &original_id);
+        let decoded = Sidecar::decode(&recomputed.encode().unwrap()).unwrap();
+        assert_eq!(decoded.manifest_id(), recomputed.manifest_id());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_disk_manifest_tamper_is_rejected_before_listing() {
+        let path = temporary_path("manifest-tamper");
+        write_sidecar(&path, &sidecar()).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let offset = bytes
+            .windows(b"disposable-test-key".len())
+            .position(|window| window == b"disposable-test-key")
+            .unwrap();
+        bytes[offset] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            read_sidecar(&path),
+            Err(Error::EnrollmentCorrupt(_))
+        ));
+        let _ignored = std::fs::remove_file(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sidecar_with_inheritable_dacl_is_rejected() {
+        let path = temporary_path("loose-dacl");
+        write_sidecar(&path, &sidecar()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let owner = crate::sys::current_user_sid().unwrap();
+        wsecret_ops::private_file::verify_private_file(&file, &owner).unwrap();
+        assert!(read_sidecar(&path).is_ok());
+        let output = std::process::Command::new("icacls")
+            .arg(&path)
+            .arg("/inheritance:e")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(matches!(
+            read_sidecar(&path),
+            Err(Error::EnrollmentCorrupt(_))
+        ));
+        let _ignored = std::fs::remove_file(&path);
     }
 
     #[test]

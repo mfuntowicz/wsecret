@@ -207,7 +207,7 @@ mod tests {
         let response = store
             .dispatch(Request::Sign {
                 public_blob: public_blob.clone(),
-                data: challenge.to_vec(),
+                data: wsecret_core::Zeroizing::new(challenge.to_vec()),
                 flags: 0,
             })
             .unwrap();
@@ -235,7 +235,7 @@ mod tests {
             store
                 .dispatch(Request::Sign {
                     public_blob,
-                    data: challenge.to_vec(),
+                    data: wsecret_core::Zeroizing::new(challenge.to_vec()),
                     flags: 0,
                 })
                 .unwrap(),

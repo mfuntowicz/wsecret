@@ -63,6 +63,12 @@ pub(crate) fn require_agent_service() -> Result<()> {
     ))
 }
 
+pub(crate) fn verify_server(_pipe: &Pipe, _trust: crate::agent::EndpointTrust) -> Result<()> {
+    Err(Error::UnsupportedPlatform(
+        "Windows named-pipe server verification exists only on Windows",
+    ))
+}
+
 /// Fill `buffer` from `/dev/urandom` so key generation still works off Windows
 /// (tests, CI, and future ports).
 pub(crate) fn fill_random(buffer: &mut [u8]) -> Result<()> {

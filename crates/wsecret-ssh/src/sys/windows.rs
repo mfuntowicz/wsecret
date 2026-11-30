@@ -31,6 +31,12 @@ struct ServiceStatus {
     wait_hint: u32,
 }
 
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *const c_void,
+    attributes: u32,
+}
+
 #[link(name = "advapi32")]
 extern "system" {
     fn OpenSCManagerW(
@@ -46,6 +52,15 @@ extern "system" {
     ) -> *mut c_void;
 
     fn QueryServiceStatus(service: *mut c_void, status: *mut ServiceStatus) -> i32;
+    fn OpenProcessToken(process: *mut c_void, desired_access: u32, token: *mut *mut c_void) -> i32;
+    fn GetTokenInformation(
+        token: *mut c_void,
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn EqualSid(first: *const c_void, second: *const c_void) -> i32;
 }
 
 /// `INVALID_HANDLE_VALUE`, as returned by `CreateFileW` on failure.
@@ -54,6 +69,10 @@ const INVALID_HANDLE_VALUE: isize = -1;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const OPEN_EXISTING: u32 = 3;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER: u32 = 1;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -73,6 +92,20 @@ extern "system" {
 }
 
 extern "system" {
+    #[cfg(test)]
+    fn CreateNamedPipeW(
+        name: *const u16,
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        outbound_buffer: u32,
+        inbound_buffer: u32,
+        default_timeout: u32,
+        security_attributes: *mut c_void,
+    ) -> *mut c_void;
+    #[cfg(test)]
+    fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
+
     fn CreateFileW(
         file_name: *const u16,
         desired_access: u32,
@@ -111,6 +144,16 @@ extern "system" {
     fn WaitNamedPipeW(pipe_name: *const u16, timeout: u32) -> i32;
 
     fn CloseHandle(object: *mut c_void) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut c_void, process_id: *mut u32) -> i32;
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+    fn QueryFullProcessImageNameW(
+        process: *mut c_void,
+        flags: u32,
+        name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
 
     fn GetLastError() -> u32;
 }
@@ -321,6 +364,179 @@ impl Drop for Pipe {
     }
 }
 
+struct OwnedHandle(*mut c_void);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this wrapper uniquely owns the OpenProcess/OpenProcessToken
+            // handle and no other code closes it.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn endpoint_refusal(reason: impl Into<String>) -> Error {
+    Error::AgentUnavailable(format!(
+        "refusing to send agent data to an unverified pipe server: {}",
+        reason.into()
+    ))
+}
+
+fn process_image(process: *mut c_void) -> Result<String> {
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = (buffer.len() - 1) as u32;
+    // SAFETY: process is a live query handle and the output buffer/size are valid.
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) };
+    if ok == 0 {
+        return Err(endpoint_refusal(format!(
+            "QueryFullProcessImageNameW failed with Win32 error {}",
+            unsafe { GetLastError() }
+        )));
+    }
+    String::from_utf16(&buffer[..length as usize])
+        .map_err(|_| endpoint_refusal("the server image path is not valid UTF-16"))
+}
+
+fn token_user(process: *mut c_void) -> Result<Vec<usize>> {
+    let mut token = core::ptr::null_mut();
+    // SAFETY: process is live and token is a valid out-handle.
+    let ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return Err(endpoint_refusal(format!(
+            "OpenProcessToken failed with Win32 error {}",
+            unsafe { GetLastError() }
+        )));
+    }
+    let token = OwnedHandle(token);
+    let mut needed = 0u32;
+    // SAFETY: a null/zero TokenUser query returns the required allocation size.
+    unsafe {
+        GetTokenInformation(token.0, TOKEN_USER, core::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(endpoint_refusal("the server token has no user SID"));
+    }
+    let words = (needed as usize).div_ceil(core::mem::size_of::<usize>());
+    let mut storage = vec![0usize; words];
+    // SAFETY: aligned storage has the queried capacity and remains live.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TOKEN_USER,
+            storage.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(endpoint_refusal(format!(
+            "GetTokenInformation failed with Win32 error {}",
+            unsafe { GetLastError() }
+        )));
+    }
+    Ok(storage)
+}
+
+fn verify_same_user(server: *mut c_void) -> Result<()> {
+    let server_user = token_user(server)?;
+    // SAFETY: GetCurrentProcess returns a process pseudo-handle accepted by
+    // OpenProcessToken; OpenProcessToken itself returns a real owned token.
+    let current_user = token_user(unsafe { GetCurrentProcess() })?;
+    // SAFETY: successful TokenUser starts with SID_AND_ATTRIBUTES in aligned storage.
+    let server_sid = unsafe { &*(server_user.as_ptr().cast::<SidAndAttributes>()) }.sid;
+    let current_sid = unsafe { &*(current_user.as_ptr().cast::<SidAndAttributes>()) }.sid;
+    // SAFETY: both SID pointers belong to their live token buffers.
+    if unsafe { EqualSid(server_sid, current_sid) } == 0 {
+        return Err(endpoint_refusal(
+            "the Wsecret pipe server belongs to a different user",
+        ));
+    }
+    Ok(())
+}
+
+fn system_openssh_image() -> Result<std::path::PathBuf> {
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: buffer and length describe writable UTF-16 storage.
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if length == 0 || length as usize >= buffer.len() {
+        return Err(endpoint_refusal(
+            "the Windows system directory could not be determined",
+        ));
+    }
+    let directory = String::from_utf16(&buffer[..length as usize])
+        .map_err(|_| endpoint_refusal("the Windows system directory is invalid UTF-16"))?;
+    Ok(std::path::PathBuf::from(directory)
+        .join("OpenSSH")
+        .join("ssh-agent.exe"))
+}
+
+/// Validate the connected server before ADD_IDENTITY can disclose a seed. The
+/// stock endpoint must resolve to Microsoft's System32 image; a Wsecret endpoint
+/// must be a same-user wsecret-agent process. Arbitrary explicit endpoints retain
+/// their documented caller-trust behavior for Pageant and forwarding bridges.
+pub(crate) fn verify_server(pipe: &Pipe, trust: crate::agent::EndpointTrust) -> Result<()> {
+    if trust == crate::agent::EndpointTrust::Explicit {
+        return Ok(());
+    }
+    let mut process_id = 0u32;
+    // SAFETY: pipe is connected and process_id is a valid out-parameter.
+    let ok = unsafe { GetNamedPipeServerProcessId(pipe.handle, &mut process_id) };
+    if ok == 0 || process_id == 0 {
+        return Err(endpoint_refusal(format!(
+            "GetNamedPipeServerProcessId failed with Win32 error {}",
+            unsafe { GetLastError() }
+        )));
+    }
+    let access = PROCESS_QUERY_LIMITED_INFORMATION
+        | if trust == crate::agent::EndpointTrust::WsecretAgent {
+            PROCESS_QUERY_INFORMATION
+        } else {
+            0
+        };
+    // SAFETY: access is a valid query mask and process_id came from the live pipe.
+    let process = unsafe { OpenProcess(access, 0, process_id) };
+    if process.is_null() {
+        return Err(endpoint_refusal(format!(
+            "OpenProcess({process_id}) failed with Win32 error {}",
+            unsafe { GetLastError() }
+        )));
+    }
+    let process = OwnedHandle(process);
+    if trust == crate::agent::EndpointTrust::WsecretAgent {
+        verify_same_user(process.0)?;
+    }
+    let image = process_image(process.0)?;
+    match trust {
+        crate::agent::EndpointTrust::StockOpenSsh => {
+            let expected = system_openssh_image()?;
+            let actual = image.strip_prefix(r"\\?\").unwrap_or(&image);
+            if !actual.eq_ignore_ascii_case(&expected.to_string_lossy()) {
+                return Err(endpoint_refusal(
+                    "the default pipe is not served by Microsoft's System32 ssh-agent.exe",
+                ));
+            }
+        }
+        crate::agent::EndpointTrust::WsecretAgent => {
+            let is_agent = std::path::Path::new(&image)
+                .file_name()
+                .is_some_and(|name| {
+                    name.to_string_lossy()
+                        .eq_ignore_ascii_case("wsecret-agent.exe")
+                });
+            if !is_agent {
+                return Err(endpoint_refusal(
+                    "the Wsecret pipe is not served by wsecret-agent.exe",
+                ));
+            }
+        }
+        crate::agent::EndpointTrust::Explicit => {}
+    }
+    Ok(())
+}
+
 /// Refuse to talk to the default agent pipe unless the `ssh-agent` service is
 /// running.
 ///
@@ -437,4 +653,62 @@ fn win32_error(code: u32, operation: &'static str) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, format!("{operation} failed with Win32 error {code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn checked_wsecret_client_rejects_an_impostor_pipe_server() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = format!(
+            r"\\.\pipe\wsecret-agent-impostor-{}-{nonce}",
+            std::process::id()
+        );
+        let name = wide(&path).unwrap();
+        // A same-user impostor with a valid connected pipe but the test binary's
+        // image name must fail before any request payload is written.
+        let server = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                3 | 0x0008_0000,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(server as isize != INVALID_HANDLE_VALUE);
+        let server_address = server as usize;
+        let worker = std::thread::spawn(move || {
+            let server = server_address as *mut c_void;
+            // SAFETY: this thread owns the blocking server handle and closes it
+            // after the one expected client connection.
+            let connected = unsafe { ConnectNamedPipe(server, core::ptr::null_mut()) };
+            if connected == 0 {
+                assert_eq!(unsafe { GetLastError() }, 535);
+            }
+            unsafe {
+                CloseHandle(server);
+            }
+        });
+
+        let error =
+            crate::PipeTransport::connect_checked(&path, Duration::from_secs(1)).unwrap_err();
+        assert!(
+            error.to_string().contains("wsecret-agent.exe"),
+            "unexpected impostor verification error: {error}"
+        );
+        worker.join().unwrap();
+    }
 }

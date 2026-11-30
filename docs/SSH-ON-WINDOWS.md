@@ -168,6 +168,8 @@ store entry secret = "ssh-ed25519" | pubkey | privkey64 | comment   (agent wire 
   `ssh-agent` service is running. Original plan, kept for context: detect `SSH_AUTH_SOCK` (Win32-OpenSSH
   honours it) and target the MS pipe by default; Pageant support is a later, separate client.
 
+For the Wsecret agent endpoint, `PipeTransport::connect_checked` additionally verifies the connected server PID before writing a request: the stock pipe must resolve to Microsoft's System32 `ssh-agent.exe`, and a `wsecret-agent-*` pipe must be served by a same-user `wsecret-agent.exe`. This is defense in depth, not publisher authentication; a same-user attacker who can replace or convincingly imitate the expected binary is outside that guarantee. Stock `ssh`/`ssh-add` do not make these checks. Because the owner pipe is multi-instance, a same-user impostor can still race stock OpenSSH clients and capture an `ADD_IDENTITY` seed in transit. L2 isolation begins only after provisioning reaches the genuine enclave; it does not make stock-OpenSSH provisioning confidential from same-user malware. Arbitrary explicitly named Pageant/forwarding endpoints remain caller-trusted.
+
 ---
 
 ## 6. Recommended architecture

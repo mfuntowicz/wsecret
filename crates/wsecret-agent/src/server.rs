@@ -156,6 +156,10 @@ impl AgentServer {
             }
         };
         self.shutdown.request();
+        // Connection workers may be waiting on a Hello prompt. Cancel the
+        // enclave/Hello operation before joining them; Drop used to be the only
+        // place this flag was set and therefore could never break this cycle.
+        store.cancel_pending();
         let mut worker_failed = false;
         for worker in workers {
             worker_failed |= worker.join().is_err();
@@ -204,10 +208,20 @@ fn serve_connection(
             Err(_) => return,
         };
         let response = match proto::decode_request(&payload) {
-            Ok(request) => store.dispatch(request).unwrap_or_else(|_| failure()),
+            Ok(request) => store
+                .dispatch(request, Some(&shutdown))
+                .unwrap_or_else(|_| failure()),
             Err(_) => failure(),
         };
-        if write_response(&mut stream, &response, timeout).is_err() {
+        let response_timeout = if shutdown.is_requested() {
+            // Cancellation still owes the caller SSH_AGENT_FAILURE. Do not let a
+            // non-reading peer turn that final small write into another long join.
+            stream.allow_final_response();
+            Duration::from_millis(250)
+        } else {
+            timeout
+        };
+        if write_response(&mut stream, &response, response_timeout).is_err() {
             return;
         }
     }

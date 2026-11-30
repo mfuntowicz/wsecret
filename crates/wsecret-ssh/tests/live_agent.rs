@@ -94,7 +94,7 @@ fn skip_reason(error: &Error) -> Option<String> {
 #[test]
 fn live_add_sign_verify_remove() {
     let path = wsecret_ssh::default_agent_path();
-    let mut agent = match Agent::connect(&path) {
+    let mut agent = match Agent::connect_default() {
         Ok(agent) => agent,
         Err(error) => {
             println!("SKIP live agent test: {error}");

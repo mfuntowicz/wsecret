@@ -23,6 +23,8 @@
 
 use core::fmt;
 
+use wsecret_core::Zeroizing;
+
 use crate::error::{Error, Result};
 use crate::key::SshKey;
 
@@ -461,8 +463,8 @@ pub enum Request {
     Sign {
         /// Complete public key blob identifying the requested key.
         public_blob: Vec<u8>,
-        /// Data to sign (not interpreted by the agent).
-        data: Vec<u8>,
+        /// Data to sign (not interpreted by the agent), wiped when the request drops.
+        data: Zeroizing<Vec<u8>>,
         /// OpenSSH signing flags, forwarded without reinterpretation.
         flags: u32,
     },
@@ -509,7 +511,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request> {
         }
         SSH_AGENTC_SIGN_REQUEST => {
             let public_blob = decode_public_handle(&mut reader)?;
-            let data = reader.read_string()?.to_vec();
+            let data = Zeroizing::new(reader.read_string()?.to_vec());
             let flags = reader.read_u32()?;
             reader.finish()?;
             Ok(Request::Sign {
@@ -1104,7 +1106,7 @@ mod tests {
                 flags,
             } => {
                 assert_eq!(public_blob, key.public_blob);
-                assert_eq!(data, b"challenge");
+                assert_eq!(data.as_slice(), b"challenge");
                 assert_eq!(flags, 0);
             }
             _ => panic!("wrong request variant"),
@@ -1184,12 +1186,28 @@ mod tests {
             "{:?}",
             Request::Sign {
                 public_blob: key.public_blob.clone(),
-                data: b"do-not-print".to_vec(),
+                data: Zeroizing::new(b"do-not-print".to_vec()),
                 flags: 0,
             }
         );
         assert!(!sign.contains("do-not-print"));
         assert!(sign.contains("redacted"));
+    }
+
+    #[test]
+    fn server_sign_payload_uses_wipeable_zeroizing_storage() {
+        let key = server_key(27, "payload-hygiene");
+        let request = decode_request(
+            &encode_sign_request(&key.public_blob, b"sensitive signed bytes", 0).unwrap(),
+        )
+        .unwrap();
+        let Request::Sign { mut data, .. } = request else {
+            panic!("wrong request variant");
+        };
+        let storage: &mut Zeroizing<Vec<u8>> = &mut data;
+        wsecret_core::Zeroize::zeroize(&mut **storage);
+        assert!(storage.iter().all(|byte| *byte == 0));
+        assert_eq!(format!("{storage:?}"), "Zeroizing(<redacted>)");
     }
 
     #[test]

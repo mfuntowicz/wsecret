@@ -15,14 +15,21 @@
 //!   endpoint must be asked for **per invocation**, on the command line:
 //!   `wsecret ssh load --agent <pipe>` ([`PipeTransport::connect_checked`]).
 //!
-//! Two further guards apply to the endpoint:
+//! Endpoint guards applied by [`PipeTransport::connect_checked`]:
 //!
-//! * the `ssh-agent` service must be **running** before we connect: while it is
-//!   stopped the well-known pipe name is unowned and any process may squat it
-//!   (SECURITY-R1 H-02);
-//! * the endpoint is never authenticated beyond that. A malicious agent is the
-//!   key's custodian by design; the residual risk is documented in
-//!   `docs/SSH-ON-WINDOWS.md` §6.
+//! * the `ssh-agent` service must be **running** before using the default pipe:
+//!   while it is stopped the well-known name is unowned and any process may
+//!   squat it (SECURITY-R1 H-02);
+//! * the connected default server PID must resolve to Microsoft's System32
+//!   `ssh-agent.exe`; a `wsecret-agent-*` endpoint must be a same-user process
+//!   whose image is `wsecret-agent.exe`. Verification happens before any request,
+//!   especially ADD_IDENTITY, is written;
+//! * an arbitrary explicitly named Pageant/forwarding endpoint remains caller-
+//!   trusted. Image-name checking is not cryptographic publisher authentication:
+//!   a same-user attacker able to replace or imitate the expected binary remains
+//!   a residual risk. Stock OpenSSH clients do not perform these PID checks and
+//!   remain exposed to same-user pipe-instance impostors. A malicious agent is
+//!   still the key's custodian by design; see `docs/SSH-ON-WINDOWS.md` §6.
 //!
 //! # Framing and bounds
 //!
@@ -120,6 +127,35 @@ fn check_endpoint(path: &str, service: impl FnOnce() -> Result<()>) -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndpointTrust {
+    StockOpenSsh,
+    WsecretAgent,
+    Explicit,
+}
+
+fn endpoint_trust(path: &str) -> EndpointTrust {
+    const PIPE_PREFIX: &str = r"\\.\pipe\";
+    const WSECRET_PREFIX: &str = "wsecret-agent-";
+    if path == DEFAULT_PIPE_PATH {
+        return EndpointTrust::StockOpenSsh;
+    }
+    if path
+        .get(..PIPE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PIPE_PREFIX))
+        && path.get(PIPE_PREFIX.len()..).is_some_and(|name| {
+            name.len() > WSECRET_PREFIX.len()
+                && name
+                    .get(..WSECRET_PREFIX.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WSECRET_PREFIX))
+        })
+    {
+        EndpointTrust::WsecretAgent
+    } else {
+        EndpointTrust::Explicit
+    }
+}
+
 /// One framed request/reply exchange with an SSH agent.
 ///
 /// Implementations own their framing; the client only hands them payloads. The
@@ -165,12 +201,15 @@ impl PipeTransport {
 
     /// Connect to an endpoint a caller named **explicitly** (`--agent <pipe>`).
     ///
-    /// The `ssh-agent` service check still applies when the path is the default
-    /// pipe; any other path is the user's own per-invocation choice (Pageant
-    /// bridge, forwarded socket) and is connected to as given.
+    /// The `ssh-agent` service and System32 image checks apply to the default
+    /// pipe. A `wsecret-agent-*` path additionally requires a same-user
+    /// `wsecret-agent.exe`. Any other path is the user's own per-invocation
+    /// choice (Pageant bridge, forwarded socket) and remains caller-trusted.
     pub fn connect_checked(path: &str, timeout: Duration) -> Result<Self> {
         check_endpoint(path, sys::require_agent_service)?;
-        Self::connect(path, timeout)
+        let transport = Self::connect(path, timeout)?;
+        sys::verify_server(&transport.pipe, endpoint_trust(path))?;
+        Ok(transport)
     }
 
     /// The endpoint this transport is connected to (not secret).

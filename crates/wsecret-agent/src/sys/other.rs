@@ -67,6 +67,8 @@ impl fmt::Debug for PipeStream {
 
 impl PipeStream {
     pub(crate) fn set_deadline(&mut self, _deadline: Instant) {}
+
+    pub(crate) fn allow_final_response(&mut self) {}
 }
 
 impl Read for PipeStream {

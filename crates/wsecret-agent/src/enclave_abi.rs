@@ -10,7 +10,7 @@ use core::ffi::c_void;
 
 use alloc::vec::Vec;
 
-pub(crate) const ABI_VERSION: u32 = 2;
+pub(crate) const ABI_VERSION: u32 = 3;
 pub(crate) const MAX_ABI_LEN: usize = 1024 * 1024;
 pub(crate) const MAX_IDENTITIES: usize = 4096;
 pub(crate) const MAX_CREDENTIAL_NAME: usize = 256;
@@ -19,6 +19,45 @@ pub(crate) const CHALLENGE_LEN: usize = 192;
 pub(crate) const RSA_SIGNATURE_LEN: usize = 256;
 pub(crate) const ENCLAVE_SIZE: usize = 0x1000_0000;
 pub(crate) const ENCLAVE_SECURITY_VERSION: u32 = 2;
+pub(crate) const ENCLAVE_TYPE_VBS: u32 = 0x10;
+pub(crate) const ENCLAVE_DEBUG_FLAGS: u32 = 7;
+
+/// Identity fields returned by `EnclaveUnsealData`, mirrored without pointers so
+/// the exact rollback policy can be tested on the host and enforced in VTL1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SealingIdentity {
+    pub owner_id: [u8; 32],
+    pub unique_id: [u8; 32],
+    pub author_id: [u8; 32],
+    pub family_id: [u8; 16],
+    pub image_id: [u8; 16],
+    pub enclave_svn: u32,
+    pub secure_kernel_svn: u32,
+    pub platform_svn: u32,
+    pub flags: u32,
+    pub enclave_type: u32,
+}
+
+/// A same-image seal is accepted only on that exact non-debug image. Platform
+/// and secure-kernel SVNs may move forward, never backward; accepting a seal
+/// from a higher SVN would reintroduce a rollback through the current image.
+pub(crate) fn unseal_identity_is_current(
+    current: &SealingIdentity,
+    sealed: &SealingIdentity,
+) -> bool {
+    sealed.owner_id == current.owner_id
+        && sealed.unique_id == current.unique_id
+        && sealed.author_id == current.author_id
+        && sealed.family_id == current.family_id
+        && sealed.image_id == current.image_id
+        && sealed.enclave_svn == current.enclave_svn
+        && sealed.secure_kernel_svn <= current.secure_kernel_svn
+        && sealed.platform_svn <= current.platform_svn
+        && current.enclave_type == ENCLAVE_TYPE_VBS
+        && sealed.enclave_type == ENCLAVE_TYPE_VBS
+        && current.flags & ENCLAVE_DEBUG_FLAGS == 0
+        && sealed.flags & ENCLAVE_DEBUG_FLAGS == 0
+}
 
 pub(crate) const OP_ADD: u32 = 1;
 pub(crate) const OP_LIST: u32 = 2;
@@ -44,6 +83,7 @@ pub(crate) const STATUS_AUTH_FAILED: i32 = 7;
 pub(crate) const STATUS_REPLAY: i32 = 8;
 pub(crate) const STATUS_WRONG_STORE: i32 = 9;
 pub(crate) const STATUS_STALE: i32 = 10;
+pub(crate) const STATUS_MANIFEST: i32 = 11;
 
 pub(crate) const AUTH_LOAD: u32 = 1;
 pub(crate) const AUTH_SIGN: u32 = 2;
@@ -160,6 +200,49 @@ pub(crate) struct EnrollmentInput<'a> {
     pub hello_public: &'a [u8],
 }
 
+/// Canonical public fields hashed into both the sidecar and sealed record. The
+/// sidecar copy detects torn edits; the sealed copy makes a recomputed host hash
+/// insufficient to substitute identities, comments or the credential target.
+pub(crate) fn encode_manifest_binding(
+    master: &[u8; 32],
+    opslimit: u64,
+    owner_id: &[u8; 32],
+    credential_name: &str,
+    identities: &[(&[u8], &str)],
+) -> Option<Vec<u8>> {
+    if credential_name.is_empty()
+        || credential_name.len() > MAX_CREDENTIAL_NAME
+        || identities.len() > MAX_IDENTITIES
+    {
+        return None;
+    }
+    let mut length = 26usize.checked_add(32 + 8 + 32 + 4 + credential_name.len() + 4)?;
+    for (public, comment) in identities {
+        if public.len() != 32 {
+            return None;
+        }
+        length = length.checked_add(4 + public.len() + 4 + comment.len())?;
+    }
+    if length > 2 * MAX_ABI_LEN || length > u32::MAX as usize {
+        return None;
+    }
+    let mut output = Vec::with_capacity(length);
+    output.extend_from_slice(b"WSECRET-AGENT-MANIFEST-V2\0");
+    output.extend_from_slice(master);
+    push_u64(&mut output, opslimit);
+    output.extend_from_slice(owner_id);
+    push_u32(&mut output, credential_name.len() as u32);
+    output.extend_from_slice(credential_name.as_bytes());
+    push_u32(&mut output, identities.len() as u32);
+    for (public, comment) in identities {
+        push_u32(&mut output, public.len() as u32);
+        output.extend_from_slice(public);
+        push_u32(&mut output, comment.len() as u32);
+        output.extend_from_slice(comment.as_bytes());
+    }
+    Some(output)
+}
+
 pub(crate) fn decode_enrollment(input: &[u8]) -> Option<EnrollmentInput<'_>> {
     let mut cursor = Cursor::new(input);
     let master = cursor.array::<32>()?;
@@ -183,18 +266,23 @@ pub(crate) fn decode_enrollment(input: &[u8]) -> Option<EnrollmentInput<'_>> {
     })
 }
 
-pub(crate) fn decode_load(input: &[u8]) -> Option<([u8; 32], u64, &[u8])> {
+pub(crate) type LoadInput<'a> = ([u8; 32], u64, &'a [u8], [u8; 32]);
+
+pub(crate) fn decode_load(input: &[u8]) -> Option<LoadInput<'_>> {
     let mut cursor = Cursor::new(input);
     let master = cursor.array::<32>()?;
     let opslimit = cursor.u64()?;
-    let sealed = cursor.take(cursor.remaining())?;
-    if sealed.is_empty() {
+    let sealed_len = cursor.u32()? as usize;
+    if sealed_len == 0 || sealed_len > MAX_ABI_LEN {
         return None;
     }
-    Some((master, opslimit, sealed))
+    let sealed = cursor.take(sealed_len)?;
+    let manifest_id = cursor.array::<32>()?;
+    cursor.finish()?;
+    Some((master, opslimit, sealed, manifest_id))
 }
 
-pub(crate) type UnlockSignInput<'a> = ([u8; 32], u64, &'a [u8], [u8; 32], &'a [u8]);
+pub(crate) type UnlockSignInput<'a> = ([u8; 32], u64, &'a [u8], [u8; 32], [u8; 32], &'a [u8]);
 
 pub(crate) fn decode_unlock_sign(input: &[u8]) -> Option<UnlockSignInput<'_>> {
     let mut cursor = Cursor::new(input);
@@ -205,9 +293,10 @@ pub(crate) fn decode_unlock_sign(input: &[u8]) -> Option<UnlockSignInput<'_>> {
         return None;
     }
     let sealed = cursor.take(sealed_len)?;
+    let manifest_id = cursor.array::<32>()?;
     let public = cursor.array::<32>()?;
     let data = cursor.take(cursor.remaining())?;
-    Some((master, opslimit, sealed, public, data))
+    Some((master, opslimit, sealed, manifest_id, public, data))
 }
 
 pub(crate) fn decode_signature(input: &[u8]) -> Option<&[u8; RSA_SIGNATURE_LEN]> {
@@ -358,6 +447,68 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+
+    fn sealing_identity() -> SealingIdentity {
+        SealingIdentity {
+            owner_id: [1; 32],
+            unique_id: [2; 32],
+            author_id: [3; 32],
+            family_id: [4; 16],
+            image_id: [5; 16],
+            enclave_svn: ENCLAVE_SECURITY_VERSION,
+            secure_kernel_svn: 10,
+            platform_svn: 20,
+            flags: 0,
+            enclave_type: ENCLAVE_TYPE_VBS,
+        }
+    }
+
+    #[test]
+    fn unseal_identity_rejects_image_and_svn_rollback() {
+        let current = sealing_identity();
+        assert!(unseal_identity_is_current(&current, &current));
+        assert!(unseal_identity_is_current(
+            &current,
+            &SealingIdentity {
+                secure_kernel_svn: current.secure_kernel_svn - 1,
+                platform_svn: current.platform_svn - 1,
+                ..current
+            }
+        ));
+
+        let mismatches = [
+            SealingIdentity {
+                unique_id: [9; 32],
+                ..current
+            },
+            SealingIdentity {
+                enclave_svn: current.enclave_svn - 1,
+                ..current
+            },
+            SealingIdentity {
+                enclave_svn: current.enclave_svn + 1,
+                ..current
+            },
+            SealingIdentity {
+                secure_kernel_svn: current.secure_kernel_svn + 1,
+                ..current
+            },
+            SealingIdentity {
+                platform_svn: current.platform_svn + 1,
+                ..current
+            },
+            SealingIdentity {
+                flags: 1,
+                ..current
+            },
+        ];
+        for sealed in mismatches {
+            assert!(
+                !unseal_identity_is_current(&current, &sealed),
+                "accepted mismatched sealing identity: {sealed:?}"
+            );
+        }
+    }
 
     #[test]
     fn add_and_list_decoders_reject_truncation_and_trailing_bytes() {
