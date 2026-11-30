@@ -490,6 +490,7 @@ dependencies = [
  "ed25519-dalek",
  "sha2",
  "wsecret-core",
+ "wsecret-ops",
  "wsecret-ssh",
 ]
 

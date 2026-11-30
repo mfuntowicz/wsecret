@@ -1,4 +1,4 @@
-//! Explicit L1/L2 custody selection and the serialized enclave broker worker.
+//! Explicit L1/L2/L3 custody selection and serialized enclave/Hello workers.
 
 use core::fmt;
 use std::path::PathBuf;
@@ -10,9 +10,10 @@ use wsecret_ssh::SshKey;
 
 use crate::custody::KeyStore;
 use crate::error::{Error, Result};
+use crate::hello::{HelloAgent, HelloStoreConfig};
 
 /// Process custody is the compatible default. `Auto` is an explicit opt-in to
-/// L1 fallback; `RequireEnclave` never accepts a key unless L2 starts fully.
+/// L1 fallback; required modes never accept a key after startup failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustodyMode {
     /// Ordinary in-process key custody (L1).
@@ -21,15 +22,19 @@ pub enum CustodyMode {
     Auto,
     /// Require a functioning signed VBS enclave; never fall back after failure.
     RequireEnclave,
+    /// Require an existing Hello enrollment and fresh proof for every signature.
+    RequireHello,
 }
 
-/// Backend selection and the signed primary image to use for L2.
+/// Backend selection and the signed primary image to use for L2/L3.
 #[derive(Debug, Clone)]
 pub struct CustodyConfig {
     /// Requested capability/fallback policy.
     pub mode: CustodyMode,
     /// Signed `wsecret-enclave.dll`; unused in process mode.
     pub enclave_image: PathBuf,
+    /// Sidecar/store binding required by `RequireHello`; ignored by L1/L2.
+    pub hello: Option<HelloStoreConfig>,
 }
 
 impl CustodyConfig {
@@ -45,12 +50,19 @@ impl CustodyConfig {
         Self {
             mode,
             enclave_image,
+            hello: None,
         }
     }
 
     /// Override the signed image, primarily for packaging and isolated tests.
     pub fn with_enclave_image(mut self, image: PathBuf) -> Self {
         self.enclave_image = image;
+        self
+    }
+
+    /// Configure an existing L3 enrollment for `RequireHello`.
+    pub fn with_hello_store(mut self, hello: HelloStoreConfig) -> Self {
+        self.hello = Some(hello);
         self
     }
 }
@@ -68,9 +80,12 @@ pub enum CustodyBackendKind {
     HostMemory,
     /// Private keys remain in a volatile, non-debug VBS enclave.
     VbsEnclave,
+    /// Same-image sealed VBS persistence with fresh RSA-PSS Hello authorization.
+    VbsHello,
 }
 
-/// Honest runtime custody status. There is no Hello or persistence in L2.
+/// Honest runtime custody status. L2 has no Hello or persistence; L3 never
+/// silently falls back to either of the lower tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustodyStatus {
     /// Actual active backend, never merely the requested mode.
@@ -90,6 +105,9 @@ impl fmt::Display for CustodyStatus {
             CustodyBackendKind::VbsEnclave => {
                 f.write_str("vbs-enclave (L2; volatile, no Hello or persistence)")
             }
+            CustodyBackendKind::VbsHello => f.write_str(
+                "vbs-enclave-hello (L3; same-image sealed persistence, fresh Hello proof per signature)",
+            ),
         }
     }
 }
@@ -109,6 +127,8 @@ enum Backend {
     Process(Mutex<KeyStore>),
     #[cfg(windows)]
     Enclave(EnclaveWorker),
+    #[cfg(windows)]
+    Hello(HelloAgent),
 }
 
 impl fmt::Debug for CustodyRouter {
@@ -121,7 +141,30 @@ impl fmt::Debug for CustodyRouter {
 
 impl CustodyRouter {
     pub(crate) fn new(config: &CustodyConfig) -> Result<Arc<Self>> {
-        if config.mode != CustodyMode::Process {
+        if config.mode == CustodyMode::RequireHello {
+            #[cfg(windows)]
+            {
+                let hello = config.hello.clone().ok_or(Error::HelloConfiguration(
+                    "RequireHello needs a sidecar path and store binding",
+                ))?;
+                let agent = HelloAgent::open(&config.enclave_image, &hello)?;
+                return Ok(Arc::new(Self {
+                    backend: Backend::Hello(agent),
+                    status: CustodyStatus {
+                        backend: CustodyBackendKind::VbsHello,
+                        requested: config.mode,
+                        fallback: false,
+                    },
+                }));
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(Error::UnsupportedPlatform(
+                    "Windows Hello agent custody requires Windows",
+                ));
+            }
+        }
+        if matches!(config.mode, CustodyMode::Auto | CustodyMode::RequireEnclave) {
             #[cfg(windows)]
             match EnclaveWorker::start(config) {
                 Ok(worker) => {
@@ -159,7 +202,8 @@ impl CustodyRouter {
     #[cfg(windows)]
     pub(crate) fn enclave_region(&self) -> Option<(usize, usize)> {
         match &self.backend {
-            Backend::Enclave(worker) => Some(worker.region),
+            Backend::Enclave(worker) => worker.region(),
+            Backend::Hello(agent) => agent.worker.region(),
             Backend::Process(_) => None,
         }
     }
@@ -172,9 +216,14 @@ impl CustodyRouter {
             },
             #[cfg(windows)]
             Backend::Enclave(worker) => Ok(worker.dispatch(request)),
+            #[cfg(windows)]
+            Backend::Hello(agent) => agent.dispatch(request),
         }
     }
 }
+
+#[cfg(windows)]
+type SharedRegion = Arc<Mutex<Option<(usize, usize)>>>;
 
 #[cfg(windows)]
 enum WorkerMessage {
@@ -186,46 +235,385 @@ enum WorkerMessage {
 }
 
 #[cfg(windows)]
-struct EnclaveWorker {
+pub(crate) struct EnclaveWorker {
     sender: std::sync::mpsc::Sender<WorkerMessage>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
-    region: (usize, usize),
+    region: SharedRegion,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    manifest: Option<Arc<Mutex<crate::hello::Sidecar>>>,
+    unlocked: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[cfg(windows)]
+impl fmt::Debug for EnclaveWorker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnclaveWorker")
+            .field("region", &self.region())
+            .field("persistent", &self.manifest.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(windows)]
 impl EnclaveWorker {
     fn start(config: &CustodyConfig) -> Result<Self> {
         let mut client = EnclaveClient::create(&config.enclave_image)?;
-        let region = client.enclave.region();
         // SelfCheck must succeed before the worker or pipe can accept private input.
         client.self_check()?;
+        let region = Arc::new(Mutex::new(Some(client.enclave.region())));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, receiver) = std::sync::mpsc::channel();
         let join = std::thread::Builder::new()
             .name("wsecret-enclave-worker".to_string())
-            .spawn(move || {
-                while let Ok(message) = receiver.recv() {
-                    match message {
-                        WorkerMessage::Dispatch { request, response } => {
-                            let reply = client
-                                .dispatch(request)
-                                .unwrap_or_else(|_| vec![proto::SSH_AGENT_FAILURE]);
-                            let _ignored = response.send(reply);
-                        }
-                        WorkerMessage::Close => break,
-                    }
-                }
-                // EnclaveClient::drop sends Clear before Terminate/DeleteEnclave.
-                drop(client);
-            })
+            .spawn(move || l2_loop(client, receiver))
             .map_err(|error| Error::io("spawning the enclave custody worker", error))?;
         Ok(Self {
             sender,
             join: Mutex::new(Some(join)),
             region,
+            cancel,
+            manifest: None,
+            unlocked: None,
         })
     }
 
-    fn dispatch(&self, request: Request) -> Vec<u8> {
+    pub(crate) fn probe_hello() -> Result<crate::hello::HelloCapability> {
+        if !crate::sys::vbs_supported() {
+            return Err(Error::VbsUnsupported);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (setup, result) = std::sync::mpsc::sync_channel(1);
+        let join = std::thread::Builder::new()
+            .name("wsecret-hello-probe".to_string())
+            .spawn(move || {
+                let outcome = crate::sys::HelloClient::new(cancel).map(|hello| {
+                    let capabilities = hello.capabilities();
+                    crate::hello::HelloCapability {
+                        owner_id: capabilities.owner_id,
+                        configured: capabilities.configured,
+                    }
+                });
+                let _ignored = setup.send(outcome);
+            })
+            .map_err(|error| Error::io("spawning the Windows Hello probe", error))?;
+        let outcome = result.recv().map_err(|_| Error::WorkerTerminated)?;
+        join.join().map_err(|_| Error::WorkerTerminated)?;
+        outcome
+    }
+
+    pub(crate) fn open_hello(image: &std::path::Path, config: &HelloStoreConfig) -> Result<Self> {
+        use std::sync::atomic::AtomicBool;
+
+        let sidecar = crate::hello::read_sidecar(&config.sidecar_path)?;
+        if !sidecar.matches(config.store) {
+            return Err(Error::WrongStore);
+        }
+        let manifest = Arc::new(Mutex::new(sidecar));
+        let region = Arc::new(Mutex::new(None));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let image = image.to_path_buf();
+        let config = config.clone();
+        let (setup, ready) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread_manifest = manifest.clone();
+        let thread_region = region.clone();
+        let thread_unlocked = unlocked.clone();
+        let thread_cancel = cancel.clone();
+        let join = std::thread::Builder::new()
+            .name("wsecret-hello-worker".to_string())
+            .spawn(move || {
+                let runtime = (|| {
+                    if !crate::sys::vbs_supported() {
+                        return Err(Error::VbsUnsupported);
+                    }
+                    let hello = crate::sys::HelloClient::new(thread_cancel)?;
+                    let owner = hello.capabilities().owner_id;
+                    {
+                        let sidecar = lock_manifest(&thread_manifest)?;
+                        if sidecar.owner_id != owner {
+                            return Err(Error::EnrollmentStale);
+                        }
+                    }
+                    Ok(HelloRuntime {
+                        image,
+                        config,
+                        hello,
+                        manifest: thread_manifest,
+                        client: None,
+                        unlocked: thread_unlocked,
+                        region: thread_region,
+                    })
+                })();
+                match runtime {
+                    Ok(runtime) => {
+                        if setup.send(Ok(())).is_ok() {
+                            hello_loop(runtime, receiver);
+                        }
+                    }
+                    Err(error) => {
+                        let _ignored = setup.send(Err(error));
+                    }
+                }
+            })
+            .map_err(|error| Error::io("spawning the Windows Hello worker", error))?;
+        match ready.recv() {
+            Ok(Ok(())) => Ok(Self {
+                sender,
+                join: Mutex::new(Some(join)),
+                region,
+                cancel,
+                manifest: Some(manifest),
+                unlocked: Some(unlocked),
+            }),
+            Ok(Err(error)) => {
+                let _ignored = join.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ignored = join.join();
+                Err(Error::WorkerTerminated)
+            }
+        }
+    }
+
+    pub(crate) fn enroll_hello(
+        image: &std::path::Path,
+        config: &HelloStoreConfig,
+        keys: &[SshKey],
+    ) -> Result<Self> {
+        use std::sync::atomic::AtomicBool;
+
+        let identities = crate::hello::manifest(keys)?;
+        let owned_keys = keys.to_vec();
+        let image = image.to_path_buf();
+        let config = config.clone();
+        let region = Arc::new(Mutex::new(None));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (setup, ready) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread_region = region.clone();
+        let thread_unlocked = unlocked.clone();
+        let thread_cancel = cancel.clone();
+        let join = std::thread::Builder::new()
+            .name("wsecret-hello-enrollment".to_string())
+            .spawn(move || {
+                let enrolled = (|| {
+                    if !crate::sys::vbs_supported() {
+                        return Err(Error::VbsUnsupported);
+                    }
+                    let hello = crate::sys::HelloClient::new(thread_cancel)?;
+                    let owner_id = hello.capabilities().owner_id;
+                    let mut candidate = EnclaveClient::with_owner(&image, owner_id)?;
+                    candidate.self_check()?;
+                    for key in &owned_keys {
+                        let input = encode_add(key).ok_or(Error::HelloProtocol(
+                            "an enrollment key could not be encoded",
+                        ))?;
+                        let input = Zeroizing::new(input);
+                        let (status, _) =
+                            candidate.exchange(crate::enclave_abi::OP_ADD, &input, 0)?;
+                        expect_status(
+                            "provisioning the candidate enclave",
+                            status,
+                            crate::enclave_abi::STATUS_OK,
+                        )?;
+                    }
+                    // The worker must not retain its host-side SshKey clones for
+                    // the rest of the enrollment event loop.
+                    drop(owned_keys);
+                    let candidate_id = crate::sys::random_candidate_id()?;
+                    let sid = crate::sys::current_user_sid().map_err(|error| {
+                        Error::io("reading the current-user Hello credential owner", error)
+                    })?;
+                    let name = credential_name(&sid, &config.store, &candidate_id);
+                    let credential = hello.create(&name)?;
+                    let mut cleanup = CandidateCredential {
+                        hello: &hello,
+                        name: Some(name.clone()),
+                    };
+                    let public = credential.public_key()?;
+                    let prepare = encode_enrollment(config.store, &name, &public)?;
+                    let (status, output) = candidate.exchange(
+                        crate::enclave_abi::OP_PREPARE_ENROLLMENT,
+                        &prepare,
+                        1024,
+                    )?;
+                    expect_status(
+                        "preparing candidate Hello enrollment",
+                        status,
+                        crate::enclave_abi::STATUS_AUTH_REQUIRED,
+                    )?;
+                    let request = parse_auth_request(
+                        &output,
+                        crate::enclave_abi::AUTH_ENROLL,
+                        config.store,
+                        owner_id,
+                        None,
+                    )?;
+                    if request.name != name || !request.resealed.is_empty() {
+                        return Err(Error::HelloProtocol(
+                            "invalid enrollment authorization reply",
+                        ));
+                    }
+                    let signature = credential.sign(&request.challenge.encode())?;
+                    let (status, sealed) = candidate.exchange(
+                        crate::enclave_abi::OP_SEAL,
+                        &signature,
+                        crate::enclave_abi::MAX_ABI_LEN,
+                    )?;
+                    expect_status(
+                        "sealing the verified candidate enrollment",
+                        status,
+                        crate::enclave_abi::STATUS_OK,
+                    )?;
+                    if sealed.is_empty() {
+                        return Err(Error::HelloProtocol("the candidate returned an empty seal"));
+                    }
+
+                    let sidecar = crate::hello::Sidecar::new(
+                        config.store,
+                        owner_id,
+                        name.clone(),
+                        identities,
+                        sealed,
+                    )?;
+                    let mut transaction = crate::hello::EnrollmentTransaction::sealed(sidecar);
+
+                    // Prove a clear -> load -> OpenAsync -> sign -> verify cycle
+                    // before replacing any prior sidecar.
+                    candidate.clear()?;
+                    let load = encode_load(config.store, &transaction.sidecar().sealed)?;
+                    let (status, output) =
+                        candidate.exchange(crate::enclave_abi::OP_LOAD_SEALED, &load, 1024)?;
+                    expect_status(
+                        "loading the candidate sealed enrollment",
+                        status,
+                        crate::enclave_abi::STATUS_AUTH_REQUIRED,
+                    )?;
+                    let request = parse_auth_request(
+                        &output,
+                        crate::enclave_abi::AUTH_LOAD,
+                        config.store,
+                        owner_id,
+                        None,
+                    )?;
+                    if request.name != name || !request.resealed.is_empty() {
+                        return Err(Error::HelloProtocol("invalid candidate unlock reply"));
+                    }
+                    let reopened = hello.open(&name)?;
+                    let signature = reopened.sign(&request.challenge.encode())?;
+                    let (status, _) =
+                        candidate.exchange(crate::enclave_abi::OP_AUTHORIZE, &signature, 0)?;
+                    expect_status(
+                        "verifying the fresh candidate unlock",
+                        status,
+                        crate::enclave_abi::STATUS_OK,
+                    )?;
+                    transaction.mark_fresh_unlock_verified();
+                    let sidecar = transaction.commit(|sidecar| {
+                        crate::hello::write_sidecar(&config.sidecar_path, sidecar)
+                    })?;
+                    cleanup.name = None; // candidate is now the enrolled credential.
+                    drop(cleanup);
+                    let manifest = Arc::new(Mutex::new(sidecar));
+                    *lock_region(&thread_region)? = Some(candidate.enclave.region());
+                    thread_unlocked.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(HelloRuntime {
+                        image,
+                        config,
+                        hello,
+                        manifest,
+                        client: Some(candidate),
+                        unlocked: thread_unlocked,
+                        region: thread_region,
+                    })
+                })();
+                match enrolled {
+                    Ok(runtime) => {
+                        let manifest = runtime.manifest.clone();
+                        if setup.send(Ok(manifest)).is_ok() {
+                            hello_loop(runtime, receiver);
+                        }
+                    }
+                    Err(error) => {
+                        let _ignored = setup.send(Err(error));
+                    }
+                }
+            })
+            .map_err(|error| Error::io("spawning the Hello enrollment worker", error))?;
+        match ready.recv() {
+            Ok(Ok(manifest)) => Ok(Self {
+                sender,
+                join: Mutex::new(Some(join)),
+                region,
+                cancel,
+                manifest: Some(manifest),
+                unlocked: Some(unlocked),
+            }),
+            Ok(Err(error)) => {
+                let _ignored = join.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ignored = join.join();
+                Err(Error::WorkerTerminated)
+            }
+        }
+    }
+
+    pub(crate) fn remove_hello(config: &HelloStoreConfig) -> Result<crate::hello::HelloRemoval> {
+        let sidecar = crate::hello::read_sidecar(&config.sidecar_path)?;
+        if !sidecar.matches(config.store) {
+            return Err(Error::WrongStore);
+        }
+        std::fs::remove_file(&config.sidecar_path)
+            .map_err(|error| Error::io("removing the agent Hello sidecar", error))?;
+        let name = sidecar.credential_name;
+        let remove_name = name.clone();
+        let join = std::thread::Builder::new()
+            .name("wsecret-hello-removal".to_string())
+            .spawn(move || {
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                crate::sys::HelloClient::management(cancel)
+                    .and_then(|hello| hello.delete(&remove_name))
+            })
+            .map_err(|error| Error::io("spawning the Hello removal worker", error))?;
+        let outcome = join.join().map_err(|_| Error::WorkerTerminated)?;
+        let credential = match outcome {
+            Ok(()) => crate::hello::CredentialRemoval::Deleted,
+            Err(Error::EnrollmentStale) | Err(Error::HelloNotConfigured) => {
+                crate::hello::CredentialRemoval::AlreadyGone
+            }
+            Err(error) => crate::hello::CredentialRemoval::Failed(error_status(&error)),
+        };
+        Ok(crate::hello::HelloRemoval {
+            credential_name: name,
+            credential,
+        })
+    }
+
+    pub(crate) fn is_unlocked(&self) -> bool {
+        self.unlocked
+            .as_ref()
+            .is_some_and(|unlocked| unlocked.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn region(&self) -> Option<(usize, usize)> {
+        self.region.lock().ok().and_then(|region| *region)
+    }
+
+    pub(crate) fn dispatch(&self, request: Request) -> Vec<u8> {
+        // A Hello prompt must not block public listing or poison the global router.
+        if matches!(&request, Request::Identities) {
+            if let Some(manifest) = &self.manifest {
+                return match lock_manifest(manifest) {
+                    Ok(sidecar) => encode_manifest_response(&sidecar.identities),
+                    Err(_) => failure(),
+                };
+            }
+        }
         let (response, receiver) = std::sync::mpsc::sync_channel(1);
         if self
             .sender
@@ -241,6 +629,8 @@ impl EnclaveWorker {
 #[cfg(windows)]
 impl Drop for EnclaveWorker {
     fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
         let _ignored = self.sender.send(WorkerMessage::Close);
         if let Ok(join) = self.join.get_mut() {
             if let Some(join) = join.take() {
@@ -248,6 +638,234 @@ impl Drop for EnclaveWorker {
             }
         }
     }
+}
+
+#[cfg(windows)]
+struct HelloRuntime {
+    image: PathBuf,
+    config: HelloStoreConfig,
+    hello: crate::sys::HelloClient,
+    manifest: Arc<Mutex<crate::hello::Sidecar>>,
+    client: Option<EnclaveClient>,
+    unlocked: Arc<std::sync::atomic::AtomicBool>,
+    region: SharedRegion,
+}
+
+#[cfg(windows)]
+impl HelloRuntime {
+    fn clear_client(&mut self) {
+        self.client.take();
+        self.unlocked
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut region) = self.region.lock() {
+            *region = None;
+        }
+    }
+
+    fn sign(&mut self, public_blob: &[u8], data: &[u8]) -> Vec<u8> {
+        let result = self.sign_inner(public_blob, data);
+        if result.is_err() {
+            // Also discards a pending challenge after cancellation or transport
+            // failure. A later request must reload and authorize a fresh nonce.
+            self.clear_client();
+        }
+        match result {
+            Ok(signature) if signature.len() == 64 => {
+                let mut blob = Vec::with_capacity(4 + "ssh-ed25519".len() + 4 + 64);
+                if proto::push_str(&mut blob, "ssh-ed25519").is_err()
+                    || proto::push_string(&mut blob, &signature).is_err()
+                {
+                    return failure();
+                }
+                proto::encode_sign_response(&blob).unwrap_or_else(|_| failure())
+            }
+            _ => failure(),
+        }
+    }
+
+    fn sign_inner(&mut self, public_blob: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+        use crate::enclave_abi::*;
+
+        let public = ed25519_public(public_blob)
+            .ok_or(Error::HelloProtocol("invalid Ed25519 public key"))?;
+        let sidecar = lock_manifest(&self.manifest)?.clone();
+        if !sidecar
+            .identities
+            .iter()
+            .any(|identity| identity.public_blob == public_blob)
+        {
+            return Err(Error::HelloProtocol("the key is not in the Hello manifest"));
+        }
+        if self.client.is_none() {
+            let owner_id = self.hello.capabilities().owner_id;
+            if sidecar.owner_id != owner_id {
+                return Err(Error::EnrollmentStale);
+            }
+            let mut candidate = EnclaveClient::with_owner(&self.image, owner_id)?;
+            candidate.self_check()?;
+            let mut input = Zeroizing::new(Vec::new());
+            input.extend_from_slice(sidecar.store.master());
+            input.extend_from_slice(&sidecar.store.opslimit().to_le_bytes());
+            push_u32(&mut input, sidecar.sealed.len() as u32);
+            input.extend_from_slice(&sidecar.sealed);
+            input.extend_from_slice(&public);
+            input.extend_from_slice(data);
+            let (status, output) = candidate.exchange(OP_UNLOCK_SIGN, &input, 1024)?;
+            expect_status("starting Hello unlock/sign", status, STATUS_AUTH_REQUIRED)?;
+            let request = parse_auth_request(
+                &output,
+                AUTH_SIGN,
+                sidecar.store,
+                owner_id,
+                Some((&public, data)),
+            )?;
+            if !request.resealed.is_empty() {
+                // Stale sealing keys are rotated durably before key use. A write
+                // failure drops the candidate without asking for or using a proof.
+                let mut updated = sidecar.clone();
+                updated.sealed = request.resealed.to_vec();
+                crate::hello::write_sidecar(&self.config.sidecar_path, &updated)?;
+                *lock_manifest(&self.manifest)? = updated;
+            }
+            let credential = self.hello.open(request.name)?;
+            let signature = credential.sign(&request.challenge.encode())?;
+            let (status, signature) = candidate.exchange(OP_AUTHORIZE, &signature, 64)?;
+            expect_status("authorizing Hello unlock/sign", status, STATUS_OK)?;
+            *lock_region(&self.region)? = Some(candidate.enclave.region());
+            self.client = Some(candidate);
+            self.unlocked
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(signature);
+        }
+
+        if data.len() > MAX_ABI_LEN - 32 {
+            return Err(Error::HelloProtocol(
+                "SSH sign request exceeds the ABI bound",
+            ));
+        }
+        let mut input = Zeroizing::new(Vec::with_capacity(32 + data.len()));
+        input.extend_from_slice(&public);
+        input.extend_from_slice(data);
+        let client = self.client.as_mut().ok_or(Error::WorkerTerminated)?;
+        let (status, output) = client.exchange(OP_SIGN, &input, 1024)?;
+        expect_status(
+            "starting a Hello SSH signature",
+            status,
+            STATUS_AUTH_REQUIRED,
+        )?;
+        let request = parse_auth_request(
+            &output,
+            AUTH_SIGN,
+            sidecar.store,
+            self.hello.capabilities().owner_id,
+            Some((&public, data)),
+        )?;
+        if !request.resealed.is_empty() {
+            return Err(Error::HelloProtocol(
+                "unexpected reseal during an unlocked sign",
+            ));
+        }
+        let credential = self.hello.open(request.name)?;
+        let signature = credential.sign(&request.challenge.encode())?;
+        let (status, signature) = client.exchange(OP_AUTHORIZE, &signature, 64)?;
+        expect_status("authorizing a Hello SSH signature", status, STATUS_OK)?;
+        Ok(signature)
+    }
+
+    fn remove(&mut self, public_blob: &[u8]) -> Vec<u8> {
+        let result = self.remove_inner(public_blob);
+        if result.is_err() {
+            self.clear_client();
+        }
+        if result.is_ok() {
+            success()
+        } else {
+            failure()
+        }
+    }
+
+    fn remove_inner(&mut self, public_blob: &[u8]) -> Result<()> {
+        let public = ed25519_public(public_blob)
+            .ok_or(Error::HelloProtocol("invalid Ed25519 public key"))?;
+        let mut sidecar = lock_manifest(&self.manifest)?.clone();
+        let Some(index) = sidecar
+            .identities
+            .iter()
+            .position(|identity| identity.public_blob == public_blob)
+        else {
+            return Err(Error::HelloProtocol("the key is not in the Hello manifest"));
+        };
+        sidecar.identities.remove(index);
+        let client = self.client.as_mut().ok_or(Error::HelloProtocol(
+            "a locked persistent enrollment cannot reseal a removal without Hello",
+        ))?;
+        let (status, _) = client.exchange(crate::enclave_abi::OP_REMOVE, &public, 0)?;
+        expect_status(
+            "removing an enclave-resident key",
+            status,
+            crate::enclave_abi::STATUS_OK,
+        )?;
+        let (status, sealed) = client.exchange(
+            crate::enclave_abi::OP_RESEAL,
+            &[],
+            crate::enclave_abi::MAX_ABI_LEN,
+        )?;
+        expect_status(
+            "resealing after key removal",
+            status,
+            crate::enclave_abi::STATUS_OK,
+        )?;
+        sidecar.sealed = sealed;
+        // Removal never prompts and is persisted only after the unlocked enclave
+        // has resealed the smaller key set. Locked removal fails without touching
+        // either the old sidecar or the public manifest.
+        crate::hello::write_sidecar(&self.config.sidecar_path, &sidecar)?;
+        *lock_manifest(&self.manifest)? = sidecar;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn l2_loop(mut client: EnclaveClient, receiver: std::sync::mpsc::Receiver<WorkerMessage>) {
+    while let Ok(message) = receiver.recv() {
+        match message {
+            WorkerMessage::Dispatch { request, response } => {
+                let reply = client
+                    .dispatch(request)
+                    .unwrap_or_else(|_| vec![proto::SSH_AGENT_FAILURE]);
+                let _ignored = response.send(reply);
+            }
+            WorkerMessage::Close => break,
+        }
+    }
+    // EnclaveClient::drop sends Clear before Terminate/DeleteEnclave.
+}
+
+#[cfg(windows)]
+fn hello_loop(mut runtime: HelloRuntime, receiver: std::sync::mpsc::Receiver<WorkerMessage>) {
+    while let Ok(message) = receiver.recv() {
+        match message {
+            WorkerMessage::Dispatch { request, response } => {
+                let reply = match request {
+                    Request::Identities => match lock_manifest(&runtime.manifest) {
+                        Ok(sidecar) => encode_manifest_response(&sidecar.identities),
+                        Err(_) => failure(),
+                    },
+                    Request::AddIdentity(_) => failure(),
+                    Request::RemoveIdentity(public) => runtime.remove(&public),
+                    Request::Sign {
+                        public_blob,
+                        data,
+                        flags: _,
+                    } => runtime.sign(&public_blob, &data),
+                    Request::Unknown(_) => failure(),
+                };
+                let _ignored = response.send(reply);
+            }
+            WorkerMessage::Close => break,
+        }
+    }
+    runtime.clear_client();
 }
 
 #[cfg(windows)]
@@ -267,6 +885,10 @@ impl EnclaveClient {
         hash.update(b"wsecret-agent-volatile\0");
         hash.update(sid.as_bytes());
         let owner_id: [u8; 32] = hash.finalize().into();
+        Self::with_owner(image, owner_id)
+    }
+
+    fn with_owner(image: &std::path::Path, owner_id: [u8; 32]) -> Result<Self> {
         Ok(Self {
             enclave: crate::sys::VbsEnclave::load(image, owner_id)?,
             owner_id,
@@ -283,6 +905,15 @@ impl EnclaveClient {
                 "the enclave rejected its VBS identity self-check",
             ))
         }
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        let (status, _) = self.exchange(crate::enclave_abi::OP_CLEAR, &[], 0)?;
+        expect_status(
+            "clearing enclave key material",
+            status,
+            crate::enclave_abi::STATUS_OK,
+        )
     }
 
     fn exchange(&mut self, op: u32, input: &[u8], initial_output: usize) -> Result<(i32, Vec<u8>)> {
@@ -319,7 +950,7 @@ impl EnclaveClient {
                 capacity = call.needed_len as usize;
                 continue;
             }
-            if call.status == STATUS_OK {
+            if matches!(call.status, STATUS_OK | STATUS_AUTH_REQUIRED) {
                 if call.needed_len != 0 || call.output_len as usize > capacity {
                     return Err(Error::EnclaveProtocol("invalid enclave output length"));
                 }
@@ -356,10 +987,7 @@ impl EnclaveClient {
                         comment: identity.comment.to_string(),
                     });
                 }
-                match proto::encode_identities_response(&identities) {
-                    Ok(response) => Ok(response),
-                    Err(_) => Ok(failure()),
-                }
+                Ok(encode_manifest_response(&identities))
             }
             Request::AddIdentity(key) => {
                 let Some(input) = encode_add(&key) else {
@@ -413,8 +1041,184 @@ impl EnclaveClient {
 #[cfg(windows)]
 impl Drop for EnclaveClient {
     fn drop(&mut self) {
-        let _ignored = self.exchange(crate::enclave_abi::OP_CLEAR, &[], 0);
+        let _ignored = self.clear();
     }
+}
+
+#[cfg(windows)]
+struct CandidateCredential<'a> {
+    hello: &'a crate::sys::HelloClient,
+    name: Option<String>,
+}
+
+#[cfg(windows)]
+impl Drop for CandidateCredential<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = self.name.take() {
+            let _ignored = self.hello.delete(&name);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct DecodedAuthRequest<'a> {
+    name: &'a str,
+    challenge: crate::enclave_abi::AuthChallenge,
+    resealed: &'a [u8],
+}
+
+#[cfg(windows)]
+fn parse_auth_request<'a>(
+    output: &'a [u8],
+    expected_op: u32,
+    store: crate::hello::StoreBinding,
+    owner_id: [u8; 32],
+    sign: Option<(&[u8; 32], &[u8])>,
+) -> Result<DecodedAuthRequest<'a>> {
+    use sha2::{Digest, Sha256};
+
+    let (name, challenge, resealed) = crate::enclave_abi::decode_auth_request(output).ok_or(
+        Error::HelloProtocol("malformed enclave authorization request"),
+    )?;
+    if challenge.op != expected_op
+        || challenge.owner_id != owner_id
+        || challenge.store_id != store.id()
+        || challenge.nonce == [0; 32]
+    {
+        return Err(Error::HelloProtocol(
+            "authorization transcript binding mismatch",
+        ));
+    }
+    match sign {
+        Some((public, data)) => {
+            let expected_key: [u8; 32] = Sha256::digest(public).into();
+            let expected_data: [u8; 32] = Sha256::digest(data).into();
+            if challenge.key_id != expected_key
+                || challenge.data_id != expected_data
+                || challenge.data_len != data.len() as u64
+            {
+                return Err(Error::HelloProtocol("authorization sign binding mismatch"));
+            }
+        }
+        None if challenge.key_id != [0; 32]
+            || challenge.data_id != [0; 32]
+            || challenge.data_len != 0 =>
+        {
+            return Err(Error::HelloProtocol(
+                "unexpected key/data authorization binding",
+            ));
+        }
+        None => {}
+    }
+    Ok(DecodedAuthRequest {
+        name,
+        challenge,
+        resealed,
+    })
+}
+
+#[cfg(windows)]
+fn encode_enrollment(
+    store: crate::hello::StoreBinding,
+    name: &str,
+    public: &[u8],
+) -> Result<Vec<u8>> {
+    use crate::enclave_abi::*;
+
+    if name.is_empty()
+        || name.len() > MAX_CREDENTIAL_NAME
+        || public.is_empty()
+        || public.len() > MAX_HELLO_PUBLIC
+    {
+        return Err(Error::HelloProtocol(
+            "invalid enrollment public field lengths",
+        ));
+    }
+    let mut output = Vec::with_capacity(32 + 8 + 4 + name.len() + 4 + public.len());
+    output.extend_from_slice(store.master());
+    push_u64(&mut output, store.opslimit());
+    push_u32(&mut output, name.len() as u32);
+    output.extend_from_slice(name.as_bytes());
+    push_u32(&mut output, public.len() as u32);
+    output.extend_from_slice(public);
+    Ok(output)
+}
+
+#[cfg(windows)]
+fn encode_load(store: crate::hello::StoreBinding, sealed: &[u8]) -> Result<Vec<u8>> {
+    if sealed.is_empty() || sealed.len() > crate::enclave_abi::MAX_ABI_LEN - 40 {
+        return Err(Error::HelloProtocol(
+            "sealed enrollment exceeds the ABI bound",
+        ));
+    }
+    let mut output = Vec::with_capacity(40 + sealed.len());
+    output.extend_from_slice(store.master());
+    output.extend_from_slice(&store.opslimit().to_le_bytes());
+    output.extend_from_slice(sealed);
+    Ok(output)
+}
+
+#[cfg(windows)]
+fn credential_name(sid: &str, store: &crate::hello::StoreBinding, candidate: &[u8; 16]) -> String {
+    let mut name = format!("{sid}//wsecret-agent//");
+    for byte in store.id() {
+        use fmt::Write as _;
+        let _ignored = write!(name, "{byte:02x}");
+    }
+    name.push_str("//");
+    for byte in candidate {
+        use fmt::Write as _;
+        let _ignored = write!(name, "{byte:02x}");
+    }
+    name
+}
+
+#[cfg(windows)]
+fn expect_status(operation: &'static str, actual: i32, expected: i32) -> Result<()> {
+    if actual == expected {
+        return Ok(());
+    }
+    Err(match actual {
+        crate::enclave_abi::STATUS_WRONG_STORE => Error::WrongStore,
+        crate::enclave_abi::STATUS_STALE => Error::EnrollmentStale,
+        crate::enclave_abi::STATUS_AUTH_FAILED => {
+            Error::HelloProtocol("the enclave rejected the Hello authorization proof")
+        }
+        crate::enclave_abi::STATUS_REPLAY => {
+            Error::HelloProtocol("a Hello authorization proof was replayed")
+        }
+        crate::enclave_abi::STATUS_SELF_CHECK => {
+            Error::EnclaveProtocol("the enclave identity self-check failed")
+        }
+        _ => Error::HelloProtocol(operation),
+    })
+}
+
+#[cfg(windows)]
+fn error_status(error: &Error) -> i32 {
+    match error {
+        Error::HelloFailed { status, .. } => *status,
+        Error::HelloCancelled => 3,
+        Error::HelloSecurityDeviceLocked => 6,
+        _ => -1,
+    }
+}
+
+#[cfg(windows)]
+fn lock_manifest(
+    manifest: &Arc<Mutex<crate::hello::Sidecar>>,
+) -> Result<std::sync::MutexGuard<'_, crate::hello::Sidecar>> {
+    manifest.lock().map_err(|_| Error::WorkerTerminated)
+}
+
+#[cfg(windows)]
+fn lock_region(region: &SharedRegion) -> Result<std::sync::MutexGuard<'_, Option<(usize, usize)>>> {
+    region.lock().map_err(|_| Error::WorkerTerminated)
+}
+
+#[cfg(windows)]
+fn encode_manifest_response(identities: &[Identity]) -> Vec<u8> {
+    proto::encode_identities_response(identities).unwrap_or_else(|_| failure())
 }
 
 #[cfg(windows)]
@@ -482,6 +1286,12 @@ mod tests {
     }
 
     #[test]
+    fn required_hello_needs_configuration_and_never_falls_back() {
+        let error = CustodyRouter::new(&CustodyConfig::new(CustodyMode::RequireHello));
+        assert!(error.is_err());
+    }
+
+    #[test]
     fn status_never_describes_l1_as_enclave_backed() {
         let status = CustodyStatus {
             backend: CustodyBackendKind::HostMemory,
@@ -492,5 +1302,88 @@ mod tests {
         assert!(status.contains("host-memory"));
         assert!(status.contains("silent-signing"));
         assert!(!status.contains("vbs-enclave"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authorization_rejects_changed_operation_owner_store_key_and_data() {
+        use sha2::{Digest, Sha256};
+
+        let store = crate::hello::StoreBinding::new([3; 32], 100_000);
+        let owner = [9; 32];
+        let public = [7; 32];
+        let data = b"exact SSH payload";
+        let challenge = crate::enclave_abi::AuthChallenge {
+            op: crate::enclave_abi::AUTH_SIGN,
+            nonce: [1; 32],
+            owner_id: owner,
+            store_id: store.id(),
+            key_id: Sha256::digest(public).into(),
+            data_id: Sha256::digest(data).into(),
+            data_len: data.len() as u64,
+        };
+        let encoded =
+            crate::enclave_abi::encode_auth_request("credential", &challenge, &[]).unwrap();
+        assert!(parse_auth_request(
+            &encoded,
+            crate::enclave_abi::AUTH_SIGN,
+            store,
+            owner,
+            Some((&public, data)),
+        )
+        .is_ok());
+        assert!(parse_auth_request(
+            &encoded,
+            crate::enclave_abi::AUTH_LOAD,
+            store,
+            owner,
+            Some((&public, data)),
+        )
+        .is_err());
+        assert!(parse_auth_request(
+            &encoded,
+            crate::enclave_abi::AUTH_SIGN,
+            crate::hello::StoreBinding::new([4; 32], 100_000),
+            owner,
+            Some((&public, data)),
+        )
+        .is_err());
+        assert!(parse_auth_request(
+            &encoded,
+            crate::enclave_abi::AUTH_SIGN,
+            store,
+            [8; 32],
+            Some((&public, data)),
+        )
+        .is_err());
+        assert!(parse_auth_request(
+            &encoded,
+            crate::enclave_abi::AUTH_SIGN,
+            store,
+            owner,
+            Some((&[6; 32], data)),
+        )
+        .is_err());
+        assert!(parse_auth_request(
+            &encoded,
+            crate::enclave_abi::AUTH_SIGN,
+            store,
+            owner,
+            Some((&public, b"changed SSH payload")),
+        )
+        .is_err());
+
+        let mut zero_nonce = challenge.clone();
+        zero_nonce.nonce = [0; 32];
+        let encoded =
+            crate::enclave_abi::encode_auth_request("credential", &zero_nonce, &[]).unwrap();
+        assert!(parse_auth_request(
+            &encoded,
+            crate::enclave_abi::AUTH_SIGN,
+            store,
+            owner,
+            Some((&public, data)),
+        )
+        .is_err());
     }
 }

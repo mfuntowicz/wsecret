@@ -1,6 +1,6 @@
 [package]
 name = "wsecret-agent"
-description = "Per-user OpenSSH agent with L1 process and L2 VBS-enclave Ed25519 custody"
+description = "Per-user OpenSSH agent with L1 process, L2 VBS and L3 Hello-bound Ed25519 custody"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ workspace = true
 ed25519-dalek = "2"
 sha2 = "0.10"
 wsecret-core = { workspace = true }
+wsecret-ops = { workspace = true }
 wsecret-ssh = { workspace = true }
 
 [lib]

@@ -1,4 +1,4 @@
-//! `wsecret-agent`: L1 host-memory and L2 VBS-enclave OpenSSH custody.
+//! `wsecret-agent`: L1 host-memory, L2 VBS and L3 Hello-bound OpenSSH custody.
 //!
 //! The headless server speaks stock `PROTOCOL.agent` framing over a per-user
 //! named pipe and implements Ed25519 add, list, remove and sign. L1 remains the
@@ -50,6 +50,19 @@
 //! image; a rejected test signature never selects a simulated or L1 backend in
 //! required-enclave mode.
 //!
+//! # Hello-bound persistent custody (L3)
+//!
+//! [`HelloAgent::enroll`] provisions a candidate with the exact `GetSecureId`
+//! owner and a separate sign-only RSA-2048 `KeyCredential`. The candidate must
+//! prove enrollment, clear, reload and authorize before an owner-only sidecar is
+//! atomically replaced. [`HelloAgent::open`] serves only its public manifest until
+//! a signature request. Each load/signature has a fresh enclave nonce and exact
+//! store/key/payload binding, and the RSA-PSS/SHA-256 proof is verified in VTL1
+//! before Ed25519 signing. No ECDH, RSA private-key export/wrapping, host-trusted
+//! consent boolean or vault `.unlock.hello` format is involved. `RequireHello`
+//! never falls back to L1/L2; cancellation, stale enrollment and proof failure
+//! emit `SSH_AGENT_FAILURE` and discard the loaded candidate.
+//!
 //! # Robustness
 //!
 //! Frames are bounded before allocation, every request is parsed exactly,
@@ -70,6 +83,7 @@ mod backend;
 mod custody;
 mod enclave_abi;
 mod error;
+mod hello;
 mod server;
 #[allow(unsafe_code)]
 mod sys;
@@ -77,6 +91,10 @@ mod sys;
 pub use backend::{probe_custody, CustodyBackendKind, CustodyConfig, CustodyMode, CustodyStatus};
 pub use custody::KeyStore;
 pub use error::{Error, Result};
+pub use hello::{
+    probe_hello, CredentialRemoval, HelloAgent, HelloCapability, HelloRemoval, HelloStoreConfig,
+    StoreBinding,
+};
 pub use server::{AgentServer, RunningAgent, ServerConfig, DEFAULT_REQUEST_TIMEOUT};
 pub use sys::{default_pipe_path, ConsoleGuard, Shutdown};
 

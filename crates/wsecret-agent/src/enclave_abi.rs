@@ -1,4 +1,4 @@
-//! Versioned L2 host/enclave ABI and secret-safe binary codecs.
+//! Versioned L2/L3 host/enclave ABI and secret-safe binary codecs.
 //!
 //! only this fixed header is `repr(C)`. Every variable-length integer is
 //! little-endian and every input must be consumed exactly.
@@ -10,11 +10,15 @@ use core::ffi::c_void;
 
 use alloc::vec::Vec;
 
-pub(crate) const ABI_VERSION: u32 = 1;
+pub(crate) const ABI_VERSION: u32 = 2;
 pub(crate) const MAX_ABI_LEN: usize = 1024 * 1024;
 pub(crate) const MAX_IDENTITIES: usize = 4096;
+pub(crate) const MAX_CREDENTIAL_NAME: usize = 256;
+pub(crate) const MAX_HELLO_PUBLIC: usize = 1024;
+pub(crate) const CHALLENGE_LEN: usize = 192;
+pub(crate) const RSA_SIGNATURE_LEN: usize = 256;
 pub(crate) const ENCLAVE_SIZE: usize = 0x1000_0000;
-pub(crate) const ENCLAVE_SECURITY_VERSION: u32 = 1;
+pub(crate) const ENCLAVE_SECURITY_VERSION: u32 = 2;
 
 pub(crate) const OP_ADD: u32 = 1;
 pub(crate) const OP_LIST: u32 = 2;
@@ -22,6 +26,12 @@ pub(crate) const OP_REMOVE: u32 = 3;
 pub(crate) const OP_SIGN: u32 = 4;
 pub(crate) const OP_CLEAR: u32 = 5;
 pub(crate) const OP_SELF_CHECK: u32 = 6;
+pub(crate) const OP_PREPARE_ENROLLMENT: u32 = 7;
+pub(crate) const OP_SEAL: u32 = 8;
+pub(crate) const OP_LOAD_SEALED: u32 = 9;
+pub(crate) const OP_UNLOCK_SIGN: u32 = 10;
+pub(crate) const OP_AUTHORIZE: u32 = 11;
+pub(crate) const OP_RESEAL: u32 = 12;
 
 pub(crate) const STATUS_OK: i32 = 0;
 pub(crate) const STATUS_FAILURE: i32 = 1;
@@ -29,6 +39,82 @@ pub(crate) const STATUS_INVALID: i32 = 2;
 pub(crate) const STATUS_BUFFER_TOO_SMALL: i32 = 3;
 pub(crate) const STATUS_UNSUPPORTED: i32 = 4;
 pub(crate) const STATUS_SELF_CHECK: i32 = 5;
+pub(crate) const STATUS_AUTH_REQUIRED: i32 = 6;
+pub(crate) const STATUS_AUTH_FAILED: i32 = 7;
+pub(crate) const STATUS_REPLAY: i32 = 8;
+pub(crate) const STATUS_WRONG_STORE: i32 = 9;
+pub(crate) const STATUS_STALE: i32 = 10;
+
+pub(crate) const AUTH_LOAD: u32 = 1;
+pub(crate) const AUTH_SIGN: u32 = 2;
+pub(crate) const AUTH_ENROLL: u32 = 3;
+pub(crate) const AUTH_MAGIC: &[u8; 16] = b"WSECRET-AUTH-V1\0";
+
+/// Exact transcript approved by a Windows Hello RSA-PSS signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthChallenge {
+    pub op: u32,
+    pub nonce: [u8; 32],
+    pub owner_id: [u8; 32],
+    pub store_id: [u8; 32],
+    pub key_id: [u8; 32],
+    pub data_id: [u8; 32],
+    pub data_len: u64,
+}
+
+impl AuthChallenge {
+    pub fn encode(&self) -> [u8; CHALLENGE_LEN] {
+        let mut output = [0u8; CHALLENGE_LEN];
+        output[..16].copy_from_slice(AUTH_MAGIC);
+        output[16..20].copy_from_slice(&self.op.to_le_bytes());
+        // flags [20..24] remain zero.
+        output[24..56].copy_from_slice(&self.nonce);
+        output[56..88].copy_from_slice(&self.owner_id);
+        output[88..120].copy_from_slice(&self.store_id);
+        output[120..152].copy_from_slice(&self.key_id);
+        output[152..184].copy_from_slice(&self.data_id);
+        output[184..192].copy_from_slice(&self.data_len.to_le_bytes());
+        output
+    }
+
+    pub fn decode(input: &[u8]) -> Option<Self> {
+        if input.len() != CHALLENGE_LEN
+            || input.get(..16)? != AUTH_MAGIC
+            || input.get(20..24)? != [0; 4]
+        {
+            return None;
+        }
+        let mut cursor = Cursor::new(input.get(16..)?);
+        let op = cursor.u32()?;
+        let _flags = cursor.u32()?;
+        Some(Self {
+            op,
+            nonce: cursor.array::<32>()?,
+            owner_id: cursor.array::<32>()?,
+            store_id: cursor.array::<32>()?,
+            key_id: cursor.array::<32>()?,
+            data_id: cursor.array::<32>()?,
+            data_len: cursor.u64()?,
+        })
+    }
+}
+
+/// Consume a pending challenge before checking its proof. A cancelled, invalid
+/// or already-used proof therefore cannot be replayed against the same nonce.
+pub(crate) fn authorize_once<T, E>(
+    pending: &mut Option<T>,
+    verify: impl FnOnce(&T) -> Result<(), E>,
+) -> Result<T, AuthorizationError<E>> {
+    let pending = pending.take().ok_or(AuthorizationError::Replay)?;
+    verify(&pending).map_err(AuthorizationError::Rejected)?;
+    Ok(pending)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorizationError<E> {
+    Replay,
+    Rejected(E),
+}
 
 /// Fixed VTL0 call header. The enclave copies this structure before reading
 /// any field and copies the final status/length fields back on return.
@@ -65,6 +151,104 @@ pub(crate) struct AddInput<'a> {
 pub(crate) struct ListedIdentity<'a> {
     pub public: [u8; 32],
     pub comment: &'a str,
+}
+
+pub(crate) struct EnrollmentInput<'a> {
+    pub master: [u8; 32],
+    pub opslimit: u64,
+    pub credential_name: &'a str,
+    pub hello_public: &'a [u8],
+}
+
+pub(crate) fn decode_enrollment(input: &[u8]) -> Option<EnrollmentInput<'_>> {
+    let mut cursor = Cursor::new(input);
+    let master = cursor.array::<32>()?;
+    let opslimit = cursor.u64()?;
+    let name_len = cursor.u32()? as usize;
+    if name_len == 0 || name_len > MAX_CREDENTIAL_NAME {
+        return None;
+    }
+    let credential_name = core::str::from_utf8(cursor.take(name_len)?).ok()?;
+    let public_len = cursor.u32()? as usize;
+    if public_len == 0 || public_len > MAX_HELLO_PUBLIC {
+        return None;
+    }
+    let hello_public = cursor.take(public_len)?;
+    cursor.finish()?;
+    Some(EnrollmentInput {
+        master,
+        opslimit,
+        credential_name,
+        hello_public,
+    })
+}
+
+pub(crate) fn decode_load(input: &[u8]) -> Option<([u8; 32], u64, &[u8])> {
+    let mut cursor = Cursor::new(input);
+    let master = cursor.array::<32>()?;
+    let opslimit = cursor.u64()?;
+    let sealed = cursor.take(cursor.remaining())?;
+    if sealed.is_empty() {
+        return None;
+    }
+    Some((master, opslimit, sealed))
+}
+
+pub(crate) type UnlockSignInput<'a> = ([u8; 32], u64, &'a [u8], [u8; 32], &'a [u8]);
+
+pub(crate) fn decode_unlock_sign(input: &[u8]) -> Option<UnlockSignInput<'_>> {
+    let mut cursor = Cursor::new(input);
+    let master = cursor.array::<32>()?;
+    let opslimit = cursor.u64()?;
+    let sealed_len = cursor.u32()? as usize;
+    if sealed_len == 0 || sealed_len > MAX_ABI_LEN {
+        return None;
+    }
+    let sealed = cursor.take(sealed_len)?;
+    let public = cursor.array::<32>()?;
+    let data = cursor.take(cursor.remaining())?;
+    Some((master, opslimit, sealed, public, data))
+}
+
+pub(crate) fn decode_signature(input: &[u8]) -> Option<&[u8; RSA_SIGNATURE_LEN]> {
+    input.try_into().ok()
+}
+
+pub(crate) fn encode_auth_request(
+    credential_name: &str,
+    challenge: &AuthChallenge,
+    resealed: &[u8],
+) -> Option<Vec<u8>> {
+    if credential_name.is_empty()
+        || credential_name.len() > MAX_CREDENTIAL_NAME
+        || resealed.len() > MAX_ABI_LEN
+    {
+        return None;
+    }
+    let mut output = Vec::with_capacity(8 + credential_name.len() + CHALLENGE_LEN + resealed.len());
+    push_u32(&mut output, credential_name.len() as u32);
+    output.extend_from_slice(credential_name.as_bytes());
+    output.extend_from_slice(&challenge.encode());
+    push_u32(&mut output, resealed.len() as u32);
+    output.extend_from_slice(resealed);
+    Some(output)
+}
+
+pub(crate) fn decode_auth_request(input: &[u8]) -> Option<(&str, AuthChallenge, &[u8])> {
+    let mut cursor = Cursor::new(input);
+    let name_len = cursor.u32()? as usize;
+    if name_len == 0 || name_len > MAX_CREDENTIAL_NAME {
+        return None;
+    }
+    let name = core::str::from_utf8(cursor.take(name_len)?).ok()?;
+    let challenge = AuthChallenge::decode(cursor.take(CHALLENGE_LEN)?)?;
+    let resealed_len = cursor.u32()? as usize;
+    if resealed_len > MAX_ABI_LEN {
+        return None;
+    }
+    let resealed = cursor.take(resealed_len)?;
+    cursor.finish()?;
+    Some((name, challenge, resealed))
 }
 
 pub(crate) fn decode_add(input: &[u8]) -> Option<AddInput<'_>> {
@@ -123,6 +307,10 @@ pub(crate) fn push_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
+pub(crate) fn push_u64(output: &mut Vec<u8>, value: u64) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
 struct Cursor<'a> {
     input: &'a [u8],
     position: usize,
@@ -146,6 +334,10 @@ impl<'a> Cursor<'a> {
 
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.array::<4>()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.array::<8>()?))
     }
 
     fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
@@ -203,5 +395,114 @@ mod tests {
         sign.extend_from_slice(b"challenge");
         assert_eq!(decode_sign(&sign).unwrap().1, b"challenge");
         assert!(decode_sign(&sign[..31]).is_none());
+    }
+
+    fn challenge() -> AuthChallenge {
+        AuthChallenge {
+            op: AUTH_SIGN,
+            nonce: [1; 32],
+            owner_id: [2; 32],
+            store_id: [3; 32],
+            key_id: [4; 32],
+            data_id: [5; 32],
+            data_len: 42,
+        }
+    }
+
+    #[test]
+    fn every_authorization_field_changes_the_exact_transcript() {
+        let original = challenge();
+        let encoded = original.encode();
+        assert_eq!(AuthChallenge::decode(&encoded).unwrap(), original);
+        let variants = vec![
+            AuthChallenge {
+                op: AUTH_LOAD,
+                ..original.clone()
+            },
+            AuthChallenge {
+                nonce: [11; 32],
+                ..original.clone()
+            },
+            AuthChallenge {
+                owner_id: [12; 32],
+                ..original.clone()
+            },
+            AuthChallenge {
+                store_id: [13; 32],
+                ..original.clone()
+            },
+            AuthChallenge {
+                key_id: [14; 32],
+                ..original.clone()
+            },
+            AuthChallenge {
+                data_id: [15; 32],
+                ..original.clone()
+            },
+            AuthChallenge {
+                data_len: 43,
+                ..original.clone()
+            },
+        ];
+        for variant in variants {
+            assert_ne!(variant.encode(), encoded);
+        }
+        let mut flags = encoded;
+        flags[20] = 1;
+        assert!(AuthChallenge::decode(&flags).is_none());
+    }
+
+    #[test]
+    fn proof_is_consumed_before_verification_and_cannot_be_replayed() {
+        let mut pending = Some(challenge());
+        let completed = authorize_once(&mut pending, |candidate| {
+            assert_eq!(candidate, &challenge());
+            Ok::<_, &'static str>(())
+        })
+        .unwrap();
+        assert_eq!(completed, challenge());
+        assert!(pending.is_none());
+        assert_eq!(
+            authorize_once(&mut pending, |_| Ok::<_, &'static str>(())),
+            Err(AuthorizationError::Replay)
+        );
+
+        let mut pending = Some(challenge());
+        assert_eq!(
+            authorize_once(&mut pending, |_| Err("changed payload")),
+            Err(AuthorizationError::Rejected("changed payload"))
+        );
+        assert!(pending.is_none());
+        assert_eq!(
+            authorize_once(&mut pending, |_| Ok::<_, &'static str>(())),
+            Err(AuthorizationError::Replay)
+        );
+    }
+
+    #[test]
+    fn authorization_request_and_enrollment_codecs_are_exact() {
+        let request = encode_auth_request("agent-credential", &challenge(), &[9, 8, 7]).unwrap();
+        let (name, decoded, resealed) = decode_auth_request(&request).unwrap();
+        assert_eq!(name, "agent-credential");
+        assert_eq!(decoded, challenge());
+        assert_eq!(resealed, &[9, 8, 7]);
+        let mut trailing = request;
+        trailing.push(0);
+        assert!(decode_auth_request(&trailing).is_none());
+
+        let mut enrollment = Vec::new();
+        enrollment.extend_from_slice(&[3; 32]);
+        push_u64(&mut enrollment, 100_000);
+        push_u32(&mut enrollment, 4);
+        enrollment.extend_from_slice(b"name");
+        push_u32(&mut enrollment, 3);
+        enrollment.extend_from_slice(&[7, 8, 9]);
+        let decoded = decode_enrollment(&enrollment).unwrap();
+        assert_eq!(decoded.master, [3; 32]);
+        assert_eq!(decoded.opslimit, 100_000);
+        assert_eq!(decoded.credential_name, "name");
+        assert_eq!(decoded.hello_public, &[7, 8, 9]);
+        enrollment.push(0);
+        assert!(decode_enrollment(&enrollment).is_none());
     }
 }
