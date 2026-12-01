@@ -744,7 +744,7 @@ fn hello_unlock_divider(palette: &Palette) -> View {
 }
 
 fn unlock_feedback(model: &SupportingModel, palette: &Palette) -> View {
-    let content = if model.is_unlocking() && model.is_hello_in_progress() {
+    if model.is_unlocking() && model.is_hello_in_progress() {
         StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(tokens::SPACE_2)
@@ -768,8 +768,7 @@ fn unlock_feedback(model: &SupportingModel, palette: &Palette) -> View {
             .into()
     } else {
         View::empty()
-    };
-    content
+    }
 }
 
 fn unlock_keyboard_hint(palette: &Palette) -> View {

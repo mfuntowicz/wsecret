@@ -50,7 +50,6 @@ fn caption_glyph(code: &str) -> View {
                 .scale(1.15)
                 .content(glyphs::icon(code, glyphs::GlyphSize::Tile)),
         )
-        .into()
 }
 
 fn caption_button(

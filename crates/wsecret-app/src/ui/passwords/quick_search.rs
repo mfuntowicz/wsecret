@@ -232,7 +232,6 @@ fn scaled_glyph(code: &str, scale: f64) -> View {
                 .scale(scale)
                 .content(glyphs::icon(code, glyphs::GlyphSize::Tile)),
         )
-        .into()
 }
 
 fn search_field(
@@ -311,7 +310,6 @@ fn search_field(
                 .height(2.0)
                 .background(quick_accent(palette)),
         ))
-        .into()
 }
 
 fn result_resources(palette: &Palette, selected: bool) -> ResourceOverrides {
@@ -442,7 +440,6 @@ fn result_row(
         .background(row_fill(palette, selected, hovered))
         .corner_radius(CornerRadius::uniform(tokens::RADIUS_BUTTON))
         .content(Grid::new().children((button, interaction)))
-        .into()
 }
 
 fn results_view(
@@ -466,8 +463,7 @@ fn results_view(
                             .font_size(16.0)
                             .foreground(palette.secondary_text),
                     )),
-            )
-            .into();
+            );
     }
     let selected_index = state.selected_index();
     let rows = state
@@ -494,7 +490,6 @@ fn results_view(
                 .automation_name("Quick search results")
                 .content(StackPanel::new().keyed_children(rows)),
         )
-        .into()
 }
 
 fn shortcut(
@@ -615,7 +610,6 @@ pub fn view(
         StackPanel::new()
             .spacing(8.0)
             .keyed_children(std::iter::once(KeyedView::new("search", search)).chain(warnings))
-            .into()
     };
 
     let selected = state.selected();
@@ -659,30 +653,27 @@ pub fn view(
         shortcuts
     };
 
-    Border::new()
-        .background(canvas_fill(&palette))
-        .content(
-            Grid::new()
-                .rows([GridLength::Auto, GridLength::Auto, GridLength::Auto])
-                .children((
-                    Border::new()
-                        .grid_row(0)
-                        .padding(Thickness::new(30.0, 11.0, 30.0, 24.0))
-                        .content(search_section),
-                    Border::new()
-                        .grid_row(1)
-                        .content(results_view(&palette, state, context)),
-                    Border::new()
-                        .grid_row(2)
-                        .margin(Thickness::new(0.0, 9.0, 0.0, 0.0))
-                        .background(canvas_fill(&palette))
-                        .border_brush(palette.divider)
-                        .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-                        .padding(Thickness::new(16.0, 12.0, 16.0, 48.0))
-                        .content(footer),
-                )),
-        )
-        .into()
+    Border::new().background(canvas_fill(&palette)).content(
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::Auto, GridLength::Auto])
+            .children((
+                Border::new()
+                    .grid_row(0)
+                    .padding(Thickness::new(30.0, 11.0, 30.0, 24.0))
+                    .content(search_section),
+                Border::new()
+                    .grid_row(1)
+                    .content(results_view(&palette, state, context)),
+                Border::new()
+                    .grid_row(2)
+                    .margin(Thickness::new(0.0, 9.0, 0.0, 0.0))
+                    .background(canvas_fill(&palette))
+                    .border_brush(palette.divider)
+                    .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                    .padding(Thickness::new(16.0, 12.0, 16.0, 48.0))
+                    .content(footer),
+            )),
+    )
 }
 
 #[cfg(test)]

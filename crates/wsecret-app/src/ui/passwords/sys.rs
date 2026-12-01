@@ -701,6 +701,83 @@ pub fn current() -> PlatformPreferences {
     }
 }
 
+/// Register the app search shortcut on an owned message-loop thread.
+#[cfg(windows)]
+pub fn search_hotkey(
+    callback: impl Fn(bool) + Send + 'static,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    std::thread::spawn(move || {
+        #[repr(C)]
+        struct Message {
+            hwnd: *mut core::ffi::c_void,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+            time: u32,
+            x: i32,
+            y: i32,
+            private: u32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn RegisterHotKey(
+                hwnd: *mut core::ffi::c_void,
+                id: i32,
+                modifiers: u32,
+                key: u32,
+            ) -> i32;
+            fn UnregisterHotKey(hwnd: *mut core::ffi::c_void, id: i32) -> i32;
+            fn PeekMessageW(
+                msg: *mut Message,
+                hwnd: *mut core::ffi::c_void,
+                min: u32,
+                max: u32,
+                remove: u32,
+            ) -> i32;
+        }
+        // SAFETY: null HWND binds to this thread; MOD_NOREPEAT | ALT | SHIFT and P are valid.
+        if unsafe { RegisterHotKey(core::ptr::null_mut(), 1, 0x4005, 0x50) } == 0 {
+            callback(false);
+            return;
+        }
+        while !signal.load(Ordering::Relaxed) {
+            let mut message = Message {
+                hwnd: core::ptr::null_mut(),
+                message: 0,
+                wparam: 0,
+                lparam: 0,
+                time: 0,
+                x: 0,
+                y: 0,
+                private: 0,
+            };
+            // SAFETY: writable MSG-compatible storage; remove only this thread's WM_HOTKEY messages.
+            if unsafe { PeekMessageW(&mut message, core::ptr::null_mut(), 0x312, 0x312, 1) } != 0 {
+                callback(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: unregister from the same thread that owns the registration.
+        unsafe {
+            UnregisterHotKey(core::ptr::null_mut(), 1);
+        }
+    });
+    stop
+}
+
+#[cfg(not(windows))]
+pub fn search_hotkey(
+    _callback: impl Fn(bool) + Send + 'static,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,81 +895,4 @@ mod tests {
         }
         assert_eq!(quick_key_for_virtual_key(u32::from(b'A'), false), None);
     }
-}
-
-/// Register the app search shortcut on an owned message-loop thread.
-#[cfg(windows)]
-pub fn search_hotkey(
-    callback: impl Fn(bool) + Send + 'static,
-) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let signal = stop.clone();
-    std::thread::spawn(move || {
-        #[repr(C)]
-        struct Message {
-            hwnd: *mut core::ffi::c_void,
-            message: u32,
-            wparam: usize,
-            lparam: isize,
-            time: u32,
-            x: i32,
-            y: i32,
-            private: u32,
-        }
-        #[link(name = "user32")]
-        extern "system" {
-            fn RegisterHotKey(
-                hwnd: *mut core::ffi::c_void,
-                id: i32,
-                modifiers: u32,
-                key: u32,
-            ) -> i32;
-            fn UnregisterHotKey(hwnd: *mut core::ffi::c_void, id: i32) -> i32;
-            fn PeekMessageW(
-                msg: *mut Message,
-                hwnd: *mut core::ffi::c_void,
-                min: u32,
-                max: u32,
-                remove: u32,
-            ) -> i32;
-        }
-        // SAFETY: null HWND binds to this thread; MOD_NOREPEAT | ALT | SHIFT and P are valid.
-        if unsafe { RegisterHotKey(core::ptr::null_mut(), 1, 0x4005, 0x50) } == 0 {
-            callback(false);
-            return;
-        }
-        while !signal.load(Ordering::Relaxed) {
-            let mut message = Message {
-                hwnd: core::ptr::null_mut(),
-                message: 0,
-                wparam: 0,
-                lparam: 0,
-                time: 0,
-                x: 0,
-                y: 0,
-                private: 0,
-            };
-            // SAFETY: writable MSG-compatible storage; remove only this thread's WM_HOTKEY messages.
-            if unsafe { PeekMessageW(&mut message, core::ptr::null_mut(), 0x312, 0x312, 1) } != 0 {
-                callback(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        // SAFETY: unregister from the same thread that owns the registration.
-        unsafe {
-            UnregisterHotKey(core::ptr::null_mut(), 1);
-        }
-    });
-    stop
-}
-
-#[cfg(not(windows))]
-pub fn search_hotkey(
-    _callback: impl Fn(bool) + Send + 'static,
-) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
 }
