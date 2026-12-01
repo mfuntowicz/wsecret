@@ -6,11 +6,10 @@
 
 use windows_reactor::{
     AcceleratorKey, AcceleratorModifiers, AutomationExt, Border, Button, ChildrenControl, Color,
-    Component, ComponentContext, ContentControl, CornerRadius, ElementRef, Grid, GridChildExt,
-    GridLength, HorizontalAlignment, Image, KeyAccelerator, KeyAccelerators, KeyedView,
-    LayoutControl, ResourceOverrides, ScrollBarVisibility, ScrollViewer, StackPanel, Stretch,
-    TextBlock, TextBox, TextTrimming, TextWrapping, Thickness, TooltipExt, VerticalAlignment, View,
-    ViewContext,
+    ContentControl, CornerRadius, ElementRef, Grid, GridChildExt, GridLength, HorizontalAlignment,
+    Image, KeyAccelerator, KeyAccelerators, KeyedView, LayoutControl, ResourceOverrides,
+    ScrollBarVisibility, ScrollViewer, StackPanel, Stretch, TextBlock, TextBox, TextTrimming,
+    TextWrapping, Thickness, TooltipExt, VerticalAlignment, View, ViewContext,
 };
 
 use super::{
@@ -372,72 +371,32 @@ fn row_fill(palette: &Palette, selected: bool, hovered: bool) -> Color {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FaviconLoad {
-    Loading,
-    Opened,
-    Failed,
-}
-
-struct Favicon(FaviconLoad);
-
-impl Component for Favicon {
-    type Input = (String, &'static str);
-    type Message = FaviconLoad;
-
-    fn create(_input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
-        Self(FaviconLoad::Loading)
-    }
-
-    fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
-        self.0 = message;
-    }
-
-    fn view(&self, (url, glyph): &Self::Input, context: &mut ViewContext<Self>) -> View {
-        let fallback = || glyphs::icon(glyph, glyphs::GlyphSize::Tile);
-        if self.0 == FaviconLoad::Failed {
-            return fallback();
-        }
-        let Ok(image) = Image::new().source(url) else {
-            return fallback();
-        };
-        let opened = self.0 == FaviconLoad::Opened;
-        // Keep the native image mounted across success, but never paint the
-        // fallback through transparent pixels in a loaded site icon.
-        Grid::new().children((
-            // Transparent dark favicons need a readable backing on Mica.
-            Border::new()
-                .width(FAVICON_SIZE + 4.0)
-                .height(FAVICON_SIZE + 4.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center)
-                .corner_radius(CornerRadius::uniform(7.0))
-                .background(Color::argb(0x9C, 0xD5, 0xDC, 0xE5))
-                .opacity(if opened { 1.0 } else { 0.0 }),
-            image
-                .width(FAVICON_SIZE)
-                .height(FAVICON_SIZE)
-                .stretch(Some(Stretch::Uniform))
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center)
-                .opacity(if opened { 1.0 } else { 0.0 })
-                .on_opened(context.callback(|()| FaviconLoad::Opened))
-                .on_failed(context.callback(|()| FaviconLoad::Failed)),
-            if opened { View::empty() } else { fallback() },
-        ))
-    }
-}
-
 fn result_icon(result: &QuickResult, glyph: &'static str) -> View {
     let Some(url) = &result.favicon else {
         return glyphs::icon(glyph, glyphs::GlyphSize::Tile);
     };
-    // The source is part of the child's identity, so changes retire the old
-    // load state and callbacks even when the result keeps its node ID.
-    View::keyed_fragment([KeyedView::new(
-        url.as_str(),
-        View::component::<Favicon>((url.clone(), glyph)),
-    )])
+    let Ok(image) = Image::new().source(url) else {
+        return glyphs::icon(glyph, glyphs::GlyphSize::Tile);
+    };
+    // Keep the fallback mounted below the native image. Transparent favicons
+    // reveal the glyph, while opaque icons cover it without mutable load state.
+    Grid::new().children((
+        Border::new()
+            .width(FAVICON_SIZE + 4.0)
+            .height(FAVICON_SIZE + 4.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .corner_radius(CornerRadius::uniform(7.0))
+            .background(Color::argb(0x9C, 0xD5, 0xDC, 0xE5)),
+        glyphs::icon(glyph, glyphs::GlyphSize::Tile),
+        image
+            .width(FAVICON_SIZE)
+            .height(FAVICON_SIZE)
+            .stretch(Some(Stretch::Uniform))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .on_failed(|| {}),
+    ))
 }
 
 fn result_row(
