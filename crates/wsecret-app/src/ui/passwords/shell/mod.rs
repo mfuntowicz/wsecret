@@ -33,7 +33,7 @@ use windows_reactor::{
 use crate::ui::passwords::{
     app::{Msg as RootMsg, PasswordsApp},
     contracts::{AppPage, SharedState},
-    design::{controls, tokens, Motion, Palette, ThemePreference},
+    design::{controls, tokens, MaterialPreference, Motion, Palette, ThemePreference},
     hierarchy::VaultChoice,
 };
 
@@ -302,40 +302,49 @@ pub fn view(
     )
 }
 
-/// Compact quick-search host. The root keys and native TitleBar element match
-/// [`view`] exactly; switching modes never clears and recreates WinUI's custom
-/// title bar (a pinned-runtime operation that fails while the window is active).
+/// Compact quick-search host. It owns the shared foundation across the
+/// native caption, locked prompt, and result palette.
 pub fn quick_view(
     state: &ShellState,
+    locked: bool,
     content: View,
     context: &mut ViewContext<PasswordsApp>,
 ) -> View {
     let material = state.preferences().material;
-    let theme = if material == crate::ui::passwords::design::MaterialPreference::ContrastSafe {
+    let theme = if material == MaterialPreference::ContrastSafe {
         ThemePreference::Light
     } else {
         ThemePreference::Dark
     };
     let palette = Palette::for_theme(material, theme);
     context.window_title(WINDOW_TITLE);
+    let (min_width, min_height) = if locked {
+        (360.0, 340.0)
+    } else {
+        (460.0, 330.0)
+    };
     context.window_visuals(
         WindowVisuals::new()
             .backdrop(palette.window_backdrop())
             .constraints(WindowConstraints {
-                min_width: Some(680.0),
-                min_height: Some(560.0),
+                min_width: Some(min_width),
+                min_height: Some(min_height),
                 max_width: None,
                 max_height: None,
             })
-            .theme(if palette.theme == ThemePreference::Dark {
-                WindowTheme::Dark
+            .theme(if palette.is_contrast_safe() {
+                WindowTheme::System
             } else {
-                WindowTheme::Light
+                WindowTheme::Dark
             }),
     );
-    context.on_window_size(context.callback(|size| RootMsg::Shell(Msg::WindowSizeChanged(size))));
-    let title = title_bar::quick_title_bar(&palette, context);
-    Border::new().content(
+    let title = title_bar::quick_title_bar(&palette, !locked);
+    let fill = if material == MaterialPreference::Normal {
+        tokens::QUICK_COLOR_GLASS
+    } else {
+        palette.content
+    };
+    Border::new().background(fill).content(
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
             .keyed_children([

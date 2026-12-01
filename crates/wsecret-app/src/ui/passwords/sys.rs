@@ -28,28 +28,47 @@ struct WindowPlacement {
     height: i32,
 }
 
-fn quick_centered_placement(work: Rect, dpi: u32) -> WindowPlacement {
-    let available_width = i64::from(work.right - work.left).max(0);
-    let available_height = i64::from(work.bottom - work.top).max(0);
-    let scale = f64::from(dpi.max(96)) / 96.0;
-    let width = (super::quick_search::QUICK_WINDOW_WIDTH * scale).round() as i64;
-    let height = (super::quick_search::QUICK_WINDOW_HEIGHT * scale).round() as i64;
-    let width = width.min(available_width);
-    let height = height.min(available_height);
+fn centered_palette_placement(
+    work: Rect,
+    dpi: u32,
+    locked: bool,
+    frame_width: i32,
+    frame_height: i32,
+) -> WindowPlacement {
+    let available_width = (i64::from(work.right) - i64::from(work.left)).max(0);
+    let available_height = (i64::from(work.bottom) - i64::from(work.top)).max(0);
+    let scale = f64::from(if dpi == 0 { 96 } else { dpi }) / 96.0;
+    let (width, height) = if locked {
+        (520.0, 400.0)
+    } else {
+        (
+            super::quick_search::QUICK_WINDOW_WIDTH,
+            super::quick_search::QUICK_WINDOW_HEIGHT,
+        )
+    };
+    let width = ((width * scale).round() as i64 + i64::from(frame_width)).min(available_width);
+    let height = ((height * scale).round() as i64 + i64::from(frame_height)).min(available_height);
+    let width = i32::try_from(width).unwrap_or(i32::MAX);
+    let height = i32::try_from(height).unwrap_or(i32::MAX);
     WindowPlacement {
-        left: work.left + ((available_width - width) / 2) as i32,
-        top: work.top + ((available_height - height) / 2) as i32,
-        width: width as i32,
-        height: height as i32,
+        left: work.left + ((available_width - i64::from(width)) / 2) as i32,
+        top: work.top + ((available_height - i64::from(height)) / 2) as i32,
+        width,
+        height,
     }
 }
 
-fn quick_key_for_virtual_key(key: u32, control: bool) -> Option<super::quick_search::QuickKey> {
+fn quick_key_for_virtual_key(
+    key: u32,
+    control: bool,
+    shift_or_alt: bool,
+) -> Option<super::quick_search::QuickKey> {
     use super::quick_search::{Navigation, QuickAction, QuickKey};
     match (key, control) {
         (0x1B, false) => Some(QuickKey::Close),
         (0x0D, false) => Some(QuickKey::Action(QuickAction::CopyPassword)),
         (0x0D, true) => Some(QuickKey::Action(QuickAction::CopyCode)),
+        (0x4F, true) if !shift_or_alt => Some(QuickKey::Action(QuickAction::OpenWebsite)),
         (0x26, false) => Some(QuickKey::Navigate(Navigation::Previous)),
         (0x28, false) => Some(QuickKey::Navigate(Navigation::Next)),
         (0x21, false) => Some(QuickKey::Navigate(Navigation::PagePrevious)),
@@ -159,35 +178,23 @@ mod platform {
 
     const WH_KEYBOARD: i32 = 2;
     const HC_ACTION: i32 = 0;
+    const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
-    const SW_RESTORE: i32 = 9;
+    const VK_MENU: i32 = 0x12;
     const SPI_GETHIGHCONTRAST: u32 = 0x0042;
     const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-    const SPI_GETWORKAREA: u32 = 0x0030;
-    const SWP_NOMOVE: u32 = 0x0001;
-    const SWP_NOSIZE: u32 = 0x0002;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-    const GWL_STYLE: i32 = -16;
-    const WS_THICKFRAME: isize = 0x0004_0000;
-    const WS_SYSMENU: isize = 0x0008_0000;
-    const SW_MINIMIZE: i32 = 6;
-    const SW_MAXIMIZE: i32 = 3;
     const HCF_HIGHCONTRASTON: u32 = 0x0001;
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWA_CAPTION_COLOR: u32 = 35;
-    const DWMWA_TEXT_COLOR: u32 = 36;
     #[link(name = "user32")]
     extern "system" {
         fn GetDpiForWindow(window: *mut c_void) -> u32;
         fn GetClientRect(window: *mut c_void, rect: *mut super::Rect) -> i32;
         fn GetWindowRect(window: *mut c_void, rect: *mut super::Rect) -> i32;
-        fn GetWindowLongPtrW(window: *mut c_void, index: i32) -> isize;
-        fn SetWindowLongPtrW(window: *mut c_void, index: i32, value: isize) -> isize;
-        fn ShowWindow(window: *mut c_void, command: i32) -> i32;
+        fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+        fn MonitorFromWindow(window: *mut c_void, flags: u32) -> *mut c_void;
+        fn IsIconic(window: *mut c_void) -> i32;
         fn IsZoomed(window: *mut c_void) -> i32;
         fn SetWindowsHookExW(
             id_hook: i32,
@@ -235,21 +242,19 @@ mod platform {
         fn GetCurrentProcessId() -> u32;
     }
 
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            window: *mut c_void,
-            attribute: u32,
-            value: *const c_void,
-            size: u32,
-        ) -> i32;
-    }
-
     #[repr(C)]
     struct HighContrast {
         size: u32,
         flags: u32,
         default_scheme: *mut u16,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: super::Rect,
+        work: super::Rect,
+        flags: u32,
     }
 
     pub fn high_contrast() -> bool {
@@ -288,89 +293,34 @@ mod platform {
         }
     }
 
-    fn work_area() -> Option<super::Rect> {
-        let mut work = super::Rect::default();
-        // SAFETY: `work` is a live RECT for the duration of this synchronous
-        // read; no setting is changed because the final argument is zero.
-        (unsafe {
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                &mut work as *mut super::Rect as *mut c_void,
-                0,
-            )
-        } != 0)
-            .then_some(work)
-    }
-
-    fn apply_quick_window_frame(window: *mut c_void) -> bool {
-        let preference = 2u32;
-        // SAFETY: this process owns the HWND. The palette has real WinUI
-        // caption controls, so suppress the duplicate nonclient caption.
-        let previous = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
-        let desired = previous & !(WS_THICKFRAME | WS_SYSMENU);
-        if desired != previous {
-            unsafe {
-                SetWindowLongPtrW(window, GWL_STYLE, desired);
-                SetWindowPos(
-                    window,
-                    core::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-        }
-        // SAFETY: DWM reads the live u32 corner preference synchronously.
-        unsafe {
-            DwmSetWindowAttribute(
-                window,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &preference as *const u32 as *const c_void,
-                u32::try_from(core::mem::size_of::<u32>()).unwrap_or(4),
-            ) == 0
-        }
-    }
-
-    pub fn minimize_quick_window() -> bool {
-        let window = crate::sys::find_own_window(Some("Passwords"));
-        if window == crate::sys::NO_HWND {
-            return false;
-        }
-        // SAFETY: this is this process's live Passwords HWND; SW_MINIMIZE has
-        // no pointers or writable buffers. ShowWindow's return is prior state.
-        unsafe { ShowWindow(window as *mut c_void, SW_MINIMIZE) };
-        true
-    }
-
-    pub fn toggle_quick_maximize() -> bool {
-        let window = crate::sys::find_own_window(Some("Passwords"));
-        if window == crate::sys::NO_HWND {
-            return false;
-        }
-        // SAFETY: IsZoomed only reads this process's live HWND. ShowWindow then
-        // selects the inverse native state without synthesizing a visual mockup.
-        let command = if unsafe { IsZoomed(window as *mut c_void) } != 0 {
-            SW_RESTORE
-        } else {
-            SW_MAXIMIZE
+    fn work_area(window: *mut c_void) -> Option<super::Rect> {
+        let mut info = MonitorInfo {
+            size: core::mem::size_of::<MonitorInfo>() as u32,
+            monitor: super::Rect::default(),
+            work: super::Rect::default(),
+            flags: 0,
         };
-        unsafe { ShowWindow(window as *mut c_void, command) };
-        true
+        // SAFETY: the live HWND selects its own monitor, and `info` is a
+        // writable MONITORINFO with cbSize set for this synchronous query.
+        unsafe {
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            (!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.work)
+        }
     }
 
-    pub fn position_quick_search() -> bool {
+    pub fn position_palette(locked: bool) -> bool {
         let window = crate::sys::find_own_window(Some("Passwords"));
         if window == crate::sys::NO_HWND {
             return false;
         }
         let window = window as *mut c_void;
-        let Some(work) = work_area() else {
+        // SAFETY: these queries only inspect the live window's show state.
+        if unsafe { IsIconic(window) != 0 || IsZoomed(window) != 0 } {
+            return true;
+        }
+        let Some(work) = work_area(window) else {
             return false;
         };
-        let _ = apply_quick_window_frame(window);
         // SAFETY: the two RECTs are writable and the window belongs to this process.
         let mut client = super::Rect::default();
         let mut outer = super::Rect::default();
@@ -379,10 +329,18 @@ mod platform {
         } {
             return false;
         }
-        let frame_width = (outer.right - outer.left) - (client.right - client.left);
-        let frame_height = (outer.bottom - outer.top) - (client.bottom - client.top);
+        // Size the client in DIPs, then center the whole outer frame within
+        // the work area, including its nonclient pixels in the fit calculation.
+        let frame_width = (outer.right - outer.left - (client.right - client.left)).max(0);
+        let frame_height = (outer.bottom - outer.top - (client.bottom - client.top)).max(0);
         // SAFETY: this is the live HWND whose client will be sized in physical pixels.
-        let placement = super::quick_centered_placement(work, unsafe { GetDpiForWindow(window) });
+        let placement = super::centered_palette_placement(
+            work,
+            unsafe { GetDpiForWindow(window) },
+            locked,
+            frame_width,
+            frame_height,
+        );
         if placement.width <= 0 || placement.height <= 0 {
             return false;
         }
@@ -391,10 +349,10 @@ mod platform {
             SetWindowPos(
                 window,
                 core::ptr::null_mut(),
-                placement.left - frame_width / 2,
-                placement.top - frame_height / 2,
-                placement.width + frame_width,
-                placement.height + frame_height,
+                placement.left,
+                placement.top,
+                placement.width,
+                placement.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             ) != 0
         }
@@ -428,6 +386,7 @@ mod platform {
             QuickKey::Close => 1,
             QuickKey::Action(QuickAction::CopyPassword) => 2,
             QuickKey::Action(QuickAction::CopyCode) => 3,
+            QuickKey::Action(QuickAction::OpenWebsite) => 4,
             QuickKey::Navigate(Navigation::Previous) => 5,
             QuickKey::Navigate(Navigation::Next) => 6,
             QuickKey::Navigate(Navigation::PagePrevious) => 7,
@@ -454,8 +413,12 @@ mod platform {
             return next_quick_hook(code, wparam, lparam);
         }
         // SAFETY: GetAsyncKeyState only reads the specified virtual-key state.
-        let control = (unsafe { GetAsyncKeyState(VK_CONTROL) } as u16 & 0x8000) != 0;
-        let Some(key) = super::quick_key_for_virtual_key(wparam as u32, control) else {
+        let is_down = |key| (unsafe { GetAsyncKeyState(key) } as u16 & 0x8000) != 0;
+        let control = is_down(VK_CONTROL);
+        let key = wparam as u32;
+        let shift_or_alt =
+            key == u32::from(b'O') && control && (is_down(VK_SHIFT) || is_down(VK_MENU));
+        let Some(key) = super::quick_key_for_virtual_key(key, control, shift_or_alt) else {
             return next_quick_hook(code, wparam, lparam);
         };
         let key_up = (lparam & (1isize << 31)) != 0;
@@ -469,7 +432,7 @@ mod platform {
             queue_quick_key(key);
         }
         // Consume both key messages so TextBox and WinUI accelerators cannot
-        // also invoke the same copy action or move the caret instead of results.
+        // also invoke the same action or move the caret instead of results.
         1
     }
 
@@ -516,6 +479,7 @@ mod platform {
             Some(1) => Some(QuickKey::Close),
             Some(2) => Some(QuickKey::Action(QuickAction::CopyPassword)),
             Some(3) => Some(QuickKey::Action(QuickAction::CopyCode)),
+            Some(4) => Some(QuickKey::Action(QuickAction::OpenWebsite)),
             Some(5) => Some(QuickKey::Navigate(Navigation::Previous)),
             Some(6) => Some(QuickKey::Navigate(Navigation::Next)),
             Some(7) => Some(QuickKey::Navigate(Navigation::PagePrevious)),
@@ -552,98 +516,18 @@ mod platform {
         }
         String::from_utf16(&buffer[..length as usize - 1]).ok()
     }
-
-    pub fn apply_title_colors(
-        contrast: bool,
-        theme: crate::ui::passwords::design::ThemePreference,
-    ) -> bool {
-        let window = crate::sys::find_own_window(Some("Passwords"));
-        if window == crate::sys::NO_HWND {
-            return false;
-        }
-        let window = window as *mut c_void;
-        fn set(window: *mut c_void, attribute: u32, value: u32) -> bool {
-            // SAFETY: `window` is this process's visible HWND, `value` is a live
-            // u32/COLORREF for this synchronous call, and its exact size is given.
-            unsafe {
-                DwmSetWindowAttribute(
-                    window,
-                    attribute,
-                    &value as *const u32 as *const c_void,
-                    u32::try_from(core::mem::size_of::<u32>()).unwrap_or(4),
-                ) == 0
-            }
-        }
-        let (dark_mode, caption, text, border) = if contrast {
-            (0, 0x00FF_FFFF, 0x0000_0000, 0x0000_0000)
-        } else {
-            match theme {
-                crate::ui::passwords::design::ThemePreference::Light => {
-                    // COLORREF is 0x00BBGGRR: content, primary text, subtle border.
-                    (0, 0x00F5_F7F8, 0x001F_1B1B, 0x00E4_DDDC)
-                }
-                crate::ui::passwords::design::ThemePreference::System
-                | crate::ui::passwords::design::ThemePreference::Dark => {
-                    (1, 0x0024_1F1C, 0x00F5_F2F0, 0x0046_3F3B)
-                }
-            }
-        };
-        set(window, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_mode)
-            & set(window, DWMWA_CAPTION_COLOR, caption)
-            & set(window, DWMWA_TEXT_COLOR, text)
-            & set(window, DWMWA_BORDER_COLOR, border)
-    }
 }
 
-/// Applies documented DWM frame colors after a backdrop/theme publication.
-/// Returns false only when the window or an attribute cannot be updated.
-pub fn apply_title_colors(
-    contrast: bool,
-    theme: crate::ui::passwords::design::ThemePreference,
-) -> bool {
+/// Center the native palette for the current lock state, unless it is minimized
+/// or maximized. Returns false if the window or its geometry is not ready.
+pub fn position_palette(locked: bool) -> bool {
     #[cfg(windows)]
     {
-        platform::apply_title_colors(contrast, theme)
+        platform::position_palette(locked)
     }
     #[cfg(not(windows))]
     {
-        let _ = (contrast, theme);
-        true
-    }
-}
-
-/// Minimize the actual palette window using the native window manager.
-pub fn minimize_quick_window() -> bool {
-    #[cfg(windows)]
-    {
-        platform::minimize_quick_window()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Toggle the actual palette window between maximized and restored states.
-pub fn toggle_quick_maximize() -> bool {
-    #[cfg(windows)]
-    {
-        platform::toggle_quick_maximize()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Center the real native window at the reference palette dimensions.
-pub fn position_quick_search() -> bool {
-    #[cfg(windows)]
-    {
-        platform::position_quick_search()
-    }
-    #[cfg(not(windows))]
-    {
+        let _ = locked;
         false
     }
 }
@@ -778,6 +662,41 @@ pub fn search_hotkey(
     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
 }
 
+/// Open a validated HTTP(S) target using its default handler.
+#[cfg(windows)]
+pub(super) fn shell_open(prefix: &str, address: &str) -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+
+    let mut uri =
+        wsecret_core::Zeroizing::new(Vec::with_capacity(prefix.len() + address.len() + 1));
+    uri.extend(prefix.encode_utf16());
+    uri.extend(address.encode_utf16());
+    uri.push(0);
+    // SAFETY: the target has a NUL-terminated buffer and is passed as one URI,
+    // without shell arguments or interpolation. All other pointers are optional.
+    let result = unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            uri.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    result > 32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,52 +752,102 @@ mod tests {
             bottom: 1100,
         };
         assert_eq!(
-            quick_centered_placement(work, 96),
+            centered_palette_placement(work, 96, false, 0, 0),
             WindowPlacement {
-                left: -429,
-                top: 310,
-                width: 858,
-                height: 580,
+                left: -310,
+                top: 390,
+                width: 620,
+                height: 420,
             }
         );
         assert_eq!(
-            quick_centered_placement(work, 120),
+            centered_palette_placement(work, 120, false, 0, 0),
             WindowPlacement {
-                left: -537,
-                top: 237,
-                width: 1073,
-                height: 725,
+                left: -388,
+                top: 337,
+                width: 775,
+                height: 525,
             }
         );
-        let small = quick_centered_placement(
+        let small = centered_palette_placement(
             Rect {
                 left: 0,
                 top: 0,
-                right: 800,
-                bottom: 500,
+                right: 560,
+                bottom: 380,
             },
             96,
+            false,
+            0,
+            0,
         );
-        assert_eq!((small.width, small.height), (800, 500));
+        assert_eq!((small.width, small.height), (560, 380));
         assert_eq!((small.left, small.top), (0, 0));
+    }
+
+    #[test]
+    fn locked_palette_scales_and_fits_its_outer_frame_on_the_current_monitor() {
+        let work = Rect {
+            left: -1600,
+            top: 40,
+            right: 0,
+            bottom: 940,
+        };
+        assert_eq!(
+            centered_palette_placement(work, 144, true, 24, 16),
+            WindowPlacement {
+                left: -1202,
+                top: 182,
+                width: 804,
+                height: 616,
+            }
+        );
+        assert_eq!(
+            centered_palette_placement(
+                Rect {
+                    left: -600,
+                    top: 40,
+                    right: 0,
+                    bottom: 640,
+                },
+                144,
+                true,
+                24,
+                16,
+            ),
+            WindowPlacement {
+                left: -600,
+                top: 40,
+                width: 600,
+                height: 600,
+            }
+        );
     }
 
     #[test]
     fn palette_keys_map_to_actions_and_result_navigation() {
         use super::super::quick_search::{Navigation, QuickAction, QuickKey};
         assert_eq!(
-            quick_key_for_virtual_key(0x1B, false),
+            quick_key_for_virtual_key(0x1B, false, false),
             Some(QuickKey::Close)
         );
         assert_eq!(
-            quick_key_for_virtual_key(0x0D, false),
+            quick_key_for_virtual_key(0x0D, false, false),
             Some(QuickKey::Action(QuickAction::CopyPassword))
         );
         assert_eq!(
-            quick_key_for_virtual_key(0x0D, true),
+            quick_key_for_virtual_key(0x0D, true, false),
             Some(QuickKey::Action(QuickAction::CopyCode))
         );
-        assert_eq!(quick_key_for_virtual_key(0x4F, true), None);
+        assert_eq!(
+            quick_key_for_virtual_key(u32::from(b'O'), true, false),
+            Some(QuickKey::Action(QuickAction::OpenWebsite))
+        );
+        assert_eq!(
+            quick_key_for_virtual_key(u32::from(b'O'), false, false),
+            None
+        );
+        assert_eq!(quick_key_for_virtual_key(u32::from(b'O'), true, true), None);
         for (key, expected) in [
             (0x26, Navigation::Previous),
             (0x28, Navigation::Next),
@@ -888,11 +857,14 @@ mod tests {
             (0x23, Navigation::Last),
         ] {
             assert_eq!(
-                quick_key_for_virtual_key(key, false),
+                quick_key_for_virtual_key(key, false, false),
                 Some(QuickKey::Navigate(expected))
             );
-            assert_eq!(quick_key_for_virtual_key(key, true), None);
+            assert_eq!(quick_key_for_virtual_key(key, true, false), None);
         }
-        assert_eq!(quick_key_for_virtual_key(u32::from(b'A'), false), None);
+        assert_eq!(
+            quick_key_for_virtual_key(u32::from(b'A'), false, false),
+            None
+        );
     }
 }

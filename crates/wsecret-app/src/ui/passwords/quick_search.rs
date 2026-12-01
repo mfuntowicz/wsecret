@@ -1,14 +1,15 @@
 //! Compact native quick-search palette and its deterministic selection model.
 //!
 //! Result rows contain presentation metadata and stable record IDs only. Secret
-//! values, usernames, websites, and one-time codes are never put in the view or
-//! its accessibility names.
+//! values, usernames, stored URLs, and one-time codes stay out of the view and
+//! its accessibility names. The optional icon source is a sanitized favicon URL.
 
 use windows_reactor::{
     AcceleratorKey, AcceleratorModifiers, AutomationExt, Border, Button, ChildrenControl, Color,
-    ContentControl, CornerRadius, ElementRef, Grid, GridChildExt, GridLength, HorizontalAlignment,
-    KeyAccelerator, KeyAccelerators, KeyedView, LayoutControl, ResourceOverrides, ScrollViewer,
-    StackPanel, TextBlock, TextBox, TextTrimming, Thickness, TooltipExt, VerticalAlignment, View,
+    Component, ComponentContext, ContentControl, CornerRadius, ElementRef, Grid, GridChildExt,
+    GridLength, HorizontalAlignment, Image, KeyAccelerator, KeyAccelerators, KeyedView,
+    LayoutControl, ResourceOverrides, ScrollBarVisibility, ScrollViewer, StackPanel, Stretch,
+    TextBlock, TextBox, TextTrimming, TextWrapping, Thickness, TooltipExt, VerticalAlignment, View,
     ViewContext,
 };
 
@@ -19,18 +20,22 @@ use super::{
     hierarchy::{HierarchyNode, NodeId, VaultKey},
 };
 
-pub const QUICK_WINDOW_WIDTH: f64 = 858.0;
-pub const QUICK_WINDOW_HEIGHT: f64 = 580.0;
-const RESULT_HEIGHT: f64 = 94.0;
-const RESULTS_VIEWPORT_HEIGHT: f64 = 8.0 + 3.0 * RESULT_HEIGHT;
-const SEARCH_TEXT_SCALE: f64 = 1.35;
-const SEARCH_INPUT_HEIGHT: f64 = 44.0;
+pub const QUICK_WINDOW_WIDTH: f64 = 620.0;
+pub const QUICK_WINDOW_HEIGHT: f64 = 420.0;
+const SEARCH_INSET: f64 = 19.0;
+const SEARCH_HEIGHT: f64 = 49.0;
+const SEARCH_RADIUS: f64 = 8.0;
+const RESULT_INSET: f64 = 12.0;
+const RESULT_HEIGHT: f64 = 67.0;
+const RESULT_RADIUS: f64 = 8.0;
+const FAVICON_SIZE: f64 = 32.0;
 const PAGE_STEP: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickAction {
     CopyPassword,
     CopyCode,
+    OpenWebsite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,12 +72,16 @@ pub struct QuickResult {
     pub password_record: Option<VaultItemId>,
     pub code_record: Option<VaultItemId>,
     pub icon: ResultIcon,
+    /// Only the sanitized HTTPS icon URL, never the stored website value.
+    pub favicon: Option<String>,
+    pub can_open_website: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickCommand {
     CopyPassword(VaultItemId),
     CopyCode(VaultItemId),
+    OpenWebsite(NodeId),
 }
 
 #[derive(Debug, Default)]
@@ -166,93 +175,116 @@ impl QuickSearchState {
         match action {
             QuickAction::CopyPassword => selected.password_record.map(QuickCommand::CopyPassword),
             QuickAction::CopyCode => selected.code_record.map(QuickCommand::CopyCode),
+            QuickAction::OpenWebsite => selected
+                .can_open_website
+                .then(|| QuickCommand::OpenWebsite(selected.id.clone())),
         }
     }
 }
 
 /// Human-readable vault and ancestor labels, never record values.
-pub fn result_context(vault: &VaultKey, breadcrumbs: &[HierarchyNode]) -> String {
-    let mut parts = vec![match vault {
+pub fn result_context(vault: &VaultKey, breadcrumbs: &[&HierarchyNode]) -> String {
+    let mut context = match vault {
         VaultKey::Default => "Default",
         VaultKey::Named(name) => name.as_str(),
-    }];
-    if let Some((_, ancestors)) = breadcrumbs.split_last() {
-        parts.extend(
-            ancestors
-                .iter()
-                .filter(|node| !(node.virtual_node && node.label == "Ungrouped"))
-                .map(|node| node.label.as_str()),
-        );
     }
-    parts.join(" › ")
+    .to_owned();
+    if let Some((_, ancestors)) = breadcrumbs.split_last() {
+        for node in ancestors
+            .iter()
+            .filter(|node| !(node.virtual_node && node.label == "Ungrouped"))
+        {
+            context.push_str(" › ");
+            context.push_str(&node.label);
+        }
+    }
+    context
 }
 
-fn text(palette: &Palette, value: impl Into<String>, size: f64, strong: bool) -> TextBlock {
+fn heading(palette: &Palette, value: impl Into<String>, size: f64) -> TextBlock {
     TextBlock::new()
         .text(value)
         .font_size(size)
-        .font_weight(if strong {
-            tokens::WEIGHT_SEMIBOLD
-        } else {
-            tokens::WEIGHT_REGULAR
-        })
+        .font_weight(tokens::WEIGHT_SEMIBOLD)
         .foreground(palette.primary_text)
 }
 
-fn quick_accent(palette: &Palette) -> Color {
-    if palette.preference == MaterialPreference::ContrastSafe {
-        palette.accent
+fn control_fill(palette: &Palette) -> Color {
+    if palette.preference == MaterialPreference::Normal {
+        tokens::QUICK_COLOR_CONTROL
     } else {
-        Color::rgb(0x4C, 0xC2, 0xFF)
+        palette.porcelain
     }
 }
 
-/// Blend the native Mica wallpaper blur through a shared smoky tint.
-/// Opaque and high-contrast modes retain their deterministic solid fallback.
-fn canvas_fill(palette: &Palette) -> Color {
-    if palette.preference == MaterialPreference::Normal && palette.theme == ThemePreference::Dark {
-        tokens::QUICK_COLOR_GLASS
-    } else {
-        palette.content
-    }
-}
-
-/// Scale a real native glyph without substituting text or emoji for FontIcon.
-fn scaled_glyph(code: &str, scale: f64) -> View {
-    let layout_side = glyphs::GlyphSize::Tile.dip();
-    Border::new()
-        .width(layout_side * scale)
-        .height(layout_side * scale)
-        .content(
-            Border::new()
-                .width(layout_side)
-                .height(layout_side)
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .vertical_alignment(VerticalAlignment::Top)
-                .scale(scale)
-                .content(glyphs::icon(code, glyphs::GlyphSize::Tile)),
+fn search_resources(palette: &Palette) -> ResourceOverrides {
+    let mut resources = ResourceOverrides::new()
+        .set("ButtonBorderThemeThickness", Thickness::uniform(0.0))
+        .set("ButtonBackground", Color::transparent())
+        .set("ButtonBackgroundPointerOver", Color::transparent())
+        .set("ButtonBackgroundPressed", Color::transparent())
+        .set("ButtonBorderBrush", Color::transparent())
+        .set("ButtonBorderBrushPointerOver", Color::transparent())
+        .set("ButtonBorderBrushPressed", Color::transparent())
+        .set("ButtonForeground", palette.primary_text)
+        .set("ButtonForegroundPointerOver", palette.primary_text)
+        .set("ButtonForegroundPressed", palette.primary_text)
+        .set("FocusStrokeColorOuterBrush", palette.focus_outer)
+        .set("FocusStrokeColorInnerBrush", palette.focus_inner)
+        .set("ControlCornerRadius", CornerRadius::uniform(SEARCH_RADIUS))
+        .set("TextControlBorderThemeThickness", Thickness::uniform(0.0))
+        .set(
+            "TextControlBorderThemeThicknessFocused",
+            Thickness::uniform(0.0),
         )
+        .set("TextControlBorderBrush", Color::transparent())
+        .set("TextControlBorderBrushPointerOver", Color::transparent())
+        .set("TextControlBorderBrushFocused", Color::transparent())
+        .set("TextControlBorderBrushDisabled", Color::transparent())
+        .set("TextControlBackground", Color::transparent())
+        .set("TextControlBackgroundPointerOver", Color::transparent())
+        .set("TextControlBackgroundFocused", Color::transparent())
+        .set("TextControlForeground", palette.primary_text)
+        .set("TextControlForegroundPointerOver", palette.primary_text)
+        .set("TextControlForegroundFocused", palette.primary_text)
+        .set("TextControlPlaceholderForeground", palette.secondary_text)
+        .set(
+            "TextControlPlaceholderForegroundPointerOver",
+            palette.secondary_text,
+        )
+        .set(
+            "TextControlPlaceholderForegroundFocused",
+            palette.secondary_text,
+        );
+    if palette.is_contrast_safe() {
+        resources = resources
+            .set("TextControlBorderBrushFocused", palette.focus_outer)
+            .set("TextControlButtonForeground", palette.secondary_text)
+            .set(
+                "TextControlButtonForegroundPointerOver",
+                palette.primary_text,
+            )
+            .set("TextControlButtonForegroundPressed", palette.primary_text)
+            .set("TextControlButtonBackgroundPointerOver", palette.hover)
+            .set("TextControlButtonBackgroundPressed", palette.pressed);
+    }
+    resources
 }
 
 fn search_field(
     palette: &Palette,
     query: &str,
     input_reference: &ElementRef<TextBox>,
-    viewport_width: f64,
     context: &mut ViewContext<PasswordsApp>,
 ) -> View {
-    // Reactor 0.100 has no TextBox FontSize property, but Border::scale is a
-    // native composition transform. Scaling the actual editable control (not a
-    // mirrored TextBlock) preserves typing, caret, selection, focus, automation,
-    // and pointer hit-testing while scaling native 14 DIP text to about 21 DIP.
-    let text_width =
-        (viewport_width.min(QUICK_WINDOW_WIDTH) - 120.0).max(120.0) / SEARCH_TEXT_SCALE;
+    let corner = CornerRadius::uniform(SEARCH_RADIUS);
     let input = TextBox::new()
         .element_ref(input_reference)
-        .height(SEARCH_INPUT_HEIGHT)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .height(39.0)
+        .margin(Thickness::new(0.0, 0.0, 5.0, 0.0))
+        .grid_column(1)
         .vertical_alignment(VerticalAlignment::Center)
-        .background(palette.porcelain)
+        .background(Color::transparent())
         .border_brush(Color::transparent())
         .border_thickness(Thickness::uniform(0.0))
         .accepts_return(false)
@@ -261,74 +293,62 @@ fn search_field(
         .automation_id("quick-search-input")
         .automation_name("Quick search all vaults")
         .on_text_changed(context.callback(Msg::QuickSearch));
-    let scaled_input = Border::new()
-        .width(text_width)
-        .height(SEARCH_INPUT_HEIGHT)
-        .horizontal_alignment(HorizontalAlignment::Left)
-        .vertical_alignment(VerticalAlignment::Top)
-        .scale(SEARCH_TEXT_SCALE)
-        .content(input);
-    let field = Grid::new()
-        .columns([GridLength::Pixel(52.0), GridLength::STAR])
-        .children((
-            Border::new()
-                .grid_column(0)
-                .vertical_alignment(VerticalAlignment::Center)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .content(scaled_glyph(glyphs::SEARCH, 1.25)),
-            Border::new()
-                .grid_column(1)
-                .height(SEARCH_INPUT_HEIGHT * SEARCH_TEXT_SCALE)
-                .content(scaled_input),
-        ));
-    let well = Border::new()
-        .grid_row(0)
-        .height(61.0)
-        .background(palette.porcelain)
-        .border_brush(palette.border)
-        .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(CornerRadius::uniform(8.0))
-        .content(field);
-    Grid::new()
-        .rows([GridLength::STAR, GridLength::Pixel(2.0)])
-        .key_accelerators(KeyAccelerators::new([
-            KeyAccelerator::new(
-                AcceleratorKey::Enter,
-                AcceleratorModifiers::None,
-                context.callback(|()| Msg::QuickAction(QuickAction::CopyPassword)),
-            ),
-            KeyAccelerator::new(
-                AcceleratorKey::Enter,
-                AcceleratorModifiers::Control,
-                context.callback(|()| Msg::QuickAction(QuickAction::CopyCode)),
-            ),
-        ]))
-        .children((
-            well,
-            Border::new()
-                .grid_row(1)
-                .height(2.0)
-                .background(quick_accent(palette)),
-        ))
+    // Local resources set the native editor's colors. Actual layout leaves
+    // room for the leading icon without scaling the editor or its clear button.
+    let focus = input_reference.clone();
+    Button::new()
+        .resource_overrides(search_resources(palette))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+        .automation_name("Focus search")
+        .on_click(move || {
+            let _ = focus.request_focus();
+        })
+        .content(
+            Grid::new()
+                .height(SEARCH_HEIGHT)
+                .columns([GridLength::Pixel(48.0), GridLength::STAR])
+                .margin(crate::ui::tokens::input_inset_margin())
+                .key_accelerators(KeyAccelerators::new([
+                    KeyAccelerator::new(
+                        AcceleratorKey::Enter,
+                        AcceleratorModifiers::None,
+                        context.callback(|()| Msg::QuickAction(QuickAction::CopyPassword)),
+                    ),
+                    KeyAccelerator::new(
+                        AcceleratorKey::Enter,
+                        AcceleratorModifiers::Control,
+                        context.callback(|()| Msg::QuickAction(QuickAction::CopyCode)),
+                    ),
+                ]))
+                .children((
+                    Border::new()
+                        .grid_column_span(2)
+                        .corner_radius(corner)
+                        .border_brush(if palette.is_contrast_safe() {
+                            palette.input_border
+                        } else {
+                            palette.border
+                        })
+                        .border_thickness(Thickness::uniform(1.0))
+                        .background(control_fill(palette)),
+                    Border::new()
+                        .margin(Thickness::new(6.0, 0.0, 0.0, 0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .content(glyphs::icon(glyphs::SEARCH, glyphs::GlyphSize::Action)),
+                    input,
+                )),
+        )
 }
 
-fn result_resources(palette: &Palette, selected: bool) -> ResourceOverrides {
+fn result_resources(palette: &Palette) -> ResourceOverrides {
     ResourceOverrides::new()
-        .set(
-            "ControlCornerRadius",
-            CornerRadius::uniform(tokens::RADIUS_ROW),
-        )
-        .set("ButtonPadding", Thickness::new(50.0, 0.0, 50.0, 0.0))
+        .set("ControlCornerRadius", CornerRadius::uniform(RESULT_RADIUS))
+        .set("ButtonPadding", Thickness::uniform(0.0))
         .set("ButtonBorderThemeThickness", Thickness::uniform(0.0))
         .set("ButtonBackground", Color::transparent())
-        .set(
-            "ButtonBackgroundPointerOver",
-            if selected {
-                Color::transparent()
-            } else {
-                palette.hover
-            },
-        )
+        .set("ButtonBackgroundPointerOver", Color::transparent())
         .set("ButtonBackgroundPressed", Color::transparent())
         .set("ButtonForeground", palette.primary_text)
         .set("ButtonForegroundPointerOver", palette.primary_text)
@@ -341,25 +361,83 @@ fn result_resources(palette: &Palette, selected: bool) -> ResourceOverrides {
 }
 
 fn row_fill(palette: &Palette, selected: bool, hovered: bool) -> Color {
-    let contrast_safe = palette.preference == MaterialPreference::ContrastSafe;
-    match (selected, hovered) {
-        (true, true) => {
-            if contrast_safe {
-                palette.selected_hover
-            } else {
-                Color::rgb(0x3B, 0x44, 0x54)
-            }
-        }
-        (true, false) => {
-            if contrast_safe {
-                palette.selected
-            } else {
-                Color::rgb(0x34, 0x3B, 0x49)
-            }
-        }
-        (false, true) => palette.hover,
-        (false, false) => Color::transparent(),
+    match (palette.preference, selected, hovered) {
+        (_, false, false) => Color::transparent(),
+        (MaterialPreference::Normal, false, true) => control_fill(palette),
+        (MaterialPreference::Normal, true, false) => tokens::QUICK_COLOR_SELECTED,
+        (MaterialPreference::Normal, true, true) => tokens::QUICK_COLOR_SELECTED_HOVER,
+        (_, false, true) => palette.hover,
+        (_, true, false) => palette.selected,
+        (_, true, true) => palette.selected_hover,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FaviconLoad {
+    Loading,
+    Opened,
+    Failed,
+}
+
+struct Favicon(FaviconLoad);
+
+impl Component for Favicon {
+    type Input = (String, &'static str);
+    type Message = FaviconLoad;
+
+    fn create(_input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+        Self(FaviconLoad::Loading)
+    }
+
+    fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
+        self.0 = message;
+    }
+
+    fn view(&self, (url, glyph): &Self::Input, context: &mut ViewContext<Self>) -> View {
+        let fallback = || glyphs::icon(glyph, glyphs::GlyphSize::Tile);
+        if self.0 == FaviconLoad::Failed {
+            return fallback();
+        }
+        let Ok(image) = Image::new().source(url) else {
+            return fallback();
+        };
+        let opened = self.0 == FaviconLoad::Opened;
+        // Keep the native image mounted across success, but never paint the
+        // fallback through transparent pixels in a loaded site icon.
+        Grid::new().children((
+            // Transparent dark favicons need a readable backing on Mica.
+            Border::new()
+                .width(FAVICON_SIZE + 4.0)
+                .height(FAVICON_SIZE + 4.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .corner_radius(CornerRadius::uniform(7.0))
+                .background(Color::argb(0x9C, 0xD5, 0xDC, 0xE5))
+                .opacity(if opened { 1.0 } else { 0.0 }),
+            image
+                .width(FAVICON_SIZE)
+                .height(FAVICON_SIZE)
+                .stretch(Some(Stretch::Uniform))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .opacity(if opened { 1.0 } else { 0.0 })
+                .on_opened(context.callback(|()| FaviconLoad::Opened))
+                .on_failed(context.callback(|()| FaviconLoad::Failed)),
+            if opened { View::empty() } else { fallback() },
+        ))
+    }
+}
+
+fn result_icon(result: &QuickResult, glyph: &'static str) -> View {
+    let Some(url) = &result.favicon else {
+        return glyphs::icon(glyph, glyphs::GlyphSize::Tile);
+    };
+    // The source is part of the child's identity, so changes retire the old
+    // load state and callbacks even when the result keeps its node ID.
+    View::keyed_fragment([KeyedView::new(
+        url.as_str(),
+        View::component::<Favicon>((url.clone(), glyph)),
+    )])
 }
 
 fn result_row(
@@ -388,8 +466,8 @@ fn result_row(
     let entered = id.clone();
     let exited = id.clone();
     let button = Button::new()
-        .resource_overrides(result_resources(palette, selected))
-        .height(RESULT_HEIGHT)
+        .resource_overrides(result_resources(palette))
+        .min_height(RESULT_HEIGHT)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .vertical_content_alignment(VerticalAlignment::Center)
@@ -397,22 +475,21 @@ fn result_row(
         .on_click(context.callback(move |()| Msg::QuickChoose(id.clone())))
         .content(
             Grid::new()
-                .columns([GridLength::Pixel(56.0), GridLength::STAR])
-                .column_spacing(44.0)
+                .columns([GridLength::Pixel(40.0), GridLength::STAR])
+                .margin(Thickness::new(24.0, 6.0, 12.0, 6.0))
+                .column_spacing(18.0)
                 .children((
                     Border::new()
                         .grid_column(0)
-                        .width(48.0)
-                        .height(48.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .horizontal_alignment(HorizontalAlignment::Center)
-                        .content(scaled_glyph(glyph, 2.0)),
+                        .content(result_icon(result, glyph)),
                     Border::new()
                         .grid_column(1)
                         .vertical_alignment(VerticalAlignment::Center)
                         .content(
-                            StackPanel::new().spacing(5.0).children((
-                                text(palette, &result.title, 18.0, true)
+                            StackPanel::new().children((
+                                heading(palette, &result.title, 19.0)
                                     .text_trimming(TextTrimming::CharacterEllipsis),
                                 TextBlock::new()
                                     .text(&result.context)
@@ -435,10 +512,9 @@ fn result_row(
         .on_pointer_entered(context.callback(move |_| Msg::QuickHover(entered.clone(), true)))
         .on_pointer_exited(context.callback(move |_| Msg::QuickHover(exited.clone(), false)));
     Border::new()
-        .height(RESULT_HEIGHT)
-        .margin(Thickness::new(18.0, 0.0, 18.0, 0.0))
+        .margin(Thickness::new(RESULT_INSET, 0.0, RESULT_INSET, 0.0))
         .background(row_fill(palette, selected, hovered))
-        .corner_radius(CornerRadius::uniform(tokens::RADIUS_BUTTON))
+        .corner_radius(CornerRadius::uniform(RESULT_RADIUS))
         .content(Grid::new().children((button, interaction)))
 }
 
@@ -449,19 +525,20 @@ fn results_view(
 ) -> View {
     if state.results().is_empty() {
         return Border::new()
-            .height(RESULTS_VIEWPORT_HEIGHT)
-            .background(canvas_fill(palette))
+            .padding(Thickness::new(SEARCH_INSET, 0.0, SEARCH_INSET, 0.0))
             .vertical_alignment(VerticalAlignment::Center)
             .content(
                 StackPanel::new()
-                    .spacing(8.0)
+                    .spacing(4.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .children((
-                        text(palette, "No matching entries", 24.0, true),
+                        heading(palette, "No matching entries", 16.0)
+                            .text_wrapping(TextWrapping::Wrap),
                         TextBlock::new()
                             .text("Try another title, vault, username, or website.")
-                            .font_size(16.0)
-                            .foreground(palette.secondary_text),
+                            .font_size(14.0)
+                            .foreground(palette.secondary_text)
+                            .text_wrapping(TextWrapping::Wrap),
                     )),
             );
     }
@@ -481,15 +558,13 @@ fn results_view(
             KeyedView::new(format!("quick-result-{}", result.id.0), row)
         })
         .collect::<Vec<_>>();
-    Border::new()
-        .height(RESULTS_VIEWPORT_HEIGHT)
-        .background(canvas_fill(palette))
-        .padding(Thickness::new(0.0, 8.0, 0.0, 0.0))
-        .content(
-            ScrollViewer::new()
-                .automation_name("Quick search results")
-                .content(StackPanel::new().keyed_children(rows)),
-        )
+    ScrollViewer::new()
+        .max_height(3.0 * RESULT_HEIGHT)
+        .vertical_alignment(VerticalAlignment::Top)
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+        .automation_name("Quick search results")
+        .content(StackPanel::new().keyed_children(rows))
 }
 
 fn shortcut(
@@ -506,8 +581,8 @@ fn shortcut(
         palette.disabled_text
     };
     let resources = ResourceOverrides::new()
-        .set("ControlCornerRadius", CornerRadius::uniform(6.0))
-        .set("ButtonPadding", Thickness::new(10.0, 0.0, 10.0, 0.0))
+        .set("ControlCornerRadius", CornerRadius::uniform(8.0))
+        .set("ButtonPadding", Thickness::new(12.0, 6.0, 12.0, 6.0))
         .set("ButtonBorderThemeThickness", Thickness::uniform(0.0))
         .set("ButtonBackground", Color::transparent())
         .set("ButtonBackgroundPointerOver", palette.hover)
@@ -521,32 +596,27 @@ fn shortcut(
         .set("FocusStrokeColorInnerBrush", palette.focus_inner);
     Button::new()
         .resource_overrides(resources)
-        .height(48.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
+        .height(52.0)
+        .min_width(176.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
         .vertical_content_alignment(VerticalAlignment::Center)
         .is_enabled(enabled)
         .automation_name(format!("{label}, {key}"))
         .on_click(context.callback(move |()| Msg::QuickAction(action)))
         .content(
-            StackPanel::new()
-                .orientation(windows_reactor::Orientation::Horizontal)
-                .spacing(12.0)
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::STAR])
+                .column_spacing(8.0)
                 .children((
                     Border::new()
-                        .height(26.0)
-                        .background(if enabled {
-                            palette.porcelain
-                        } else {
-                            palette.disabled_fill
-                        })
-                        .border_brush(if palette.preference == MaterialPreference::ContrastSafe {
-                            palette.input_border
-                        } else {
-                            Color::rgb(0x56, 0x5E, 0x6B)
-                        })
+                        .grid_column(0)
+                        .min_height(28.0)
+                        .background(control_fill(palette))
+                        .border_brush(palette.border)
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(6.0))
-                        .padding(Thickness::new(16.0, 0.0, 16.0, 0.0))
+                        .padding(Thickness::new(7.0, 1.0, 7.0, 1.0))
                         .content(
                             TextBlock::new()
                                 .text(key)
@@ -555,9 +625,11 @@ fn shortcut(
                                 .vertical_alignment(VerticalAlignment::Center),
                         ),
                     TextBlock::new()
+                        .grid_column(1)
                         .text(label)
                         .font_size(15.0)
                         .foreground(foreground)
+                        .text_wrapping(TextWrapping::WrapWholeWords)
                         .vertical_alignment(VerticalAlignment::Center),
                 )),
         )
@@ -569,7 +641,6 @@ pub fn view(
     state: &QuickSearchState,
     input: &ElementRef<TextBox>,
     query: &str,
-    viewport_width: f64,
     material: MaterialPreference,
     hotkey_failed: bool,
     keyboard_failed: bool,
@@ -583,40 +654,37 @@ pub fn view(
         ThemePreference::Dark
     };
     let palette = Palette::for_theme(material, theme);
-    let mut warnings = Vec::new();
+    let mut search_section = vec![KeyedView::new(
+        "search",
+        search_field(&palette, query, input, context),
+    )];
     if hotkey_failed {
-        warnings.push(KeyedView::new(
+        search_section.push(KeyedView::new(
             "hotkey-warning",
             TextBlock::new()
                 .text("Alt+Shift+P is unavailable. Use Close to dismiss quick search.")
-                .font_size(12.0)
-                .foreground(palette.warning),
+                .font_size(14.0)
+                .foreground(palette.warning)
+                .text_wrapping(TextWrapping::Wrap),
         ));
     }
     if keyboard_failed {
-        warnings.push(KeyedView::new(
+        search_section.push(KeyedView::new(
             "keyboard-warning",
             TextBlock::new()
-                .text("Some palette keys are unavailable. Enter and Ctrl+Enter work in the search field; pointer and footer actions remain available.")
-                .font_size(12.0)
+                .text("Some palette keys are unavailable. Enter and Ctrl+Enter work in the search field; use the footer to open a website.")
+                .font_size(14.0)
                 .foreground(palette.warning)
-                .text_wrapping(windows_reactor::TextWrapping::Wrap),
+                .text_wrapping(TextWrapping::Wrap),
         ));
     }
-    let search = search_field(&palette, query, input, viewport_width, context);
-    let search_section = if warnings.is_empty() {
-        search
-    } else {
-        StackPanel::new()
-            .spacing(8.0)
-            .keyed_children(std::iter::once(KeyedView::new("search", search)).chain(warnings))
-    };
 
     let selected = state.selected();
     let shortcuts = Grid::new()
         .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
+        .rows([GridLength::Pixel(52.0)])
         .children((
-            Border::new().grid_column(0).content(shortcut(
+            Border::new().grid_column(0).grid_row(0).content(shortcut(
                 &palette,
                 "Enter",
                 "Copy password",
@@ -632,6 +700,14 @@ pub fn view(
                 QuickAction::CopyCode,
                 context,
             )),
+            Border::new().grid_column(2).content(shortcut(
+                &palette,
+                "Ctrl+O",
+                "Open website",
+                selected.is_some_and(|result| result.can_open_website),
+                QuickAction::OpenWebsite,
+                context,
+            )),
         ));
     let status = error
         .map(|message| (message, true))
@@ -640,12 +716,13 @@ pub fn view(
         StackPanel::new().spacing(4.0).children((
             TextBlock::new()
                 .text(message)
-                .font_size(13.0)
+                .font_size(14.0)
                 .foreground(if is_error {
                     palette.error
                 } else {
                     palette.success
                 })
+                .text_wrapping(TextWrapping::Wrap)
                 .horizontal_alignment(HorizontalAlignment::Center),
             shortcuts,
         ))
@@ -653,27 +730,28 @@ pub fn view(
         shortcuts
     };
 
-    Border::new().background(canvas_fill(&palette)).content(
-        Grid::new()
-            .rows([GridLength::Auto, GridLength::Auto, GridLength::Auto])
-            .children((
-                Border::new()
-                    .grid_row(0)
-                    .padding(Thickness::new(30.0, 11.0, 30.0, 24.0))
-                    .content(search_section),
-                Border::new()
-                    .grid_row(1)
-                    .content(results_view(&palette, state, context)),
-                Border::new()
-                    .grid_row(2)
-                    .margin(Thickness::new(0.0, 9.0, 0.0, 0.0))
-                    .background(canvas_fill(&palette))
-                    .border_brush(palette.divider)
-                    .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-                    .padding(Thickness::new(16.0, 12.0, 16.0, 48.0))
-                    .content(footer),
-            )),
-    )
+    Grid::new()
+        .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+        .children((
+            Border::new()
+                .grid_row(0)
+                // Account for 5/6 DIP of native Button presenter padding.
+                .padding(Thickness::new(SEARCH_INSET, 7.0, SEARCH_INSET, 14.0))
+                .content(
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .keyed_children(search_section),
+                ),
+            Border::new()
+                .grid_row(1)
+                .content(results_view(&palette, state, context)),
+            Border::new()
+                .grid_row(2)
+                .border_brush(palette.divider)
+                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                .padding(Thickness::new(12.0, 12.0, 12.0, 12.0))
+                .content(footer),
+        ))
 }
 
 #[cfg(test)]
@@ -704,18 +782,9 @@ mod tests {
             password_record: password,
             code_record: code,
             icon: ResultIcon::Password,
+            favicon: None,
+            can_open_website: false,
         }
-    }
-
-    #[test]
-    fn mica_canvas_uses_shared_tint_only_with_native_dark_material() {
-        let normal = Palette::for_theme(MaterialPreference::Normal, ThemePreference::Dark);
-        assert_eq!(canvas_fill(&normal), tokens::QUICK_COLOR_GLASS);
-        let opaque = Palette::for_theme(MaterialPreference::Opaque, ThemePreference::Dark);
-        assert_eq!(canvas_fill(&opaque), opaque.content);
-        let contrast = Palette::for_theme(MaterialPreference::ContrastSafe, ThemePreference::Light);
-        assert_eq!(canvas_fill(&contrast), contrast.content);
-        assert_eq!(glyphs::SEARCH, "\u{E721}");
     }
 
     #[test]
@@ -788,10 +857,10 @@ mod tests {
     #[test]
     fn actions_use_only_the_selected_results_real_targets() {
         let mut state = QuickSearchState::default();
-        state.replace_results(vec![
-            result("password", Some(41), Some(42)),
-            result("passkey", None, None),
-        ]);
+        assert_eq!(state.command(QuickAction::OpenWebsite), None);
+        let mut website_result = result("password", Some(41), Some(42));
+        website_result.can_open_website = true;
+        state.replace_results(vec![website_result, result("passkey", None, None)]);
         assert_eq!(
             state.command(QuickAction::CopyPassword),
             Some(QuickCommand::CopyPassword(41))
@@ -800,9 +869,14 @@ mod tests {
             state.command(QuickAction::CopyCode),
             Some(QuickCommand::CopyCode(42))
         );
+        assert_eq!(
+            state.command(QuickAction::OpenWebsite),
+            Some(QuickCommand::OpenWebsite(NodeId("password".to_owned())))
+        );
         assert!(state.select_node(&NodeId("passkey".to_string())));
         assert_eq!(state.command(QuickAction::CopyPassword), None);
         assert_eq!(state.command(QuickAction::CopyCode), None);
+        assert_eq!(state.command(QuickAction::OpenWebsite), None);
     }
 
     #[test]
@@ -813,7 +887,7 @@ mod tests {
         selected.record = Some(7);
         selected.source_path = Some("Work/GitHub/password".to_string());
         selected.virtual_node = false;
-        let context = result_context(&VaultKey::Default, &[root, selected]);
+        let context = result_context(&VaultKey::Default, &[&root, &selected]);
         assert_eq!(context, "Default › Work");
         assert!(!context.contains("password"));
     }

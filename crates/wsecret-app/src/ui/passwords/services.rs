@@ -302,7 +302,11 @@ fn stable_id(name: &str) -> VaultItemId {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    if hash == 0 { 1 } else { hash }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
 }
 
 fn collection_for_name(name: &str) -> Collection {
@@ -320,23 +324,105 @@ fn collection_for_name(name: &str) -> Collection {
 #[derive(Debug, Default)]
 pub struct SystemWebsite;
 
+struct WebsiteAddress<'a> {
+    value: &'a str,
+    host: &'a str,
+    has_scheme: bool,
+}
+
+impl<'a> WebsiteAddress<'a> {
+    fn parse(value: &'a str) -> Option<Self> {
+        let value = value.trim();
+        if value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"' | '<' | '>'))
+        {
+            return None;
+        }
+        let scheme_prefix = ["https://", "http://"].into_iter().find(|scheme| {
+            value
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        });
+        let rest = scheme_prefix.map_or(value, |prefix| &value[prefix.len()..]);
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+            let (literal, suffix) = ipv6.split_once(']')?;
+            literal.parse::<std::net::Ipv6Addr>().ok()?;
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(suffix.strip_prefix(':')?)
+            };
+            (literal, port)
+        } else {
+            let (host, port) = authority
+                .split_once(':')
+                .map_or((authority, None), |(host, port)| (host, Some(port)));
+            if host.is_empty()
+                || host.len() > 253
+                || host.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+                // A scheme-less single label can instead be an arbitrary URI
+                // scheme with a port-like payload. Require explicit HTTP(S).
+                || (scheme_prefix.is_none() && !host.contains('.'))
+            {
+                return None;
+            }
+            (host, port)
+        };
+        if let Some(port) = port {
+            if port.is_empty()
+                || !port.bytes().all(|c| c.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            value,
+            host,
+            has_scheme: scheme_prefix.is_some(),
+        })
+    }
+}
+
+pub(super) fn website_host(value: &str) -> Option<&str> {
+    WebsiteAddress::parse(value).map(|address| address.host)
+}
+
+impl SystemWebsite {
+    pub(super) fn can_open(website: &str) -> bool {
+        WebsiteAddress::parse(website).is_some()
+    }
+}
+
 impl WebsiteService for SystemWebsite {
     fn open_website(&mut self, website: &str) -> Result<(), String> {
-        let trimmed = website.trim();
-        if trimmed.is_empty() {
-            return Err("This item has no website.".to_string());
-        }
-        let uri = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-            trimmed.to_string()
-        } else {
-            format!("https://{trimmed}")
-        };
-        std::process::Command::new("explorer.exe")
-            .arg(&uri)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("Could not open the website: {error}"))
+        let address = WebsiteAddress::parse(website)
+            .ok_or_else(|| "This item has no valid website.".to_string())?;
+        launch_website(address)
     }
+}
+
+#[cfg(windows)]
+fn launch_website(address: WebsiteAddress<'_>) -> Result<(), String> {
+    let prefix = if address.has_scheme { "" } else { "https://" };
+    if super::sys::shell_open(prefix, address.value) {
+        Ok(())
+    } else {
+        Err("Could not open the website in the default browser.".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn launch_website(_address: WebsiteAddress<'_>) -> Result<(), String> {
+    Err("Opening the default browser requires Windows.".to_string())
 }
 
 #[cfg(test)]
@@ -358,6 +444,36 @@ mod tests {
         ));
         std::fs::create_dir_all(&directory).expect("create temporary store directory");
         directory.join("vault.secret")
+    }
+
+    #[test]
+    fn browser_launch_rejects_non_web_and_ambiguous_destinations() {
+        for value in [
+            "HTTPS://example.com:8443/path?next=https://example.net",
+            "example.com/path",
+            "http://localhost:3000/",
+            "http://[::1]:3000/",
+        ] {
+            assert!(SystemWebsite::can_open(value), "{value}");
+        }
+        for value in [
+            "file:///C:/Windows",
+            "javascript:123",
+            "custom://example.com",
+            "//example.com",
+            "https:///example.com",
+            "https://example.com:65536",
+            "https://example.com@elsewhere.com/",
+            "https://example.com\\@elsewhere.com/",
+            "https://example.com/\"",
+            "https://example.com/\0",
+        ] {
+            assert!(!SystemWebsite::can_open(value), "{value:?}");
+            let error = SystemWebsite
+                .open_website(value)
+                .expect_err("unsafe target");
+            assert!(!error.contains(value));
+        }
     }
 
     #[test]
@@ -453,11 +569,10 @@ mod tests {
             .find(|item| item.title == "Work/final")
             .expect("twice-renamed entry survives");
         assert_eq!(renamed.dummy_password, "third-secret");
-        assert!(
-            reopened.items().iter().any(|item| {
-                item.title == "Personal/new" && item.dummy_password == "new-secret"
-            })
-        );
+        assert!(reopened
+            .items()
+            .iter()
+            .any(|item| { item.title == "Personal/new" && item.dummy_password == "new-secret" }));
         drop(reopened);
         let _ = std::fs::remove_dir_all(path.parent().expect("temporary parent"));
     }

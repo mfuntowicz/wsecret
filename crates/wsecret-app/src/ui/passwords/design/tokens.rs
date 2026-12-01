@@ -74,9 +74,11 @@ pub const DARK_COLOR_ERROR: Color = Color::rgb(0xF2, 0xA0, 0xA5);
 pub const DARK_COLOR_SUCCESS: Color = Color::rgb(0x9D, 0xCD, 0xA0);
 pub const DARK_COLOR_WARNING: Color = Color::rgb(0xE6, 0xC2, 0x7A);
 pub const DARK_COLOR_SCRIM: Color = Color::argb(0x99, 0x08, 0x0B, 0x10);
-/// Quick-search's shared smoky glass tint over the native Mica backdrop. One
-/// surface color avoids a false header divider while retaining wallpaper blur.
-pub const QUICK_COLOR_GLASS: Color = Color::argb(0x4D, 0x1D, 0x21, 0x2B);
+/// A restrained cool tint over the native compact-window Mica.
+pub const QUICK_COLOR_GLASS: Color = Color::argb(0x38, 0x15, 0x25, 0x40);
+pub const QUICK_COLOR_CONTROL: Color = Color::argb(0x10, 0xEF, 0xF5, 0xFF);
+pub const QUICK_COLOR_SELECTED: Color = Color::argb(0x3D, 0x6E, 0x89, 0xB1);
+pub const QUICK_COLOR_SELECTED_HOVER: Color = Color::argb(0x4C, 0x6E, 0x89, 0xB1);
 /// Alpha for dark navigation/title brushes over Mica. Content and cards never use it.
 pub const DARK_CHROME_GLASS_ALPHA: u8 = 0xE0;
 

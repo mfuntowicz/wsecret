@@ -112,7 +112,7 @@ impl fmt::Debug for VaultItem {
             .field("item_type", &self.item_type)
             .field("title", &self.title)
             .field("username", &self.username)
-            .field("website", &self.website)
+            .field("website", &"[value redacted]")
             .field("dummy_password", &"[fictional value redacted]")
             .field("notes", &"[fictional value redacted]")
             .field("collection", &self.collection)

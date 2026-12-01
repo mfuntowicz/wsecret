@@ -20,6 +20,7 @@ use crate::ui::passwords::hierarchy::{
     Hierarchy, HierarchyNode, NodeId, RecordId, RootMappings, VaultKey,
 };
 use crate::ui::passwords::mapping;
+use crate::ui::passwords::services::SystemWebsite;
 
 pub const COPY_NOTICE_DURATION: Duration = Duration::from_millis(2_400);
 
@@ -122,10 +123,10 @@ impl fmt::Debug for Effect {
                 .field("kind", kind)
                 .field("text", &"[value redacted]")
                 .finish(),
-            Self::OpenWebsite { item_id, website } => formatter
+            Self::OpenWebsite { item_id, .. } => formatter
                 .debug_struct("OpenWebsite")
                 .field("item_id", item_id)
-                .field("website", website)
+                .field("website", &"[value redacted]")
                 .finish(),
             Self::CompleteNoticeAfter { notice_id, delay } => formatter
                 .debug_struct("CompleteNoticeAfter")
@@ -193,10 +194,104 @@ pub struct VaultGroup {
     pub item_count: usize,
 }
 
+#[derive(Clone, Copy)]
+enum CredentialField {
+    Password,
+    Url,
+    Website,
+    Metadata,
+}
+
+fn credential_field(title: &str, label: &str) -> Option<CredentialField> {
+    let parts = super::view::title_parts(title);
+    // Prefixed TOTP entries can be projected under a different label than
+    // their raw leaf. A standalone item has no field name at all.
+    if parts.parent.is_none() || parts.leaf != label {
+        return None;
+    }
+    if label.eq_ignore_ascii_case("password") {
+        Some(CredentialField::Password)
+    } else if label.eq_ignore_ascii_case("url") {
+        Some(CredentialField::Url)
+    } else if label.eq_ignore_ascii_case("website") {
+        Some(CredentialField::Website)
+    } else if ["username", "email", "notes"]
+        .iter()
+        .any(|field| label.eq_ignore_ascii_case(field))
+    {
+        Some(CredentialField::Metadata)
+    } else {
+        None
+    }
+}
+
+fn node_credential_field(node: &HierarchyNode) -> Option<CredentialField> {
+    credential_field(node.source_path.as_deref()?, &node.label)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum FieldRecord {
+    #[default]
+    Missing,
+    Unique(RecordId),
+    Ambiguous,
+}
+
+#[derive(Debug, Default)]
+struct CredentialGroup {
+    password: FieldRecord,
+    url: FieldRecord,
+    website: FieldRecord,
+}
+
+impl CredentialGroup {
+    fn project(items: &[VaultItem], hierarchy: &Hierarchy) -> BTreeMap<NodeId, Self> {
+        let mut groups = BTreeMap::<NodeId, Self>::new();
+        // Inspect every record, not just the record attached to a leaf:
+        // competing raw names can project to the same presentation node.
+        for item in items {
+            let Some(node) = hierarchy
+                .record_nodes
+                .get(&item.id)
+                .and_then(|id| hierarchy.node(id))
+            else {
+                continue;
+            };
+            let (Some(parent), Some(field)) =
+                (&node.parent, credential_field(&item.title, &node.label))
+            else {
+                continue;
+            };
+            if let Some(group) = groups.get_mut(parent) {
+                group.observe(field, item.id);
+            } else {
+                let mut group = Self::default();
+                group.observe(field, item.id);
+                groups.insert(parent.clone(), group);
+            }
+        }
+        groups
+    }
+
+    fn observe(&mut self, field: CredentialField, id: RecordId) {
+        let record = match field {
+            CredentialField::Password => &mut self.password,
+            CredentialField::Url => &mut self.url,
+            CredentialField::Website => &mut self.website,
+            CredentialField::Metadata => return,
+        };
+        *record = match record {
+            FieldRecord::Missing => FieldRecord::Unique(id),
+            _ => FieldRecord::Ambiguous,
+        };
+    }
+}
+
 #[derive(Debug)]
 pub struct VaultModel {
     store: Box<dyn VaultStore>,
     hierarchy: Hierarchy,
+    credential_groups: BTreeMap<NodeId, CredentialGroup>,
     root_mappings: RootMappings,
     mapping_error: Option<String>,
     code_index: CodeIndex,
@@ -225,10 +320,12 @@ impl VaultModel {
                 None => (RootMappings::default(), None),
             };
         let hierarchy = Hierarchy::project(store.items(), &root_mappings);
+        let credential_groups = CredentialGroup::project(store.items(), &hierarchy);
         let code_index = CodeIndex::discover(store.items(), &hierarchy);
         Self {
             store: Box::new(store),
             hierarchy,
+            credential_groups,
             root_mappings,
             mapping_error,
             code_index,
@@ -256,6 +353,7 @@ impl VaultModel {
 
     pub fn refresh_projection(&mut self) {
         self.hierarchy = Hierarchy::project(self.store.items(), &self.root_mappings);
+        self.credential_groups = CredentialGroup::project(self.store.items(), &self.hierarchy);
         self.code_index = CodeIndex::discover_with_aliases(
             self.store.items(),
             &self.hierarchy,
@@ -448,31 +546,143 @@ impl VaultModel {
     }
 
     pub fn group_website(&self, group: &NodeId) -> Option<&str> {
-        self.store.items().iter().find_map(|item| {
-            let leaf = super::view::title_parts(&item.title).leaf;
-            if !matches!(leaf.to_ascii_lowercase().as_str(), "url" | "website") {
-                return None;
+        if let Some(fields) = self.credential_groups.get(group) {
+            let field = match fields.url {
+                FieldRecord::Missing => fields.website,
+                url => url,
+            };
+            match field {
+                FieldRecord::Unique(record) => {
+                    let item = self.store.item(record)?;
+                    return (!item.dummy_password.trim().is_empty())
+                        .then_some(item.dummy_password.as_str());
+                }
+                FieldRecord::Ambiguous => return None,
+                FieldRecord::Missing => {}
             }
-            let node = self.hierarchy.record_nodes.get(&item.id)?;
-            self.hierarchy
-                .breadcrumbs(node)
-                .iter()
-                .any(|node| &node.id == group)
-                .then_some(item.dummy_password.as_str())
+        }
+        let node = self.hierarchy.node(group)?;
+        if node_credential_field(node).is_some() {
+            return None;
+        }
+        let item = self.store.item(node.record?)?;
+        (!item.website.trim().is_empty()).then_some(item.website.as_str())
+    }
+
+    pub(crate) fn quick_site(&self, id: &NodeId) -> (Option<String>, bool) {
+        self.group_website(id).map_or((None, false), |website| {
+            let favicon = super::view::favicon_url(website);
+            let can_open_website = favicon.is_some() || SystemWebsite::can_open(website);
+            (favicon, can_open_website)
         })
     }
-    pub fn search_candidates(&self, shared: &SharedState) -> Vec<HierarchyNode> {
-        let nodes = self.visible_containers(shared);
-        nodes
-            .iter()
-            .filter(|node| {
-                !self.hierarchy.breadcrumbs(&node.id).iter().any(|ancestor| {
-                    ancestor.id != node.id
-                        && nodes.iter().any(|candidate| candidate.id == ancestor.id)
+
+    pub(crate) fn quick_password_item(&self, node: &HierarchyNode) -> Option<&VaultItem> {
+        let record = match self
+            .credential_groups
+            .get(&node.id)
+            .map(|group| group.password)
+        {
+            Some(FieldRecord::Unique(record)) => record,
+            Some(FieldRecord::Ambiguous) => return None,
+            _ if node_credential_field(node).is_some() => return None,
+            _ => node.record?,
+        };
+        let item = self.store.item(record)?;
+        (!self.is_code_record(record)
+            && item.item_type.is_secret_value()
+            && !item.dummy_password.is_empty())
+        .then_some(item)
+    }
+
+    pub(crate) fn quick_code_record(&self, node: &HierarchyNode) -> Option<RecordId> {
+        let is_code_source = |node: &HierarchyNode| {
+            matches!(
+                node_credential_field(node),
+                None | Some(CredentialField::Password)
+            )
+        };
+        node.record
+            .filter(|&record| is_code_source(node) && self.is_code_record(record))
+            .or_else(|| {
+                self.code_index.entries.values().find_map(|entry| {
+                    (entry.container.as_ref() == Some(&node.id)
+                        && self
+                            .record_container(entry.record)
+                            .is_some_and(is_code_source))
+                    .then_some(entry.record)
                 })
             })
-            .cloned()
-            .collect()
+    }
+
+    pub(crate) fn quick_breadcrumbs(&self, id: &NodeId) -> Vec<&HierarchyNode> {
+        self.hierarchy.breadcrumbs(id)
+    }
+
+    fn quick_detail_parent<'a>(&self, node: &'a HierarchyNode) -> Option<&'a NodeId> {
+        let parent = node.parent.as_ref()?;
+        (node_credential_field(node).is_some()
+            || (node
+                .source_path
+                .as_deref()
+                .is_some_and(|path| path.contains('/'))
+                && node
+                    .record
+                    .is_some_and(|record| self.is_code_record(record))))
+        .then_some(parent)
+    }
+
+    pub fn search_candidates(&self, shared: &SharedState) -> Vec<&HierarchyNode> {
+        let query = shared.search_query.trim().to_lowercase();
+        let mut matches = BTreeSet::new();
+        for node in &self.hierarchy.nodes {
+            if !self.in_vault_scope(shared, node)
+                || !self.node_matches_query(node, &query)
+                || (shared.filter != VaultFilter::AllItems
+                    && !self.node_accepts_filter(shared.filter, node))
+            {
+                continue;
+            }
+            let detail_parent = self.quick_detail_parent(node);
+            if let Some(parent) = detail_parent {
+                matches.insert(parent);
+            }
+            if self.credential_groups.contains_key(&node.id)
+                || (node.record.is_some()
+                    && detail_parent.is_none()
+                    && node_credential_field(node).is_none())
+                || node.children.iter().any(|id| {
+                    self.hierarchy.node(id).is_some_and(|child| {
+                        child
+                            .record
+                            .is_some_and(|record| self.is_code_record(record))
+                            && self.quick_detail_parent(child).is_some()
+                    })
+                })
+            {
+                matches.insert(&node.id);
+            }
+        }
+        let mut candidates: Vec<_> = matches
+            .iter()
+            .filter_map(|id| self.hierarchy.node(id))
+            // Fold direct custom entries into a matching account, but never
+            // let a folder hide an independently usable nested account.
+            .filter(|node| {
+                !node.children.is_empty()
+                    || node
+                        .parent
+                        .as_ref()
+                        .is_none_or(|parent| !matches.contains(parent))
+            })
+            .collect();
+        candidates.sort_by_cached_key(|&node| {
+            (
+                super::view::display_name(&node.label).to_lowercase(),
+                &node.id,
+            )
+        });
+        candidates
     }
     pub fn current_container(&self, shared: &SharedState) -> Option<&HierarchyNode> {
         shared

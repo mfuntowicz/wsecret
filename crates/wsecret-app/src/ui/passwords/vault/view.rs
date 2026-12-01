@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ui::passwords::contracts::{VaultFilter, VaultItem, VaultItemType};
 use crate::ui::passwords::design::glyphs;
+use crate::ui::passwords::services::website_host;
 
 /// Presentation only: source paths and backend identity remain unchanged.
 pub(crate) fn display_name(raw: &str) -> String {
@@ -12,21 +13,31 @@ pub(crate) fn display_name(raw: &str) -> String {
 
 /// Request only the site's public icon: credentials, paths and queries never leave the app.
 pub(crate) fn favicon_url(value: &str) -> Option<String> {
-    let value = value.trim();
-    let rest = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"))
-        .unwrap_or(value);
-    let host = rest.split(['/', '?', '#']).next()?;
-    if !host.contains('.')
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host
-            .split('.')
-            .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    let host = website_host(value)?;
+    let (_, suffix) = host.rsplit_once('.')?;
+    // This is an automatic network request. Do not fetch IP literals
+    // (including alternate numeric IPv4 spellings) or private-use names.
+    let dns_suffix = (suffix.len() >= 2 && suffix.bytes().all(|c| c.is_ascii_alphabetic()))
+        || suffix
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"));
+    if !dns_suffix
+        || [
+            "arpa",
+            "corp",
+            "example",
+            "home",
+            "internal",
+            "invalid",
+            "lan",
+            "local",
+            "localdomain",
+            "localhost",
+            "onion",
+            "test",
+        ]
+        .iter()
+        .any(|private| suffix.eq_ignore_ascii_case(private))
     {
         return None;
     }
@@ -182,12 +193,28 @@ mod tests {
             favicon_url("example.com/login"),
             Some("https://example.com/favicon.ico".to_string())
         );
+        assert_eq!(
+            favicon_url("HTTP://Example.com:8443/path@other.example?token=secret"),
+            Some("https://Example.com/favicon.ico".to_string())
+        );
         for value in [
             "https://user:password@example.com",
             "file:///secret",
             "javascript:alert(1)",
             "bad host.com",
             "https://example.com\\@other.com",
+            "ssh://example.com/",
+            "https://%31%32%37.0.0.1",
+            "https://127.0.0.1/",
+            "https://10.2.3.4:8443",
+            "https://127.1",
+            "http://0x7f.0x0.0x0.0x1/",
+            "https://[::1]:8443",
+            "https://localhost",
+            "https://website.LocalHost",
+            "http://printer.local",
+            "http://router.home.arpa",
+            "https://dev.internal/",
         ] {
             assert_eq!(favicon_url(value), None);
         }
