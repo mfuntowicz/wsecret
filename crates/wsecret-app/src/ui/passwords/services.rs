@@ -45,7 +45,10 @@ impl fmt::Debug for RealVaultStore {
 const FAVORITES_KEY: &str = r"Software\wsecret\Favorites";
 fn favorite_key(path: &std::path::Path, id: VaultItemId) -> String {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    format!("{:016x}-{id:016x}", stable_id(&path.to_string_lossy().to_lowercase()))
+    format!(
+        "{:016x}-{id:016x}",
+        stable_id(&path.to_string_lossy().to_lowercase())
+    )
 }
 impl RealVaultStore {
     pub fn locked(path: PathBuf) -> Self {
@@ -83,8 +86,12 @@ impl RealVaultStore {
         }
         for item in &mut opened.items {
             item.is_favorite = wsecret_ops::preferences::read_string(
-                FAVORITES_KEY, &favorite_key(&opened.path, item.id)
-            ).map_err(|error| format!("Could not load favorites: {error}"))?.as_deref() == Some("1");
+                FAVORITES_KEY,
+                &favorite_key(&opened.path, item.id),
+            )
+            .map_err(|error| format!("Could not load favorites: {error}"))?
+            .as_deref()
+                == Some("1");
         }
         opened.session = Some(Arc::new(session));
         Ok(opened)
@@ -130,8 +137,16 @@ impl RealVaultStore {
             crate::vault::replace_password_entry(&session, &old_name, &item.title, stored_value)?;
         }
         item.id = stable_id(&item.title);
-        if item.is_favorite { wsecret_ops::preferences::write_string(FAVORITES_KEY, &favorite_key(session.path(), item.id), "1")
-            .map_err(|error| format!("Entry saved, but its favorite could not be saved: {error}"))?; }
+        if item.is_favorite {
+            wsecret_ops::preferences::write_string(
+                FAVORITES_KEY,
+                &favorite_key(session.path(), item.id),
+                "1",
+            )
+            .map_err(|error| {
+                format!("Entry saved, but its favorite could not be saved: {error}")
+            })?;
+        }
         item.last_modified_at = now;
         item.last_modified_at_known = true;
         item.collection = collection_for_name(&item.title);
@@ -242,8 +257,12 @@ impl VaultStore for RealVaultStore {
             .iter_mut()
             .find(|item| item.id == id)
             .ok_or(StoreError::NotFound(id))?;
-        wsecret_ops::preferences::write_string(FAVORITES_KEY, &favorite_key(&self.path, id), if value { "1" } else { "0" })
-            .map_err(|error| StoreError::Other(format!("Could not save favorite: {error}")))?;
+        wsecret_ops::preferences::write_string(
+            FAVORITES_KEY,
+            &favorite_key(&self.path, id),
+            if value { "1" } else { "0" },
+        )
+        .map_err(|error| StoreError::Other(format!("Could not save favorite: {error}")))?;
         item.is_favorite = value;
         self.events.push(StoreEvent::FavoriteChanged {
             id,
@@ -283,11 +302,7 @@ fn stable_id(name: &str) -> VaultItemId {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    if hash == 0 {
-        1
-    } else {
-        hash
-    }
+    if hash == 0 { 1 } else { hash }
 }
 
 fn collection_for_name(name: &str) -> Collection {
@@ -348,9 +363,15 @@ mod tests {
     #[test]
     fn favorites_survive_reopening_and_can_be_removed() {
         let path = scratch();
-        let mut store = Store::create(&path, wsecret_core::format::DEFAULT_OPSLIMIT).expect("store");
+        let mut store =
+            Store::create(&path, wsecret_core::format::DEFAULT_OPSLIMIT).expect("store");
         let key = store.unlock(b"pw");
-        store.insert(&key, &Entry::new(b"Account/password", b"fixture").expect("entry")).expect("insert");
+        store
+            .insert(
+                &key,
+                &Entry::new(b"Account/password", b"fixture").expect("entry"),
+            )
+            .expect("insert");
         drop(store);
         let mut opened = RealVaultStore::open(path.clone(), b"pw".to_vec()).expect("open");
         let id = opened.items()[0].id;
@@ -360,8 +381,14 @@ mod tests {
         assert!(reopened.items()[0].is_favorite);
         reopened.set_favorite(id, false).expect("remove favorite");
         drop(reopened);
-        assert!(!RealVaultStore::open(path.clone(), b"pw".to_vec()).expect("reload").items()[0].is_favorite);
-        wsecret_ops::preferences::delete_string(FAVORITES_KEY, &favorite_key(&path, id)).expect("clean preference");
+        assert!(
+            !RealVaultStore::open(path.clone(), b"pw".to_vec())
+                .expect("reload")
+                .items()[0]
+                .is_favorite
+        );
+        wsecret_ops::preferences::delete_string(FAVORITES_KEY, &favorite_key(&path, id))
+            .expect("clean preference");
         std::fs::remove_file(path).expect("clean fixture");
     }
     #[test]
@@ -426,10 +453,11 @@ mod tests {
             .find(|item| item.title == "Work/final")
             .expect("twice-renamed entry survives");
         assert_eq!(renamed.dummy_password, "third-secret");
-        assert!(reopened
-            .items()
-            .iter()
-            .any(|item| { item.title == "Personal/new" && item.dummy_password == "new-secret" }));
+        assert!(
+            reopened.items().iter().any(|item| {
+                item.title == "Personal/new" && item.dummy_password == "new-secret"
+            })
+        );
         drop(reopened);
         let _ = std::fs::remove_dir_all(path.parent().expect("temporary parent"));
     }

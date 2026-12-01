@@ -667,10 +667,12 @@ mod tests {
         ];
         let established = mapped("GitHub", VaultKey::Default, false);
         let hierarchy = Hierarchy::project(&deep, &established);
-        assert!(hierarchy
-            .nodes
-            .iter()
-            .all(|node| node.vault == VaultKey::Default));
+        assert!(
+            hierarchy
+                .nodes
+                .iter()
+                .all(|node| node.vault == VaultKey::Default)
+        );
     }
 
     #[test]
@@ -944,9 +946,11 @@ mod tests {
     #[test]
     fn breadcrumbs_for_an_unknown_node_are_empty() {
         let hierarchy = project(&[(140, "GitHub/password")]);
-        assert!(hierarchy
-            .breadcrumbs(&NodeId("missing".to_string()))
-            .is_empty());
+        assert!(
+            hierarchy
+                .breadcrumbs(&NodeId("missing".to_string()))
+                .is_empty()
+        );
         assert!(hierarchy.node(&NodeId("missing".to_string())).is_none());
     }
 }

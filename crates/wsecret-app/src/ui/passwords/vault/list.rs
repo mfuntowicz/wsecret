@@ -1,9 +1,9 @@
 //! Searchable, sortable vault list with native keyboard selection.
 
 use windows_reactor::{
-    AutomationExt, Border, Button, ChildrenControl, ContentControl, CornerRadius,
-    ElementRef, Grid, GridChildExt, GridLength, HorizontalAlignment, KeyedView, LayoutControl,
-    ListView, ListViewItem, ListViewSelectionMode, ListViewSlot, SlotsControl, StackPanel, TextBox,
+    AutomationExt, Border, Button, ChildrenControl, ContentControl, CornerRadius, ElementRef, Grid,
+    GridChildExt, GridLength, HorizontalAlignment, KeyedView, LayoutControl, ListView,
+    ListViewItem, ListViewSelectionMode, ListViewSlot, SlotsControl, StackPanel, TextBox,
     TextTrimming, Thickness, TooltipExt, VerticalAlignment, View, ViewContext,
 };
 
@@ -40,13 +40,29 @@ pub fn list_view(
     let searching = !shared.search_query.trim().is_empty();
     let codes = shared.filter == VaultFilter::Codes;
     let showing_containers = !codes;
-    let containers = if codes { Vec::new() } else { model.visible_containers(shared) };
-    let visible = if codes { model.visible_items(shared) } else { Vec::new() };
+    let containers = if codes {
+        Vec::new()
+    } else {
+        model.visible_containers(shared)
+    };
+    let visible = if codes {
+        model.visible_items(shared)
+    } else {
+        Vec::new()
+    };
     let selected_index = if codes && native_selection_ready {
-        visible.iter().position(|item| Some(item.id) == shared.selected_id)
-    } else { None };
+        visible
+            .iter()
+            .position(|item| Some(item.id) == shared.selected_id)
+    } else {
+        None
+    };
     let result_count = containers.len() + visible.len();
-    let view_key = format!("groups-{}-{:?}", vault_scope_key(shared.active_vault.as_ref()), shared.filter);
+    let view_key = format!(
+        "groups-{}-{:?}",
+        vault_scope_key(shared.active_vault.as_ref()),
+        shared.filter
+    );
     let status = if model.store().items().is_empty() {
         ListStatus::EmptyStore
     } else if result_count == 0 {
@@ -55,8 +71,13 @@ pub fn list_view(
         ListStatus::Populated
     };
 
-
-    let title = if searching { "Search results" } else if codes { "Codes" } else { "Groups" };
+    let title = if searching {
+        "Search results"
+    } else if codes {
+        "Codes"
+    } else {
+        "Groups"
+    };
     let heading = typography::pane_heading(palette, title);
     let count = if status == ListStatus::EmptyStore {
         "No items".to_string()
@@ -75,7 +96,11 @@ pub fn list_view(
             ),
         }
     };
-    let context_label = shared.active_vault.as_ref().map(|vault| display_name(vault_label(vault))).unwrap_or_default();
+    let context_label = shared
+        .active_vault
+        .as_ref()
+        .map(|vault| display_name(vault_label(vault)))
+        .unwrap_or_default();
     let result_count = typography::secondary(
         palette,
         if context_label.is_empty() || status == ListStatus::EmptyStore {
@@ -106,15 +131,28 @@ pub fn list_view(
                 )
                 .tooltip("Search vault"),
         );
-    let header =
-        StackPanel::new()
-            .spacing(tokens::SPACE_3)
-            .children((heading, result_count, search, controls::secondary_action(palette, "Quick search · Alt+Shift+P", true, context.callback(|()| app::Msg::QuickToggle))));
+    let header = StackPanel::new().spacing(tokens::SPACE_3).children((
+        heading,
+        result_count,
+        search,
+        controls::secondary_action(
+            palette,
+            "Quick search · Alt+Shift+P",
+            true,
+            context.callback(|()| app::Msg::QuickToggle),
+        ),
+    ));
 
     let body = match status {
-        ListStatus::Populated if showing_containers => {
-            populated_containers(model, shared, palette, &containers, searching, &view_key, context)
-        }
+        ListStatus::Populated if showing_containers => populated_containers(
+            model,
+            shared,
+            palette,
+            &containers,
+            searching,
+            &view_key,
+            context,
+        ),
         ListStatus::Populated => populated_list(
             shared,
             palette,
@@ -261,8 +299,10 @@ fn container_list_row(
         },
         &format!("{} {kind}", container.label),
     );
-    let leading = model.and_then(|model| model.group_website(&container.id))
-        .map(|url| super::view::website_icon(url, palette)).unwrap_or(leading);
+    let leading = model
+        .and_then(|model| model.group_website(&container.id))
+        .map(|url| super::view::website_icon(url, palette))
+        .unwrap_or(leading);
     let content = StackPanel::new().spacing(tokens::SPACE_1).children((
         typography::body_strong(palette, display_name(&container.label))
             .text_trimming(TextTrimming::CharacterEllipsis)
@@ -306,7 +346,9 @@ fn populated_containers(
 ) -> View {
     let rows: Vec<KeyedView> = containers
         .iter()
-        .map(|container| container_list_row(Some(model), shared, palette, container, searching, context))
+        .map(|container| {
+            container_list_row(Some(model), shared, palette, container, searching, context)
+        })
         .collect();
     let list = ListView::new()
         .automation_name(if searching {
@@ -338,10 +380,13 @@ fn populated_list(
         .collect();
     rows.extend(visible.iter().map(|item| {
         let id = item.id;
-        let logical = item.title.strip_prefix("totp/")
+        let logical = item
+            .title
+            .strip_prefix("totp/")
             .or_else(|| item.title.strip_prefix("totp32/"))
             .unwrap_or(&item.title);
-        let logical = logical.strip_suffix("/totp")
+        let logical = logical
+            .strip_suffix("/totp")
             .or_else(|| logical.strip_suffix("/totp32"))
             .unwrap_or(logical);
         let parts = title_parts(logical);

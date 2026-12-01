@@ -17,7 +17,9 @@ use crate::ui::passwords::hierarchy::{HierarchyNode, NodeId, RecordId, VaultChoi
 use crate::ui::passwords::shell;
 
 use super::model::{Msg, VaultModel};
-use super::view::{display_name, auto_lock_footer, item_glyph, item_type_label, timestamp_date, title_parts};
+use super::view::{
+    auto_lock_footer, display_name, item_glyph, item_type_label, timestamp_date, title_parts,
+};
 
 thread_local! {
     static EDIT_ITEM_FOCUS: ElementRef<Button> = ElementRef::new();
@@ -70,10 +72,14 @@ pub fn detail_view(
     let mut sections = Vec::new();
     sections.push(KeyedView::new(
         "new-entry",
-        Border::new().horizontal_alignment(HorizontalAlignment::Right).content(
-            controls::primary_action(palette, "New entry", true,
-                context.callback(|()| app::Msg::Vault(Msg::NewItem))),
-        ),
+        Border::new()
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .content(controls::primary_action(
+                palette,
+                "New entry",
+                true,
+                context.callback(|()| app::Msg::Vault(Msg::NewItem)),
+            )),
     ));
 
     if let Some(notice) = model.notice() {
@@ -131,7 +137,10 @@ pub fn detail_view(
             }
         }
 
-        if let Some(view) = code.as_ref().filter(|view| !entries.iter().any(|item| item.id == view.record)) {
+        if let Some(view) = code
+            .as_ref()
+            .filter(|view| !entries.iter().any(|item| item.id == view.record))
+        {
             sections.push(KeyedView::new(
                 format!("code-panel-{}", view.record),
                 code_panel(view, palette, context),
@@ -446,9 +455,13 @@ fn masked_container_payload(
 
 pub(super) fn countdown_color(seconds: u64) -> windows_reactor::Color {
     use windows_reactor::Color;
-    if seconds > 20 { Color::rgb(84, 200, 115) }
-    else if seconds > 10 { Color::rgb(245, 172, 66) }
-    else { Color::rgb(244, 92, 103) }
+    if seconds > 20 {
+        Color::rgb(84, 200, 115)
+    } else if seconds > 10 {
+        Color::rgb(245, 172, 66)
+    } else {
+        Color::rgb(244, 92, 103)
+    }
 }
 
 fn code_countdown(remaining_seconds: u64) -> String {
@@ -478,7 +491,8 @@ fn code_panel(view: &CodeView, palette: &Palette, context: &mut ViewContext<Pass
             Border::new().grid_column(0).content(
                 StackPanel::new().spacing(tokens::SPACE_1).children((
                     typography::section_heading(palette, "One-time code"),
-                    typography::secondary(palette, display_name(&view.label)).text_wrapping(TextWrapping::Wrap),
+                    typography::secondary(palette, display_name(&view.label))
+                        .text_wrapping(TextWrapping::Wrap),
                 )),
             ),
             Border::new()
@@ -493,18 +507,39 @@ fn code_panel(view: &CodeView, palette: &Palette, context: &mut ViewContext<Pass
             let elapsed = view.period.saturating_sub(snapshot.remaining_seconds) as f64;
             children.push(KeyedView::new(
                 "progress",
-                Border::new().height(6.0).corner_radius(3.0).background(palette.divider)
+                Border::new()
+                    .height(6.0)
+                    .corner_radius(3.0)
+                    .background(palette.divider)
                     .automation_name(format!("{} seconds remaining", snapshot.remaining_seconds))
-                    .content(Grid::new()
-                        .columns([GridLength::Star(remaining.max(0.001)), GridLength::Star(elapsed.max(0.001))])
-                        .children((Border::new().grid_column(0).height(6.0).corner_radius(3.0)
-                            .background(countdown_color(snapshot.remaining_seconds)),))),
+                    .content(
+                        Grid::new()
+                            .columns([
+                                GridLength::Star(remaining.max(0.001)),
+                                GridLength::Star(elapsed.max(0.001)),
+                            ])
+                            .children((Border::new()
+                                .grid_column(0)
+                                .height(6.0)
+                                .corner_radius(3.0)
+                                .background(countdown_color(snapshot.remaining_seconds)),)),
+                    ),
             ));
             children.push(KeyedView::new(
                 "code",
-                typography::detail_title(palette, snapshot.code.as_bytes().chunks(3).map(|part| String::from_utf8_lossy(part)).collect::<Vec<_>>().join(" ")).font_size(40.0)
-                    .automation_name(format!("One-time code {}", snapshot.code))
-                    .text_wrapping(TextWrapping::Wrap),
+                typography::detail_title(
+                    palette,
+                    snapshot
+                        .code
+                        .as_bytes()
+                        .chunks(3)
+                        .map(|part| String::from_utf8_lossy(part))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+                .font_size(40.0)
+                .automation_name(format!("One-time code {}", snapshot.code))
+                .text_wrapping(TextWrapping::Wrap),
             ));
             children.push(KeyedView::new(
                 "countdown",
@@ -621,7 +656,10 @@ fn masks_value(item: &VaultItem) -> bool {
 }
 
 fn entry_has_revealable_value(item: &VaultItem, is_code: bool) -> bool {
-    !is_code && masks_value(item) && item.item_type.is_secret_value() && !item.dummy_password.is_empty()
+    !is_code
+        && masks_value(item)
+        && item.item_type.is_secret_value()
+        && !item.dummy_password.is_empty()
 }
 
 fn entry_subtitle(item: &VaultItem, is_code: bool, revealed: bool) -> String {
@@ -676,15 +714,26 @@ fn entry_row(
     };
     let leading = View::empty();
     let value = if !is_code && item.item_type.is_secret_value() && !item.dummy_password.is_empty() {
-        if revealed || !masks_value(item) { item.dummy_password.as_str() } else { tokens::MASKED_VALUE }
-    } else if !item.username.is_empty() { item.username.as_str() }
-    else { kind_label };
+        if revealed || !masks_value(item) {
+            item.dummy_password.as_str()
+        } else {
+            tokens::MASKED_VALUE
+        }
+    } else if !item.username.is_empty() {
+        item.username.as_str()
+    } else {
+        kind_label
+    };
     let content = StackPanel::new().spacing(tokens::SPACE_1).children((
         typography::secondary(palette, display_name(parts.leaf))
             .text_trimming(TextTrimming::CharacterEllipsis),
         typography::body(palette, value)
             .text_trimming(TextTrimming::CharacterEllipsis)
-            .automation_name(if masks_value(item) { entry_subtitle_accessibility(item, is_code, revealed) } else { value.to_string() }),
+            .automation_name(if masks_value(item) {
+                entry_subtitle_accessibility(item, is_code, revealed)
+            } else {
+                value.to_string()
+            }),
     ));
     let copy_kind = RowCopy::for_item(item, is_code);
     let copy_available = if is_code {
@@ -813,7 +862,9 @@ fn container_entries(
         palette,
         StackPanel::new().spacing(tokens::SPACE_3).children((
             typography::section_heading(palette, "Group details"),
-            StackPanel::new().spacing(tokens::SPACE_2).keyed_children(rows),
+            StackPanel::new()
+                .spacing(tokens::SPACE_2)
+                .keyed_children(rows),
         )),
     )
 }
@@ -1318,7 +1369,11 @@ fn credential_card(
             if generic_secret { "Value" } else { "Password" },
             &item.dummy_password,
             revealed,
-            Some(if masks_value(item) { two_action_slot(reveal, Some(copy)) } else { copy }),
+            Some(if masks_value(item) {
+                two_action_slot(reveal, Some(copy))
+            } else {
+                copy
+            }),
         );
         children.push(KeyedView::new("secret-value", field));
     }
@@ -1512,7 +1567,10 @@ mod tests {
 
     #[test]
     fn countdown_thresholds_and_field_visibility() {
-        assert_eq!(countdown_color(21), windows_reactor::Color::rgb(84, 200, 115));
+        assert_eq!(
+            countdown_color(21),
+            windows_reactor::Color::rgb(84, 200, 115)
+        );
         assert_eq!(countdown_color(20), countdown_color(11));
         assert_eq!(countdown_color(10), countdown_color(0));
         for name in ["username", "url", "email", "notes", "token", "password"] {

@@ -404,7 +404,11 @@ impl VaultModel {
             return true;
         }
         if node.label.to_lowercase().contains(folded_query)
-            || node.label.replace('_', " ").to_lowercase().contains(folded_query)
+            || node
+                .label
+                .replace('_', " ")
+                .to_lowercase()
+                .contains(folded_query)
             || node
                 .source_path
                 .as_deref()
@@ -422,7 +426,8 @@ impl VaultModel {
 
     pub fn visible_containers(&self, shared: &SharedState) -> Vec<HierarchyNode> {
         let query = shared.search_query.trim().to_lowercase();
-        let mut nodes: Vec<_> = self.hierarchy
+        let mut nodes: Vec<_> = self
+            .hierarchy
             .nodes
             .iter()
             .filter(|node| {
@@ -433,26 +438,41 @@ impl VaultModel {
             })
             .cloned()
             .collect();
-        nodes.sort_by_cached_key(|node| (
-            super::view::display_name(&node.label).to_lowercase(), node.id.clone()
-        ));
+        nodes.sort_by_cached_key(|node| {
+            (
+                super::view::display_name(&node.label).to_lowercase(),
+                node.id.clone(),
+            )
+        });
         nodes
     }
 
     pub fn group_website(&self, group: &NodeId) -> Option<&str> {
         self.store.items().iter().find_map(|item| {
             let leaf = super::view::title_parts(&item.title).leaf;
-            if !matches!(leaf.to_ascii_lowercase().as_str(), "url" | "website") { return None; }
+            if !matches!(leaf.to_ascii_lowercase().as_str(), "url" | "website") {
+                return None;
+            }
             let node = self.hierarchy.record_nodes.get(&item.id)?;
-            self.hierarchy.breadcrumbs(node).iter().any(|node| &node.id == group)
+            self.hierarchy
+                .breadcrumbs(node)
+                .iter()
+                .any(|node| &node.id == group)
                 .then_some(item.dummy_password.as_str())
         })
     }
     pub fn search_candidates(&self, shared: &SharedState) -> Vec<HierarchyNode> {
         let nodes = self.visible_containers(shared);
-        nodes.iter().filter(|node| !self.hierarchy.breadcrumbs(&node.id).iter().any(|ancestor|
-            ancestor.id != node.id && nodes.iter().any(|candidate| candidate.id == ancestor.id)
-        )).cloned().collect()
+        nodes
+            .iter()
+            .filter(|node| {
+                !self.hierarchy.breadcrumbs(&node.id).iter().any(|ancestor| {
+                    ancestor.id != node.id
+                        && nodes.iter().any(|candidate| candidate.id == ancestor.id)
+                })
+            })
+            .cloned()
+            .collect()
     }
     pub fn current_container(&self, shared: &SharedState) -> Option<&HierarchyNode> {
         shared
@@ -1226,7 +1246,11 @@ fn matches_filter(item: &VaultItem, filter: VaultFilter, codes: &CodeIndex) -> b
 fn matches_query(item: &VaultItem, folded_query: &str) -> bool {
     folded_query.is_empty()
         || item.title.to_lowercase().contains(folded_query)
-        || item.title.replace('_', " ").to_lowercase().contains(folded_query)
+        || item
+            .title
+            .replace('_', " ")
+            .to_lowercase()
+            .contains(folded_query)
         || item.username.to_lowercase().contains(folded_query)
         || item.website.to_lowercase().contains(folded_query)
 }
@@ -1285,11 +1309,17 @@ mod tests {
     #[test]
     fn quick_search_coalesces_matching_fields_into_one_group() {
         let model = grouped_model();
-        let shared = SharedState { search_query: "Github".to_string(), ..SharedState::default() };
+        let shared = SharedState {
+            search_query: "Github".to_string(),
+            ..SharedState::default()
+        };
         let candidates = model.search_candidates(&shared);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].label, "Github");
-        let shared = SharedState { search_query: "does-not-exist".to_string(), ..SharedState::default() };
+        let shared = SharedState {
+            search_query: "does-not-exist".to_string(),
+            ..SharedState::default()
+        };
         assert!(model.search_candidates(&shared).is_empty());
     }
     #[test]
@@ -1298,26 +1328,46 @@ mod tests {
         let mut password = VaultItem::draft(VaultItemType::Secret, "Dev/Work_email/password");
         password.dummy_password = "fixture".to_string();
         model.store_mut().add(password).expect("password");
-        let code = model.store_mut().add(VaultItem::draft(
-            VaultItemType::Secret, "totp/Dev/Work_email"
-        )).expect("code");
+        let code = model
+            .store_mut()
+            .add(VaultItem::draft(
+                VaultItemType::Secret,
+                "totp/Dev/Work_email",
+            ))
+            .expect("code");
         model.refresh_projection();
         let index = &model.code_index.entries[&code.id];
-        let parent = model.hierarchy.node(index.container.as_ref().expect("account")).expect("node");
+        let parent = model
+            .hierarchy
+            .node(index.container.as_ref().expect("account"))
+            .expect("node");
         assert_eq!(parent.label, "Work_email");
         assert_eq!(index.source_path, "totp/Dev/Work_email");
-        model.rebuild_code_runtime(BTreeMap::from([(
-            code.id, Ok(wsecret_core::Zeroizing::new(b"12345678901234567890".to_vec()))
-        )]), 59);
+        model.rebuild_code_runtime(
+            BTreeMap::from([(
+                code.id,
+                Ok(wsecret_core::Zeroizing::new(
+                    b"12345678901234567890".to_vec(),
+                )),
+            )]),
+            59,
+        );
         let mut shared = SharedState::default();
         model.update_at(&mut shared, Msg::Filter(VaultFilter::Codes), at(59));
         assert_eq!(shared.selected_id, Some(code.id));
         assert!(shared.container_path.is_empty());
         let before = model.code_view(code.id).expect("code");
-        assert!(matches!(before.display, crate::ui::passwords::codes::CodeDisplay::Ready(ref value) if value.code == "287082"));
+        assert!(
+            matches!(before.display, crate::ui::passwords::codes::CodeDisplay::Ready(ref value) if value.code == "287082")
+        );
         model.tick_codes(&shared, 60);
-        assert_ne!(model.code_view(code.id).expect("refreshed").display, before.display);
-        assert!(!model.update_at(&mut shared, Msg::CopyCode(code.id), at(60)).is_empty());
+        assert_ne!(
+            model.code_view(code.id).expect("refreshed").display,
+            before.display
+        );
+        assert!(!model
+            .update_at(&mut shared, Msg::CopyCode(code.id), at(60))
+            .is_empty());
         model.update_at(&mut shared, Msg::Search("Work email".to_string()), at(60));
         assert_eq!(shared.selected_id, Some(code.id));
     }

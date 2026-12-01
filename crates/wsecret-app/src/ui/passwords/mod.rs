@@ -15,6 +15,7 @@ mod contracts;
 mod design;
 mod hierarchy;
 mod mapping;
+mod quick_search;
 mod services;
 mod shell;
 mod supporting;

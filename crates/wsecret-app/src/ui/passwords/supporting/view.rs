@@ -3,11 +3,12 @@
 
 use windows_reactor::{
     AcceleratorKey, AcceleratorModifiers, AutomationExt, Border, Button, Callback, CheckBox,
-    ChildrenControl, Color, EncodedImage, Image, Stretch, ComboBox, ContentControl, ContentDialogResult, CornerRadius, ElementRef, Grid,
-    GridChildExt, GridLength, HorizontalAlignment, HyperlinkButton, IntoPayloadCallback,
-    KeyAccelerator, KeyAccelerators, LayoutControl, Orientation, PasswordBox, PasswordRevealMode,
-    ProgressRing, ScrollBarVisibility, ScrollViewer, StackPanel, TextBox, TextWrapping, Thickness,
-    ToggleSwitch, TooltipExt, VerticalAlignment, View, ViewContext,
+    ChildrenControl, Color, ComboBox, ContentControl, ContentDialogResult, CornerRadius,
+    ElementRef, EncodedImage, Grid, GridChildExt, GridLength, HorizontalAlignment, HyperlinkButton,
+    Image, IntoPayloadCallback, KeyAccelerator, KeyAccelerators, LayoutControl, Orientation,
+    PasswordBox, PasswordRevealMode, ProgressRing, ScrollBarVisibility, ScrollViewer, StackPanel,
+    Stretch, TextBox, TextWrapping, Thickness, ToggleSwitch, TooltipExt, VerticalAlignment, View,
+    ViewContext,
 };
 
 use crate::ui::passwords::{
@@ -683,7 +684,9 @@ fn hello_unlock_action(
         .spacing(tokens::SPACE_1)
         .vertical_alignment(VerticalAlignment::Center)
         .children((
-            typography::action(palette, "Use Windows Hello").font_size(18.0).foreground(palette.accent),
+            typography::action(palette, "Use Windows Hello")
+                .font_size(18.0)
+                .foreground(palette.accent),
             typography::secondary(palette, "Your device’s sign-in method"),
         ));
     HyperlinkButton::new()
@@ -812,7 +815,8 @@ pub fn lock_view(
             } else {
                 Image::new()
                     .source_data(EncodedImage::from_static(include_bytes!(concat!(
-                        env!("CARGO_MANIFEST_DIR"), "/../../assets/unlock-lock.png"
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../assets/unlock-lock.png"
                     ))))
                     .stretch(Some(Stretch::Uniform))
                     .width(40.0)
@@ -911,7 +915,9 @@ pub fn lock_view(
         .vertical_alignment(VerticalAlignment::Center)
         .background(if palette.theme == ThemePreference::Dark {
             Color::argb(235, 44, 48, 57)
-        } else { palette.porcelain })
+        } else {
+            palette.porcelain
+        })
         .border_brush(palette.border)
         .border_thickness(Thickness::uniform(tokens::BORDER_WIDTH))
         .corner_radius(CornerRadius::uniform(28.0))
@@ -919,9 +925,13 @@ pub fn lock_view(
         .content(
             motion_stack(motion, tokens::SPACE_5).keyed_children(children.into_iter().enumerate()),
         );
-    let background: View = if palette.theme == ThemePreference::Dark && !palette.is_contrast_safe() {
+    let background: View = if palette.theme == ThemePreference::Dark && !palette.is_contrast_safe()
+    {
         Image::new()
-            .source_data(EncodedImage::from_static(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/unlock-background.png"))))
+            .source_data(EncodedImage::from_static(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/unlock-background.png"
+            ))))
             .stretch(Some(Stretch::Fill))
             .on_failed(|| {})
             .into()

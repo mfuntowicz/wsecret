@@ -975,10 +975,12 @@ mod tests {
         assert_eq!(index.entries[&7].container, code_node.parent);
         assert_eq!(code_node.parent, password_node.parent);
         assert_eq!(index.entries[&7].context, "GitHub");
-        assert!(!hierarchy
-            .nodes
-            .iter()
-            .any(|node| node.vault == VaultKey::Named("totp32".to_string())));
+        assert!(
+            !hierarchy
+                .nodes
+                .iter()
+                .any(|node| node.vault == VaultKey::Named("totp32".to_string()))
+        );
     }
 
     #[test]

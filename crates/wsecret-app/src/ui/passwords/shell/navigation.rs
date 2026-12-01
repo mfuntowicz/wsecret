@@ -1,8 +1,9 @@
 //! Navigation chrome. Counts are root-derived; this module never queries a store.
 
 use windows_reactor::{
-    AutomationExt, Border, ComboBox, HorizontalAlignment, ChildrenControl, ContentControl, Grid, GridChildExt, GridLength, LayoutControl,
-    ScrollBarVisibility, ScrollViewer, StackPanel, Thickness, VerticalAlignment, View, ViewContext,
+    AutomationExt, Border, ChildrenControl, ComboBox, ContentControl, Grid, GridChildExt,
+    GridLength, HorizontalAlignment, LayoutControl, ScrollBarVisibility, ScrollViewer, StackPanel,
+    Thickness, VerticalAlignment, View, ViewContext,
 };
 
 use crate::ui::passwords::{
@@ -143,7 +144,10 @@ fn vault_choice_row(
     } else {
         None
     };
-    let label = compact_label.as_deref().unwrap_or(&choice.label).replace('_', " ");
+    let label = compact_label
+        .as_deref()
+        .unwrap_or(&choice.label)
+        .replace('_', " ");
     action_row(
         palette,
         glyphs::VAULT,
@@ -180,10 +184,20 @@ pub(crate) fn navigation(
     if let Some(label) = section_label(palette, "Vaults", compact) {
         rows.push(("vaults-label".to_string(), label));
     }
-    let keys: Vec<_> = vault_choices.iter().map(|choice| choice.key.clone()).collect();
-    let selected = keys.iter().position(|key| key.as_ref() == shared.active_vault.as_ref());
+    let keys: Vec<_> = vault_choices
+        .iter()
+        .map(|choice| choice.key.clone())
+        .collect();
+    let selected = keys
+        .iter()
+        .position(|key| key.as_ref() == shared.active_vault.as_ref());
     let selector = ComboBox::new()
-        .items_source(vault_choices.iter().map(|choice| choice.label.replace('_', " ")).collect::<Vec<_>>())
+        .items_source(
+            vault_choices
+                .iter()
+                .map(|choice| choice.label.replace('_', " "))
+                .collect::<Vec<_>>(),
+        )
         .selected_index(selected)
         .height(tokens::CONTROL_HEIGHT)
         .horizontal_alignment(HorizontalAlignment::Stretch)

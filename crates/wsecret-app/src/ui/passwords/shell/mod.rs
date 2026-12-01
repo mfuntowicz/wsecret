@@ -7,8 +7,8 @@
 //! 1. Construct [`ShellState::new`] from `PrototypeOptions::{width, height}`.
 //! 2. Pass every [`Msg`] through [`reduce`] with the root-owned `SharedState`.
 //! 3. After vault selection, also dispatch [`Msg::OpenSelectedDetail`].
-//! 4. Handle [`Effect::Lock`] by closing dialogs/resetting sensitive supporting
-//!    state, and [`Effect::OpenDialog`] through the root dialog service.
+//! 4. Handle [`state::Effect::Lock`] by closing dialogs/resetting sensitive supporting
+//!    state, and [`state::Effect::OpenDialog`] through the root dialog service.
 //! 5. Call [`view`] with freshly derived [`NavigationCounts`] and injected
 //!    [`ShellContent`]. This function owns the only window title/visuals/size
 //!    declarations and the only window-size observation for the component.
@@ -21,21 +21,19 @@ mod state;
 mod title_bar;
 
 pub use navigation::NavigationCounts;
-pub use state::{
-    CompactPane, Effect, LayoutMode, Msg, ShellState, VisualPreferences, WINDOW_TITLE,
-};
+pub use state::{CompactPane, LayoutMode, Msg, ShellState, VisualPreferences, WINDOW_TITLE};
 
 use windows_reactor::{
     Border, Button, ChildrenControl, Color, ContentControl, ElementRef, Grid, GridChildExt,
     GridLength, HorizontalAlignment, KeyedView, LayoutControl, ListBox, ListBoxSlot,
     ScrollBarVisibility, ScrollViewer, SlotsControl, Thickness, VerticalAlignment, View,
-    ViewContext,
+    ViewContext, WindowConstraints, WindowTheme, WindowVisuals,
 };
 
 use crate::ui::passwords::{
     app::{Msg as RootMsg, PasswordsApp},
     contracts::{AppPage, SharedState},
-    design::{controls, tokens, Motion, Palette},
+    design::{controls, tokens, Motion, Palette, ThemePreference},
     hierarchy::VaultChoice,
 };
 
@@ -198,7 +196,8 @@ fn unlocked_workspace(
     }
 
     if shared.filter == crate::ui::passwords::contracts::VaultFilter::Codes {
-        return Grid::new().columns([GridLength::Star(20.0), GridLength::Star(80.0)])
+        return Grid::new()
+            .columns([GridLength::Star(20.0), GridLength::Star(80.0)])
             .children((placed(0, navigation), placed(1, vault_list)));
     }
     match state.layout() {
@@ -300,6 +299,49 @@ pub fn view(
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
             .keyed_children(children),
+    )
+}
+
+/// Compact quick-search host. The root keys and native TitleBar element match
+/// [`view`] exactly; switching modes never clears and recreates WinUI's custom
+/// title bar (a pinned-runtime operation that fails while the window is active).
+pub fn quick_view(
+    state: &ShellState,
+    content: View,
+    context: &mut ViewContext<PasswordsApp>,
+) -> View {
+    let material = state.preferences().material;
+    let theme = if material == crate::ui::passwords::design::MaterialPreference::ContrastSafe {
+        ThemePreference::Light
+    } else {
+        ThemePreference::Dark
+    };
+    let palette = Palette::for_theme(material, theme);
+    context.window_title(WINDOW_TITLE);
+    context.window_visuals(
+        WindowVisuals::new()
+            .backdrop(palette.window_backdrop())
+            .constraints(WindowConstraints {
+                min_width: Some(680.0),
+                min_height: Some(560.0),
+                max_width: None,
+                max_height: None,
+            })
+            .theme(if palette.theme == ThemePreference::Dark {
+                WindowTheme::Dark
+            } else {
+                WindowTheme::Light
+            }),
+    );
+    context.on_window_size(context.callback(|size| RootMsg::Shell(Msg::WindowSizeChanged(size))));
+    let title = title_bar::quick_title_bar(&palette, context);
+    Border::new().content(
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR])
+            .keyed_children([
+                KeyedView::new("title-bar", Border::new().grid_row(0).content(title)),
+                KeyedView::new("body", Border::new().grid_row(1).content(content)),
+            ]),
     )
 }
 

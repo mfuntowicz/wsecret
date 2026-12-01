@@ -969,7 +969,11 @@ fn password_field_impl(
     let is_unlock = accelerators.is_some();
     let input = PasswordBox::new()
         .margin(Thickness::uniform(0.0))
-        .height(if is_unlock { 56.0 } else { tokens::CONTROL_HEIGHT })
+        .height(if is_unlock {
+            56.0
+        } else {
+            tokens::CONTROL_HEIGHT
+        })
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .password(value)
         .placeholder_text(placeholder)

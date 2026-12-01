@@ -1,38 +1,31 @@
 //! The command line surface of the UI process.
 //!
-//! Only three things are configurable: which store to open, whether to run the
-//! headless smoke path, and (smoke only) the throwaway passphrase. Everything else
-//! is either the environment (`SECRET_STORE`) or a default. The SSH agent endpoint
-//! is **not** configurable here: it is always the machine-wide OpenSSH pipe
-//! (SECURITY-R4 R4-01 — an environment variable cannot express consent to hand a
-//! private key to a pipe; the CLI's per-invocation `--agent` flag is the only
-//! override in the product, and it lives in the CLI).
+//! The interactive app opens a real store or a fictional palette demo.
+//! The headless smoke path alone accepts a throwaway passphrase.
+//! The SSH agent endpoint is always the machine-wide OpenSSH pipe: an
+//! environment variable cannot express consent to hand a private key to a pipe.
 
 use std::path::PathBuf;
 
 use wsecret_core::Zeroizing;
 
-use crate::ui::PrototypeOptions;
+use crate::ui::{DemoState, PrototypeOptions};
 
 /// Printed by `--help` and on a usage error.
 pub const USAGE: &str = "\
 wsecret-app — WinUI 3 front end for the wsecret store
 
 Usage:
-  wsecret-app [--store <path>] [--prototype]
-             [--size <width>x<height>] [--state <state>] [--hold-ms <ms>]
+  wsecret-app [--store <path>]
+  wsecret-app --prototype [--hold-ms <ms>]
 
-By default, the app opens the production vault and asks for its passphrase.
-Use --prototype for the isolated fictional in-memory demo. Prototype options
-cannot be combined with a real store or --smoke.
+By default, the app asks for the vault passphrase and opens a read-only search
+palette. Use --prototype to open the palette with fictional entries instead.
 
 Options:
   --store <path>       Open the production store UI at this path (otherwise:
                        $SECRET_STORE, else %USERPROFILE%\\.secret)
-  --prototype          Explicitly select the fictional prototype instead of
-                       unlocking the real wsecret store
-  --size <size>        Prototype client size in DIPs (default: 1440x900)
-  --state <state>      Prototype state: initial, detail, editor, or locked
+  --prototype          Use fictional entries instead of unlocking a real store
   --hold-ms <ms>       Close the prototype automatically after this delay
   --smoke              Headless check: open the window, run the list query,
                        print SMOKE lines and exit 0 after ~2 s. Only ever point
@@ -64,7 +57,7 @@ pub struct Options {
     pub smoke: bool,
     /// Passphrase for the smoke path (already resolved to the default).
     pub passphrase: Zeroizing<Vec<u8>>,
-    /// Full-window Passwords configuration; `demo` selects fictional fixtures.
+    /// Interactive Passwords palette configuration; `demo` selects fictional fixtures.
     /// `None` is reserved for legacy smoke automation of the old tray shell.
     pub prototype: Option<PrototypeOptions>,
 }
@@ -87,8 +80,8 @@ impl Options {
         let mut store: Option<PathBuf> = None;
         let mut smoke = false;
         let mut passphrase: Option<Zeroizing<Vec<u8>>> = None;
-        let mut prototype = PrototypeOptions::default();
-        let mut prototype_options = false;
+        let mut demo = false;
+        let mut hold_ms = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -122,46 +115,21 @@ impl Options {
                     index += 1;
                 }
                 "--prototype" => {
-                    prototype_options = true;
-                }
-                "--size" => {
-                    prototype_options = true;
-                    prototype.screen_relative = false;
-                    let value = args
-                        .get(index + 1)
-                        .ok_or_else(|| "--size needs WIDTHxHEIGHT".to_string())?;
-                    let (width, height) = value
-                        .split_once(['x', 'X'])
-                        .ok_or_else(|| "--size needs WIDTHxHEIGHT".to_string())?;
-                    prototype.width = width.parse().map_err(|_| "invalid window width")?;
-                    prototype.height = height.parse().map_err(|_| "invalid window height")?;
-                    if prototype.width < 720.0 || prototype.height < 640.0 {
-                        return Err("minimum window size is 720x640 DIPs".to_string());
+                    if demo {
+                        return Err("--prototype given twice".to_string());
                     }
-                    index += 1;
-                }
-                "--state" => {
-                    prototype_options = true;
-                    prototype.demo_state = match args.get(index + 1).map(String::as_str) {
-                        Some("initial") => crate::ui::DemoState::Initial,
-                        Some("detail") => crate::ui::DemoState::Detail,
-                        Some("editor") => crate::ui::DemoState::Editor,
-                        Some("locked") => crate::ui::DemoState::Locked,
-                        _ => {
-                            return Err(
-                                "--state must be initial, detail, editor, or locked".to_string()
-                            )
-                        }
-                    };
-                    index += 1;
+                    demo = true;
                 }
                 "--hold-ms" => {
-                    prototype_options = true;
-                    prototype.hold_ms = args
+                    if hold_ms.is_some() {
+                        return Err("--hold-ms given twice".to_string());
+                    }
+                    let value = args
                         .get(index + 1)
                         .ok_or_else(|| "--hold-ms needs milliseconds".to_string())?
                         .parse()
                         .map_err(|_| "invalid --hold-ms value")?;
+                    hold_ms = Some(value);
                     index += 1;
                 }
                 other => return Err(format!("unknown argument {other:?}")),
@@ -173,27 +141,31 @@ impl Options {
             (true, Some(value)) => value,
             (true, None) => Zeroizing::new(SMOKE_PASSPHRASE.as_bytes().to_vec()),
             (false, Some(_)) => {
-                return Err("--passphrase is only accepted together with --smoke".to_string())
+                return Err("--passphrase is only accepted together with --smoke".to_string());
             }
             (false, None) => Zeroizing::new(Vec::new()),
         };
 
-        if smoke && prototype_options {
-            return Err("--prototype options cannot be used with --smoke".to_string());
+        if hold_ms.is_some() && !demo {
+            return Err("--hold-ms requires --prototype".to_string());
         }
-        if store.is_some() && prototype_options {
-            return Err("--prototype options cannot be used with --store".to_string());
+        if demo && (smoke || store.is_some()) {
+            return Err("--prototype cannot be used with --store or --smoke".to_string());
         }
 
-        prototype.demo = prototype_options && !smoke && store.is_none();
-        prototype.store_path = store.clone();
+        let prototype = (!smoke).then(|| {
+            let state = if demo {
+                DemoState::Palette
+            } else {
+                DemoState::Passphrase
+            };
+            PrototypeOptions::new(state, store.clone(), hold_ms.unwrap_or_default())
+        });
         Ok(Parsed::Run(Options {
             store,
             smoke,
             passphrase,
-            // Only legacy smoke automation enters the old tray shell. Every
-            // interactive launch uses the full-window Passwords component.
-            prototype: (!smoke).then_some(prototype),
+            prototype,
         }))
     }
 }
@@ -268,7 +240,7 @@ mod tests {
         };
         let passwords = options
             .prototype
-            .expect("full-window Passwords is the default");
+            .expect("interactive Passwords is the default");
         assert!(!passwords.demo);
         assert!(passwords.store_path.is_none());
     }
@@ -279,12 +251,8 @@ mod tests {
             panic!("expected Run");
         };
         let prototype = options.prototype.unwrap();
-        assert_eq!(prototype.width, 1440.0);
-        assert_eq!(prototype.height, 900.0);
-        assert_eq!(prototype.demo_state, crate::ui::DemoState::Initial);
         assert!(prototype.demo);
         assert!(prototype.store_path.is_none());
-        assert!(prototype.screen_relative);
     }
 
     #[test]
@@ -294,35 +262,32 @@ mod tests {
         };
         let passwords = options
             .prototype
-            .expect("real store uses full-window Passwords");
+            .expect("real store uses the interactive Passwords palette");
         assert!(!passwords.demo);
         assert_eq!(passwords.store_path, Some(PathBuf::from("fixture")));
     }
 
     #[test]
-    fn prototype_capture_options_are_parsed() {
-        let Parsed::Run(options) = parse(&[
-            "--size",
-            "900x720",
-            "--state",
-            "detail",
-            "--hold-ms",
-            "2500",
-        ])
-        .unwrap() else {
+    fn prototype_close_delay_is_parsed() {
+        let Parsed::Run(options) = parse(&["--prototype", "--hold-ms", "2500"]).unwrap() else {
             panic!("expected Run");
         };
         let prototype = options.prototype.unwrap();
-        assert_eq!(prototype.width, 900.0);
-        assert_eq!(prototype.height, 720.0);
-        assert_eq!(prototype.demo_state, crate::ui::DemoState::Detail);
         assert_eq!(prototype.hold_ms, 2500);
-        assert!(!prototype.screen_relative);
+        assert!(prototype.demo);
     }
 
     #[test]
     fn prototype_options_cannot_mix_with_a_real_store() {
         assert!(parse(&["--store", "fixture", "--prototype"]).is_err());
-        assert!(parse(&["--smoke", "--state", "editor"]).is_err());
+        assert!(parse(&["--smoke", "--prototype"]).is_err());
+        assert!(parse(&["--hold-ms", "2500"]).is_err());
+    }
+
+    #[test]
+    fn obsolete_workspace_launch_overrides_are_rejected() {
+        assert!(parse(&["--prototype", "--state", "detail"]).is_err());
+        assert!(parse(&["--prototype", "--state", "editor"]).is_err());
+        assert!(parse(&["--prototype", "--size", "900x720"]).is_err());
     }
 }
