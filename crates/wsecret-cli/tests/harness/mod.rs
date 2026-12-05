@@ -34,7 +34,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -751,6 +753,8 @@ pub struct Run {
 pub enum ChildStdout<'a> {
     /// Redirected to this file: exact bytes (the `WriteFile` path).
     CaptureFile(&'a Path),
+    /// Redirected to a real anonymous pipe and drained byte-exactly.
+    CapturePipe,
     /// The hidden console screen buffer: terminal rendering.
     Console,
 }
@@ -770,10 +774,13 @@ pub fn run_wsecret(
 
 /// [`run_wsecret`] with one typed line per console prompt.
 ///
-/// Two shapes (probe-verified on this host, see `fixtures/MANIFEST.md`):
+/// Three child-output shapes (console shapes probe-verified on this host; see
+/// `fixtures/MANIFEST.md`):
 ///
-/// - [`ChildStdout::CaptureFile`]: exact redirected I/O — stdin/stdout/stderr
-///   are explicit handles on the child's inherit list.
+/// - [`ChildStdout::CaptureFile`]: exact redirected file I/O — stdin/stdout/
+///   stderr are explicit handles on the child's inherit list.
+/// - [`ChildStdout::CapturePipe`]: the same explicit-handle shape, with
+///   stdout drained concurrently from a real anonymous pipe.
 /// - [`ChildStdout::Console`]: the REAL console-child shape — the child
 ///   attaches to our console and receives `CONIN$`/`CONOUT$` through the
 ///   standard-handle mechanism (`SetStdHandle`, probe-verified).
@@ -818,6 +825,7 @@ pub fn run_wsecret_lines_env(
     }
     let env_block = env_block(&env);
 
+    let mut pipe_reader = None;
     let (process, handles) = match stdout {
         ChildStdout::Console => {
             assert!(
@@ -838,6 +846,39 @@ pub fn run_wsecret_lines_env(
                 windows_sys::Win32::Foundation::CloseHandle(conin);
             }
             (process, Vec::new())
+        }
+        ChildStdout::CapturePipe => {
+            use windows_sys::Win32::System::Pipes::CreatePipe;
+
+            let err_path =
+                std::env::temp_dir().join(format!("wsecret-xcheck-err-{}.bin", std::process::id()));
+            let _ = fs::remove_file(&err_path);
+            let mut read: HANDLE = std::ptr::null_mut();
+            let mut write: HANDLE = std::ptr::null_mut();
+            // SAFETY: out-parameters receive a fresh anonymous pipe pair.
+            unsafe {
+                if CreatePipe(&mut read, &mut write, std::ptr::null(), 0) == 0 {
+                    panic!("CreatePipe(stdout) failed: {}", last_error());
+                }
+            }
+            let stdout_handle = dup_inheritable(write);
+            // SAFETY: the inheritable duplicate is now the only write handle
+            // needed by the child; the original stays out of the parent.
+            unsafe { CloseHandle(write) };
+            let stderr_handle = open_file(&err_path, true);
+            let stdin_handle = make_stdin(stdin.unwrap_or(&[]));
+            let inherit = vec![stdin_handle, stdout_handle, stderr_handle];
+            let process = create_process(&wsecret_exe(), args, &env_block, inherit.clone());
+            let read_value = read as usize;
+            pipe_reader = Some(std::thread::spawn(move || {
+                let read = read_value as HANDLE;
+                // SAFETY: ownership of the non-inheritable read handle moves
+                // into this File, which closes it after EOF or read failure.
+                let mut file = unsafe { fs::File::from_raw_handle(read) };
+                let mut captured = Vec::new();
+                file.read_to_end(&mut captured).map(|_| captured)
+            }));
+            (process, inherit)
         }
         ChildStdout::CaptureFile(path) => {
             let err_path =
@@ -866,9 +907,12 @@ pub fn run_wsecret_lines_env(
     // SAFETY: live process handle.
     let wait = unsafe { WaitForSingleObject(process, 60_000) };
     if wait != WAIT_OBJECT_0 {
-        // SAFETY: live process handle.
-        unsafe { TerminateProcess(process, 99) };
-        panic!("wsecret {args:?} did not exit within 60 s");
+        // SAFETY: live process handle. Close every parent-side writer below
+        // before joining a pipe reader, including on this failure path.
+        unsafe {
+            TerminateProcess(process, 99);
+            WaitForSingleObject(process, 5_000);
+        }
     }
     let mut code = 0u32;
     // SAFETY: live process handle.
@@ -890,9 +934,25 @@ pub fn run_wsecret_lines_env(
             let _ = fs::remove_file(&err_path);
             (out, err)
         }
+        ChildStdout::CapturePipe => {
+            let err_path =
+                std::env::temp_dir().join(format!("wsecret-xcheck-err-{}.bin", std::process::id()));
+            let out = pipe_reader
+                .take()
+                .expect("pipe reader")
+                .join()
+                .expect("pipe reader panicked")
+                .expect("read captured stdout pipe");
+            let err = fs::read(&err_path).unwrap_or_default();
+            let _ = fs::remove_file(&err_path);
+            (out, err)
+        }
         // Console output lives on the screen buffer; read it back from there.
         ChildStdout::Console => (Vec::new(), Vec::new()),
     };
+    if wait != WAIT_OBJECT_0 {
+        panic!("wsecret {args:?} did not exit within 60 s");
+    }
     Run {
         code,
         stdout,

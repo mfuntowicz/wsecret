@@ -27,9 +27,16 @@
 
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::WriteFile;
-use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, WriteFile,
+};
+use windows_sys::Win32::System::Console::{
+    GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use wsecret_core::error::Error;
 use wsecret_core::session::SecretBytes;
 use wsecret_core::totp::totp_for;
@@ -240,6 +247,77 @@ fn render_value_at<'a>(
         body: Body::Raw(value),
         newline: is_console,
     })
+}
+
+/// An explicitly duplicated stdout handle admitted for unencrypted seed
+/// export. Validation and every subsequent private-key write use this SAME
+/// handle; the original process stdout is never consulted by the exporter.
+pub struct PrivateStdout {
+    handle: HANDLE,
+}
+
+impl Drop for PrivateStdout {
+    fn drop(&mut self) {
+        // SAFETY: this object exclusively owns the duplicated handle.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+impl std::io::Write for PrivateStdout {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        write_handle(self.handle, bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Duplicate and validate stdout BEFORE any store open or passphrase prompt.
+/// Only nonterminal disk files and pipes are eligible. Console,
+/// pseudoterminal, invalid, unknown, and character-device handles fail
+/// closed with zero private-key bytes emitted.
+pub fn duplicate_private_stdout() -> std::io::Result<PrivateStdout> {
+    // SAFETY: `GetStdHandle` is a plain query with a constant argument.
+    let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::other("stdout handle is not available"));
+    }
+    let process = unsafe { GetCurrentProcess() };
+    let mut duplicate = std::ptr::null_mut();
+    // SAFETY: both process handles are the current-process pseudo-handle;
+    // `stdout` remains open during duplication and `duplicate` is a valid
+    // out-pointer. The new handle is non-inheritable by default.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            process,
+            stdout,
+            process,
+            &mut duplicate,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if duplicated == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let output = PrivateStdout { handle: duplicate };
+    let mut mode = 0u32;
+    // SAFETY: `duplicate` is live and `mode` is a valid out-pointer.
+    if unsafe { GetConsoleMode(duplicate, &mut mode) } != 0 {
+        return Err(std::io::Error::other(
+            "stdout is a console or pseudoterminal",
+        ));
+    }
+    // SAFETY: `duplicate` is a live handle; no memory pointers are involved.
+    match unsafe { GetFileType(duplicate) } {
+        FILE_TYPE_DISK | FILE_TYPE_PIPE => Ok(output),
+        _ => Err(std::io::Error::other(
+            "stdout is not a nonterminal disk file or pipe",
+        )),
+    }
 }
 
 /// Writes `bytes` to stdout as raw bytes: no CRT text mode, no CRLF

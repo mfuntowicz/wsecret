@@ -12,6 +12,8 @@ pub mod format;
 pub mod pass;
 pub mod quick;
 pub mod session;
+#[cfg(feature = "ssh-seed")]
+pub mod ssh_seed;
 pub mod store;
 pub mod totp;
 pub mod windows;
@@ -21,6 +23,8 @@ pub use error::{
 };
 pub use format::Header;
 pub use session::{SecretBytes, Session};
+#[cfg(feature = "ssh-seed")]
+pub use ssh_seed::{Algorithm, SeedIdentity, generate_seed, public_key, with_private_key};
 pub use store::{
     CasFailure, CasMismatch, Limits, ScanMeta, ScanOutcome, SlotMeta, SlotRecord, Store,
     OPS_LIMIT_MAX, STORE_BYTES_MAX,

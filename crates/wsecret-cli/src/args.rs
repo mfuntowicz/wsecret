@@ -50,11 +50,13 @@
 //!   reports the same, because an unmatched word breaks the walk before any
 //!   later `help` is examined). `ssh agent` is the `ssh` group's subcommand
 //!   and is unaffected.
-//! - The `ssh` group (`ssh keygen` / `ssh agent`) is a wsecret addition.
+/// - The `ssh` group (`ssh keygen` / `ssh agent` / `ssh seed`) is a wsecret
+///   addition. The seed agent has its own native, per-invocation transport.
 
 use std::io::Write;
 
 use wsecret_core::format::{OPS_LIMIT_DEFAULT, OPS_LIMIT_MIN};
+use wsecret_core::ssh_seed::Algorithm;
 
 /// Success: a command ran to completion, or the bare-invocation table.
 pub const EXIT_OK: u32 = 0;
@@ -84,13 +86,24 @@ pub const COMMANDS: [(&str, &str); 11] = [
     ("renew", "Regenerate an existing secret"),
     ("update", "Update an existing secret"),
     ("pass", "Print a deterministic secret"),
-    ("ssh", "Generate and use Ed25519 SSH keys without key files"),
+    ("ssh", "Generate and use SSH keys and deterministic seed identities"),
     ("version", "Show version"),
 ];
 
 /// The `init` inner table row (`secret.c:618`).
 const OPSLIMIT_NAME: &str = "opslimit";
 const OPSLIMIT_HELP: &str = "Number of iterations to perform";
+
+/// Options shared by seed read/export operations and the native seed agent.
+/// Names remain ordered, borrowed raw bytes; the vault
+/// key is never a derivation name or default comment.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SshSeedOptions<'a> {
+    pub key: &'a [u8],
+    pub algorithm: Algorithm,
+    pub names: Vec<&'a [u8]>,
+    pub comment: &'a [u8],
+}
 
 /// A dispatched command with its argument words as raw bytes.
 ///
@@ -129,6 +142,14 @@ pub enum Command<'a> {
     /// `ssh agent KEY [CMD [ARG…]]` — add the key to Windows ssh-agent,
     /// launch the trusted child, and remove the identity on clean exit.
     SshAgent { key: &'a [u8], cmd: &'a [&'a [u8]] },
+    /// `ssh seed new KEY` — create exactly one 32-byte master seed.
+    SshSeedNew { key: &'a [u8] },
+    /// `ssh seed public KEY [ALGORITHM] [--name NAME]… [-C COMMENT]`.
+    SshSeedPublic(SshSeedOptions<'a>),
+    /// Explicitly redirected unencrypted private-key export.
+    SshSeedPrivate(SshSeedOptions<'a>),
+    /// `ssh seed agent KEY [ALGORITHM] [--name NAME]… [-- COMMAND [ARG…]]`.
+    SshSeedAgent(SshSeedOptions<'a>),
     /// `version`.
     Version,
 }
@@ -496,7 +517,7 @@ fn command_help(command: &'static str, argc: usize) -> HelpBranch {
         },
         "ssh" => HelpBranch {
             command,
-            usage: "Usage: ssh keygen KEY | ssh agent KEY [CMD [ARG...]]\n",
+            usage: "Usage: ssh keygen KEY | ssh agent KEY [CMD [ARG...]] | ssh seed new KEY | ssh seed {public|private} KEY [ALGORITHM] [--name NAME]... [-C COMMENT] | ssh seed agent KEY [ALGORITHM] [--name NAME]... [-- COMMAND [ARG...]]\n",
             action: if argc == 3 {
                 NamesAction::Completion
             } else {
@@ -512,6 +533,134 @@ fn unknown_word(word: &[u8]) -> Outcome<'static> {
     msg.extend_from_slice(word);
     msg.extend_from_slice(b" is unknown");
     Outcome::Error(msg)
+}
+
+fn seed_option_error(option: &[u8], detail: &[u8]) -> Outcome<'static> {
+    let mut msg = b"Option ".to_vec();
+    msg.extend_from_slice(option);
+    msg.push(b' ');
+    msg.extend_from_slice(detail);
+    Outcome::Error(msg)
+}
+
+fn seed_algorithm(word: &[u8]) -> Option<Algorithm> {
+    Algorithm::ALL
+        .into_iter()
+        .find(|algorithm| algorithm.selector().as_bytes() == word)
+}
+
+/// Parse the wsecret-owned seed subtree separately from the legacy argz
+/// guards. In particular, `help` is literal as a `--name` or `-C` value.
+fn parse_seed<'a>(rest: &'a [&'a [u8]]) -> Outcome<'a> {
+    let argc = rest.len() + 1;
+    if rest.len() == 1 {
+        return Outcome::Help(command_help("ssh", argc));
+    }
+    let operation = rest[1];
+    if operation == b"new" {
+        if rest[2..].iter().any(|word| *word == b"help") || rest.len() != 3 {
+            return Outcome::Help(command_help("ssh", argc));
+        }
+        return Outcome::Command(Command::SshSeedNew { key: rest[2] });
+    }
+    let is_agent = operation == b"agent";
+    if operation != b"public" && operation != b"private" && !is_agent {
+        return unknown_word(operation);
+    }
+    // Only the agent has a literal child tail. The delimiter itself is never
+    // dispatched as an option or child argument; an explicit command must
+    // contain at least one original OsString after it (an empty string is a
+    // valid argument, but not a useful executable and is rejected by the
+    // trusted resolver before prompting).
+    let (operation_rest, child) = if is_agent {
+        rest.iter().position(|word| *word == b"--").map_or((rest, &[][..]), |index| {
+            (&rest[..index], &rest[index + 1..])
+        })
+    } else {
+        (rest, &[][..])
+    };
+    if is_agent && operation_rest.len() != rest.len() && child.is_empty() {
+        return seed_option_error(b"--", b"requires a command");
+    }
+    if operation_rest.len() < 3
+        || operation_rest[2] == b"help"
+        || operation_rest[2] == b"--name"
+        || operation_rest[2] == b"-C"
+        || operation_rest[2] == b"--"
+    {
+        return Outcome::Help(command_help("ssh", argc));
+    }
+
+    let key = operation_rest[2];
+    let mut algorithm = Algorithm::default();
+    let mut names = Vec::new();
+    let mut comment = None;
+    let mut index = 3;
+    if index < operation_rest.len() && !operation_rest[index].starts_with(b"-") {
+        if operation_rest[index] == b"help" {
+            return Outcome::Help(command_help("ssh", argc));
+        }
+        let Some(selected) = seed_algorithm(operation_rest[index]) else {
+            return unknown_word(operation_rest[index]);
+        };
+        algorithm = selected;
+        index += 1;
+    }
+
+    while index < operation_rest.len() {
+        match operation_rest[index] {
+            b"help" => return Outcome::Help(command_help("ssh", argc)),
+            b"--name" => {
+                let Some(name) = operation_rest.get(index + 1).copied() else {
+                    return seed_option_error(b"--name", b"requires a value");
+                };
+                if name.is_empty() {
+                    return seed_option_error(b"--name", b"requires a nonempty value");
+                }
+                if name.contains(&0) {
+                    return seed_option_error(b"--name", b"value contains a NUL byte");
+                }
+                if name.starts_with(b"-") {
+                    return seed_option_error(b"--name", b"value must not start with '-'");
+                }
+                if seed_algorithm(name).is_some() {
+                    return seed_option_error(b"--name", b"value is a reserved algorithm selector");
+                }
+                names.push(name);
+                index += 2;
+            }
+            b"-C" if is_agent => {
+                return seed_option_error(b"-C", b"is not valid for seed agent");
+            }
+            b"-C" => {
+                if comment.is_some() {
+                    return seed_option_error(b"-C", b"is already set");
+                }
+                let Some(value) = operation_rest.get(index + 1).copied() else {
+                    return seed_option_error(b"-C", b"requires a value");
+                };
+                if value.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n')) {
+                    return seed_option_error(b"-C", b"value contains CR, LF, or NUL");
+                }
+                comment = Some(value);
+                index += 2;
+            }
+            word => return unknown_word(word),
+        }
+    }
+
+    let options = SshSeedOptions {
+        key,
+        algorithm,
+        names,
+        comment: comment.unwrap_or_default(),
+    };
+    Outcome::Command(match operation {
+        b"public" => Command::SshSeedPublic(options),
+        b"private" => Command::SshSeedPrivate(options),
+        b"agent" => Command::SshSeedAgent(options),
+        _ => unreachable!("seed operation was validated"),
+    })
 }
 
 /// Build the `Command` for a matched table entry whose operands passed the
@@ -607,6 +756,10 @@ pub fn parse<'a>(argv: &'a [&'a [u8]]) -> Outcome<'a> {
                     continue;
                 }
             }
+        }
+
+        if name == "ssh" && rest.first().is_some_and(|word| *word == b"seed") {
+            return parse_seed(rest);
         }
 
         // `argz_help(argc, argv)` scans every operand for a literal `help`.
@@ -918,6 +1071,141 @@ mod tests {
     fn ssh_requires_a_known_subcommand() {
         assert!(matches!(parse(&argv_of(&["ssh"])), Outcome::Help(_)));
         assert_eq!(err_of(&["ssh", "bogus"]), b"Option bogus is unknown");
+    }
+
+    #[test]
+    fn seed_commands_parse_default_and_explicit_options() {
+        assert_cmd(&["ssh", "seed", "new", "Work/Git/seed"], Command::SshSeedNew {
+            key: b"Work/Git/seed",
+        });
+        assert_cmd(
+            &["ssh", "seed", "public", "k"],
+            Command::SshSeedPublic(SshSeedOptions {
+                key: b"k",
+                algorithm: Algorithm::Mldsa44Ed25519,
+                names: vec![],
+                comment: b"",
+            }),
+        );
+        assert_cmd(
+            &[
+                "ssh", "seed", "private", "k", "p384", "--name", "work", "--name",
+                "2026", "-C", "display only",
+            ],
+            Command::SshSeedPrivate(SshSeedOptions {
+                key: b"k",
+                algorithm: Algorithm::P384,
+                names: vec![b"work", b"2026"],
+                comment: b"display only",
+            }),
+        );
+        for (word, algorithm) in [
+            ("mldsa44-ed25519", Algorithm::Mldsa44Ed25519),
+            ("mldsa87-p384", Algorithm::Mldsa87P384),
+            ("p384", Algorithm::P384),
+            ("rsa4096", Algorithm::Rsa4096),
+        ] {
+            assert_cmd(
+                &["ssh", "seed", "public", "k", word],
+                Command::SshSeedPublic(SshSeedOptions {
+                    key: b"k",
+                    algorithm,
+                    names: vec![],
+                    comment: b"",
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn seed_help_is_literal_in_option_values() {
+        assert_cmd(
+            &["ssh", "seed", "public", "k", "--name", "help", "-C", "help"],
+            Command::SshSeedPublic(SshSeedOptions {
+                key: b"k",
+                algorithm: Algorithm::Mldsa44Ed25519,
+                names: vec![b"help"],
+                comment: b"help",
+            }),
+        );
+        assert!(matches!(
+            parse(&argv_of(&["ssh", "seed", "public", "k", "help"])),
+            Outcome::Help(_)
+        ));
+    }
+
+    #[test]
+    fn seed_agent_preserves_literal_tail_and_rejects_bad_forms() {
+        assert_cmd(
+            &[
+                "ssh", "seed", "agent", "k", "p384", "--name", "work", "--", "child.exe",
+                "", "--keys-hex", "help", "-C", "--",
+            ],
+            Command::SshSeedAgent(SshSeedOptions {
+                key: b"k",
+                algorithm: Algorithm::P384,
+                names: vec![b"work"],
+                comment: b"",
+            }),
+        );
+        assert_cmd(
+            &["ssh", "seed", "agent", "k"],
+            Command::SshSeedAgent(SshSeedOptions {
+                key: b"k",
+                algorithm: Algorithm::Mldsa44Ed25519,
+                names: vec![],
+                comment: b"",
+            }),
+        );
+        assert_eq!(
+            err_of(&["ssh", "seed", "agent", "k", "--"]),
+            b"Option -- requires a command"
+        );
+        assert_eq!(
+            err_of(&["ssh", "seed", "agent", "k", "cmd.exe"]),
+            b"Option cmd.exe is unknown"
+        );
+        assert_eq!(
+            err_of(&["ssh", "seed", "agent", "k", "-C", "display"]),
+            b"Option -C is not valid for seed agent"
+        );
+    }
+
+    #[test]
+    fn seed_rejects_bad_algorithms_options_names_and_comments() {
+        assert_eq!(
+            err_of(&["ssh", "seed", "public", "k", "P384"]),
+            b"Option P384 is unknown"
+        );
+        assert_eq!(
+            err_of(&["ssh", "seed", "public", "k", "--name"]),
+            b"Option --name requires a value"
+        );
+        assert_eq!(
+            err_of(&["ssh", "seed", "public", "k", "-C"]),
+            b"Option -C requires a value"
+        );
+        assert_eq!(
+            err_of(&["ssh", "seed", "public", "k", "-C", "a", "-C", "b"]),
+            b"Option -C is already set"
+        );
+        for name in ["", "-work", "p384", "rsa4096"] {
+            assert!(matches!(
+                parse(&argv_of(&["ssh", "seed", "public", "k", "--name", name])),
+                Outcome::Error(_)
+            ));
+        }
+        let nul = b"a\0b";
+        let argv = [b"wsecret".as_slice(), b"ssh", b"seed", b"public", b"k", b"--name", nul];
+        assert!(matches!(parse(&argv), Outcome::Error(_)));
+        for comment in ["a\rb", "a\nb"] {
+            assert!(matches!(
+                parse(&argv_of(&["ssh", "seed", "private", "k", "-C", comment])),
+                Outcome::Error(_)
+            ));
+        }
+        let argv = [b"wsecret".as_slice(), b"ssh", b"seed", b"private", b"k", b"-C", b"a\0b"];
+        assert!(matches!(parse(&argv), Outcome::Error(_)));
     }
 
     #[test]

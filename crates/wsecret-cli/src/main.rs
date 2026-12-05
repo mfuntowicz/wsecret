@@ -15,8 +15,9 @@
 //! This file owns:
 //!
 //! 1. **Command dispatch** ([`Ctx::run`]) for `init`, `list`, `show`, `dump`,
-//!    `new`, `set`, `renew`, `update`, `pass`, `ssh keygen`, `ssh agent` and
-//!    `version`, including upstream's empty-input exit-0 policy, the
+//!    `new`, `set`, `renew`, `update`, `pass`, `ssh keygen`, `ssh agent`,
+//!    `ssh seed new/public/private/agent` and `version`, including upstream's
+//!    empty-input exit-0 policy, the
 //!    no-records confirmation gate (`s_get_secret` `pass_ok` semantics) and
 //!    the staged generate/print/commit flow for `new`/`renew` (the secret is
 //!    printed BEFORE the write — plan audit P9). Upstream's general `agent`
@@ -48,8 +49,10 @@ mod unlock;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use wsecret_cli::args::{self, Command, Dispatch, EXIT_FATAL, EXIT_OK};
+use wsecret_cli::args::{self, Command, Dispatch, EXIT_FATAL, EXIT_OK, SshSeedOptions};
+use wsecret_cli::seed_agent;
 use wsecret_core::error::{CommitFailure, CommitState, Error, FormatError, NameError};
 use wsecret_core::format::{NAME_MAX, VERSION};
 use wsecret_core::pass::{self, deterministic_pass};
@@ -197,6 +200,36 @@ fn msg_keygen_commit_unknown(key: &[u8], detail: &[u8]) -> Vec<u8> {
     [status, key, b"; ", detail].concat()
 }
 
+fn msg_seed_commit_unknown(key: &[u8], detail: &[u8]) -> Vec<u8> {
+    let status: &[u8] =
+        b"ssh seed new: commit status unknown: the seed may or may not be stored. \
+        Check ssh seed public KEY before retrying. KEY: ";
+    [status, key, b"; ", detail].concat()
+}
+
+fn msg_seed_invalid_length(key: &[u8], actual: usize) -> Vec<u8> {
+    let mut message = b"ssh seed: record ".to_vec();
+    message.extend_from_slice(key);
+    message.extend_from_slice(format!(" must contain exactly 32 bytes (found {actual})").as_bytes());
+    message
+}
+
+fn msg_seed_private_refusal(detail: &[u8]) -> Vec<u8> {
+    [
+        b"ssh seed private: stdout must be an explicitly redirected nonterminal disk file or pipe: ".as_slice(),
+        detail,
+    ]
+    .concat()
+}
+
+fn msg_seed_private_write_failed(detail: &[u8]) -> Vec<u8> {
+    [
+        b"ssh seed private: private-key write failed; any already-written bytes cannot be retracted: ".as_slice(),
+        detail,
+    ]
+    .concat()
+}
+
 /// `s_fatal("Entry too big!")`.
 fn msg_entry_too_big() -> Vec<u8> {
     b"Entry too big!".to_vec()
@@ -341,6 +374,9 @@ trait Platform {
     fn write_stdout(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// Byte-exact stderr write for `Fatal: …` lines.
     fn write_stderr(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Duplicate and validate stdout for explicit seed-private export. This
+    /// must succeed before the store is opened or a passphrase is requested.
+    fn seed_private_stdout(&mut self) -> io::Result<Box<dyn Write>>;
     /// Store-backed Ed25519 agent launch (`ssh agent KEY [CMD...]`),
     /// returning the child's exit code. `limits` is the launcher's OWN
     /// store-open policy (WS-06): it governs only the parent's open/unlock
@@ -383,6 +419,10 @@ impl Platform for RealPlatform {
         output::write_stderr(bytes)
     }
 
+    fn seed_private_stdout(&mut self) -> io::Result<Box<dyn Write>> {
+        Ok(Box::new(output::duplicate_private_stdout()?))
+    }
+
     fn ssh_agent_launch(
         &mut self,
         store_path: &Path,
@@ -416,9 +456,8 @@ struct Ctx<'a, P> {
     /// ceiling unless the leading `--allow-expensive-kdf` explicitly lifted
     /// it. Applied to every store open (commands and `ssh agent`).
     limits: Limits,
-    /// `ssh agent KEY` child command words as original `OsString`s
-    /// (byte-exact argv for `CreateProcessW`; never round-tripped through
-    /// UTF-8).
+    /// Legacy agent child words, or the preserved seed `--` tail for the
+    /// native agent, as original `OsString`s (never UTF-8 round-tripped).
     child_cmd: &'a [OsString],
 }
 
@@ -968,6 +1007,158 @@ impl<P: Platform> Ctx<'_, P> {
         }
     }
 
+    /// `ssh seed new KEY`: create exactly one raw 32-byte master seed using
+    /// the same confirmed writer/duplicate/partition/tombstone flow as
+    /// `ssh keygen`. Successful creation deliberately prints nothing.
+    fn run_ssh_seed_new(&mut self, key: &[u8]) -> Outcome {
+        let mut unlocked = match self.open_session(true, true) {
+            Ok(unlocked) => unlocked,
+            Err(outcome) => return outcome,
+        };
+        let Unlocked { store, session } = &mut unlocked;
+        let mut store = match store.lock_writers_scoped() {
+            Ok(store) => store,
+            Err(error) => return self.error(&error),
+        };
+        let (tombstone, decrypted_any) = match store.find_meta(session, key, true) {
+            Err(Error::Name(NameError::Exists)) => {
+                return Outcome::fatal(msg_secret_exists(key));
+            }
+            Err(error) => return self.error(&error),
+            Ok(ScanMeta::Found { .. }) => {
+                return Outcome::fatal(msg_secret_exists(key));
+            }
+            Ok(ScanMeta::NotFound {
+                tombstone,
+                decrypted_any,
+            }) => (tombstone, decrypted_any),
+        };
+        if !decrypted_any
+            && let Err(outcome) = self.confirm_partition(session)
+        {
+            return outcome;
+        }
+        let seed = match wsecret_core::ssh_seed::generate_seed() {
+            Ok(seed) => seed,
+            Err(error) => return self.error(&error),
+        };
+        if let Err(failure) = store.append_or_reuse(tombstone, session, key, seed.as_slice()) {
+            return self.seed_commit_failed(&failure, key);
+        }
+        Outcome::Code(EXIT_OK)
+    }
+
+    fn seed_commit_failed(&self, failure: &CommitFailure, key: &[u8]) -> Outcome {
+        let detail = failure.error.to_string().into_bytes();
+        match failure.state {
+            CommitState::Unknown | CommitState::Committed => {
+                Outcome::fatal(msg_seed_commit_unknown(key, &detail))
+            }
+            CommitState::NotCommitted => self.error(&failure.error),
+        }
+    }
+
+    /// One read-only unlock and one exact lookup. No text/TOTP
+    /// normalization, Base64 decoding, suffix match, or truncation is
+    /// involved; only an exactly 32-byte value is a seed.
+    fn load_seed(&mut self, key: &[u8]) -> Result<SecretBytes, Outcome> {
+        let mut unlocked = self.open_session(true, false)?;
+        let value = match unlocked.store.find(&unlocked.session, key, false) {
+            Err(error) => return Err(self.error(&error)),
+            Ok(ScanOutcome::NotFound { .. }) => {
+                return Err(Outcome::fatal(msg_secret_not_found(key)));
+            }
+            Ok(ScanOutcome::Found { value, .. }) => value,
+        };
+        if value.len() != 32 {
+            return Err(Outcome::fatal(msg_seed_invalid_length(key, value.len())));
+        }
+        Ok(value)
+    }
+
+    fn run_ssh_seed_public(&mut self, options: SshSeedOptions<'_>) -> Outcome {
+        let seed = match self.load_seed(options.key) {
+            Ok(seed) => seed,
+            Err(outcome) => return outcome,
+        };
+        let line = match wsecret_core::ssh_seed::public_key(
+            &seed,
+            options.algorithm,
+            &options.names,
+            options.comment,
+        ) {
+            Ok(line) => line,
+            Err(error) => return self.error(&error),
+        };
+        match self.write_stdout(&line) {
+            Ok(()) => Outcome::Code(EXIT_OK),
+            Err(outcome) => outcome,
+        }
+    }
+
+    fn run_ssh_seed_private(&mut self, options: SshSeedOptions<'_>) -> Outcome {
+        // This duplicated handle is admitted before open_session can open
+        // the store or prompt, and is the only handle used for key bytes.
+        let mut writer = match self.platform.seed_private_stdout() {
+            Ok(writer) => writer,
+            Err(error) => {
+                return Outcome::fatal(msg_seed_private_refusal(&io_detail(&error)));
+            }
+        };
+        let seed = match self.load_seed(options.key) {
+            Ok(seed) => seed,
+            Err(outcome) => return outcome,
+        };
+        let mut write_detail = None;
+        let result = wsecret_core::ssh_seed::with_private_key(
+            &seed,
+            options.algorithm,
+            &options.names,
+            options.comment,
+            |bytes| {
+                writer.write_all(bytes).map_err(|error| {
+                    write_detail = Some(io_detail(&error));
+                    Error::from(error)
+                })
+            },
+        );
+        if let Some(detail) = write_detail {
+            return Outcome::fatal(msg_seed_private_write_failed(&detail));
+        }
+        match result {
+            Ok(()) => Outcome::Code(EXIT_OK),
+            Err(error) => self.error(&error),
+        }
+    }
+
+    /// `ssh seed agent`: resolve and check the session before the sole
+    /// read-only unlock, activate exactly one identity, then drop the master
+    /// before any child is created. The store and session were already
+    /// released by `load_seed`; no legacy agent/service call is made.
+    fn run_ssh_seed_agent(&mut self, options: SshSeedOptions<'_>) -> Outcome {
+        let command = match seed_agent::prepare(self.child_cmd) {
+            Ok(command) => command,
+            Err(error) => return Outcome::fatal(error.message().into_bytes()),
+        };
+        let seed = match self.load_seed(options.key) {
+            Ok(seed) => seed,
+            Err(outcome) => return outcome,
+        };
+        let identity = match wsecret_core::ssh_seed::SeedIdentity::activate(
+            &seed,
+            options.algorithm,
+            &options.names,
+        ) {
+            Ok(identity) => Arc::new(identity),
+            Err(error) => return self.error(&error),
+        };
+        drop(seed);
+        match seed_agent::launch(command, identity) {
+            Ok(code) => Outcome::Code(code as u32),
+            Err(error) => Outcome::fatal(error.message().into_bytes()),
+        }
+    }
+
     /// `ssh agent KEY [CMD [ARG...]]`: add the stored Ed25519 key to the
     /// Windows agent, launch the trusted child, and remove it on clean exit.
     fn run_ssh_agent(&mut self, key: &[u8]) -> Outcome {
@@ -1029,6 +1220,10 @@ impl<P: Platform> Ctx<'_, P> {
             Command::Pass { keys } => self.run_pass(keys),
             Command::SshKeygen { key } => self.run_ssh_keygen(key),
             Command::SshAgent { key, .. } => self.run_ssh_agent(key),
+            Command::SshSeedNew { key } => self.run_ssh_seed_new(key),
+            Command::SshSeedPublic(options) => self.run_ssh_seed_public(options),
+            Command::SshSeedPrivate(options) => self.run_ssh_seed_private(options),
+            Command::SshSeedAgent(options) => self.run_ssh_seed_agent(options),
             Command::Version => self.run_version(),
         }
     }
@@ -1059,7 +1254,9 @@ impl<P: Platform> Dispatch for Ctx<'_, P> {
 // -----------------------------------------------------------------------
 
 /// `--keys-hex`/`--pass-hex` are wsecret additions (plan §4) and are stripped
-/// from argv before the argz-exact walk sees it.
+/// from argv before the argz-exact walk sees it. Legacy commands retain the
+/// strip-anywhere rule; the seed subtree honors them only before `ssh` and
+/// leaves every word after its literal `--` untouched.
 ///
 /// `--allow-expensive-kdf` (WS-06) is stricter: honored ONLY in the global
 /// leading position — the flag run before the command word. It is never read
@@ -1083,19 +1280,50 @@ fn strip_flags(mut raw: Vec<OsString>) -> (Vec<OsString>, Flags) {
         pass_hex: false,
         allow_expensive_kdf: false,
     };
+
+    // Identify the seed subtree without consuming misplaced flags. Legacy
+    // commands retain their strip-anywhere `--keys-hex`/`--pass-hex`
+    // behavior; seed recognizes global flags only in the leading run before
+    // `ssh`. Looking through these two words here also ensures that
+    // `ssh --keys-hex seed …` is rejected rather than silently repaired.
+    let mut probe = 1;
+    while raw.get(probe).is_some_and(|word| {
+        word == "--keys-hex" || word == "--pass-hex" || word == "--allow-expensive-kdf"
+    }) {
+        probe += 1;
+    }
+    let seed_subtree = if raw.get(probe).is_some_and(|word| word == "ssh") {
+        probe += 1;
+        while raw.get(probe).is_some_and(|word| word == "--keys-hex" || word == "--pass-hex") {
+            probe += 1;
+        }
+        raw.get(probe).is_some_and(|word| word == "seed")
+    } else {
+        false
+    };
+
     let mut kept = Vec::with_capacity(raw.len());
-    // The global leading run ends at the first word that is not one of the
-    // global flags (i.e. the command word).
     let mut leading = true;
+    let mut literal_tail = false;
     for (index, word) in raw.drain(..).enumerate() {
         if index == 0 {
             kept.push(word);
-        } else if word == "--keys-hex" {
+        } else if literal_tail {
+            kept.push(word);
+        } else if word == "--" {
+            leading = false;
+            literal_tail = seed_subtree;
+            kept.push(word);
+        } else if leading && word == "--keys-hex" {
             flags.keys_hex = true;
-        } else if word == "--pass-hex" {
+        } else if leading && word == "--pass-hex" {
             flags.pass_hex = true;
         } else if leading && word == "--allow-expensive-kdf" {
             flags.allow_expensive_kdf = true;
+        } else if !seed_subtree && word == "--keys-hex" {
+            flags.keys_hex = true;
+        } else if !seed_subtree && word == "--pass-hex" {
+            flags.pass_hex = true;
         } else {
             leading = false;
             kept.push(word);
@@ -1137,19 +1365,33 @@ fn decode_hex(word: &[u8]) -> Option<Vec<u8>> {
 /// (`Invalid input!`).
 fn encode_argv(words: &[OsString], keys_hex: bool) -> Result<Vec<Vec<u8>>, Vec<u8>> {
     let mut out = Vec::with_capacity(words.len());
+    let ssh_seed = words.get(1).is_some_and(|word| word == "ssh")
+        && words.get(2).is_some_and(|word| word == "seed");
+    let mut literal_tail = false;
     for (index, word) in words.iter().enumerate() {
         let raw = word.as_encoded_bytes();
-        let decode = keys_hex
-            && index >= 2
-            && raw != b"help"
-            && words.get(1).is_some_and(|cmd| {
-                let cmd = cmd.as_encoded_bytes();
-                KEY_COMMANDS.contains(&cmd) && (cmd != b"ssh" || index == 3)
-            });
+        let key_operand = if ssh_seed {
+            // wsecret ssh seed {new|public|private|agent} KEY — never decode
+            // the algorithm, derivation names, comment, or the child tail.
+            index == 4
+                && words.get(3).is_some_and(|word| {
+                    word == "new" || word == "public" || word == "private" || word == "agent"
+                })
+        } else {
+            index >= 2
+                && words.get(1).is_some_and(|cmd| {
+                    let cmd = cmd.as_encoded_bytes();
+                    KEY_COMMANDS.contains(&cmd) && (cmd != b"ssh" || index == 3)
+                })
+        };
+        let decode = keys_hex && key_operand && raw != b"help" && !literal_tail;
         if decode {
             out.push(decode_hex(raw).ok_or_else(msg_invalid_input)?);
         } else {
             out.push(raw.to_vec());
+        }
+        if ssh_seed && raw == b"--" {
+            literal_tail = true;
         }
     }
     Ok(out)
@@ -1212,6 +1454,24 @@ impl Write for StderrSink {
     }
 }
 
+/// Original child words for the legacy agent and native seed agent. A seed
+/// `--` is a delimiter, not a child argument; every following OsString
+/// (including empty and flag-like words) is borrowed unchanged.
+fn child_command_words(words: &[OsString]) -> &[OsString] {
+    match words {
+        [_, cmd, sub, _, child @ ..] if cmd == "ssh" && sub == "agent" => child,
+        _ if words.get(1).is_some_and(|word| word == "ssh")
+            && words.get(2).is_some_and(|word| word == "seed") =>
+        {
+            words
+                .iter()
+                .position(|word| word == "--")
+                .map_or(&[], |index| &words[index + 1..])
+        }
+        _ => &[],
+    }
+}
+
 /// Wires argv, the store path and the platform into [`args::run`] and
 /// returns the process exit code.
 fn run_main(
@@ -1230,13 +1490,9 @@ fn run_main(
         }
     };
     let argv: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-    // `ssh agent` takes its child command words as original `OsString`s
-    // (byte-exact for `CreateProcessW`); everything else runs on the encoded
-    // bytes. The key operand is skipped.
-    let child_cmd = match words.as_slice() {
-        [_, cmd, sub, _, child @ ..] if cmd == "ssh" && sub == "agent" => child,
-        _ => &[],
-    };
+    // Child commands retain their original OsStrings (byte-exact for
+    // CreateProcessW); everything else runs on the encoded bytes.
+    let child_cmd = child_command_words(&words);
     let stdout_is_tty = platform.stdout_is_console();
     // WS-06 open policy: ordinary opens cap the KDF `ops_limit` at
     // `wsecret_core::store::OPS_LIMIT_MAX` (1_000_000). Only the explicit
@@ -1270,6 +1526,23 @@ fn main() {
         let _ = output::write_stderr(&args::fatal_line(error.to_string().as_bytes()));
         std::process::exit(EXIT_FATAL as i32);
     }
+
+    let raw: Vec<OsString> = std::env::args_os().collect();
+    // The private handoff is already birth-protected and has now repeated the
+    // normal process-protection initialization. It needs no store path,
+    // passphrase, PRNG, parser, or service before launching the requested
+    // ordinary descendant.
+    if let Some(result) = seed_agent::agent_child_entry(&raw) {
+        let code = match result {
+            Ok(code) => code,
+            Err(error) => {
+                let _ = output::write_stderr(&args::fatal_line(error.message().as_bytes()));
+                EXIT_FATAL as i32
+            }
+        };
+        std::process::exit(code);
+    }
+
     libhydrogen_sys::init();
     // Upstream installs its no-op signal handlers before any work (plan §4
     // console-ctrl parity); setup failure is ignored like upstream's.
@@ -1280,7 +1553,7 @@ fn main() {
         std::env::var_os(ENV_USERPROFILE),
     ) {
         Ok(path) => run_main(
-            std::env::args_os().collect(),
+            raw,
             path,
             &mut RealPlatform,
             &mut StdoutSink,
@@ -1299,6 +1572,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
     use wsecret_cli::args::EXIT_USAGE;
     use wsecret_core::format::{Header, OPS_LIMIT_MIN};
 
@@ -1364,6 +1638,9 @@ mod tests {
         /// tests): captures nothing and returns the injected error.
         stdout_fail: bool,
         out: Vec<u8>,
+        private_out: Arc<Mutex<Vec<u8>>>,
+        private_refuse: bool,
+        private_write_fail: bool,
         err: Vec<u8>,
         prompts: Vec<String>,
         /// The `Limits` each launch call received (WS-06: proves the open
@@ -1392,6 +1669,9 @@ mod tests {
                 stdout_tty: false,
                 stdout_fail: false,
                 out: Vec::new(),
+                private_out: Arc::new(Mutex::new(Vec::new())),
+                private_refuse: false,
+                private_write_fail: false,
                 err: Vec::new(),
                 prompts: Vec::new(),
                 launch_limits: Vec::new(),
@@ -1408,6 +1688,25 @@ mod tests {
         fn with_secret(mut self, value: &[u8]) -> FakePlatform {
             self.secrets.push_back(value.to_vec());
             self
+        }
+    }
+
+    struct SharedPrivateWriter {
+        out: Arc<Mutex<Vec<u8>>>,
+        fail: bool,
+    }
+
+    impl Write for SharedPrivateWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail {
+                return Err(io::Error::other("injected private stdout failure"));
+            }
+            self.out.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -1454,6 +1753,16 @@ mod tests {
             Ok(())
         }
 
+        fn seed_private_stdout(&mut self) -> io::Result<Box<dyn Write>> {
+            if self.private_refuse {
+                return Err(io::Error::other("injected console refusal"));
+            }
+            Ok(Box::new(SharedPrivateWriter {
+                out: Arc::clone(&self.private_out),
+                fail: self.private_write_fail,
+            }))
+        }
+
         fn ssh_agent_launch(
             &mut self,
             _store_path: &Path,
@@ -1482,6 +1791,8 @@ mod tests {
         code: u32,
         /// Command output ([`Platform::write_stdout`]).
         out: Vec<u8>,
+        /// Bytes written through the validated duplicate private handle.
+        private_out: Vec<u8>,
         /// Fatal lines ([`Platform::write_stderr`]).
         err: Vec<u8>,
         /// Parser-level output (table, usage lines, `Option …` values).
@@ -1513,6 +1824,7 @@ mod tests {
         Run {
             code,
             out: platform.out,
+            private_out: platform.private_out.lock().unwrap().clone(),
             err: platform.err,
             parser_out,
             parser_err,
@@ -1838,7 +2150,7 @@ mod tests {
         assert_eq!(run.code, EXIT_USAGE);
         assert_eq!(
             run.parser_out,
-            b"Usage: ssh keygen KEY | ssh agent KEY [CMD [ARG...]]\n"
+            b"Usage: ssh keygen KEY | ssh agent KEY [CMD [ARG...]] | ssh seed new KEY | ssh seed {public|private} KEY [ALGORITHM] [--name NAME]... [-C COMMENT] | ssh seed agent KEY [ALGORITHM] [--name NAME]... [-- COMMAND [ARG...]]\n"
         );
         assert!(run.parser_err.is_empty() && run.err.is_empty());
         assert!(run.out.is_empty() && run.prompts.is_empty());
@@ -2831,6 +3143,181 @@ mod tests {
         }
     }
 
+    // ---- ssh seed new/public/private ---------------------------------
+
+    #[test]
+    fn ssh_seed_new_commits_exactly_32_bytes_without_output() {
+        let fx = Fixture::new("seed-new", &[(b"keep", b"unchanged")]);
+        let run = dispatch(
+            &fx.path,
+            FakePlatform::new(),
+            &[b"ssh", b"seed", b"new", b"Work/Git/seed"],
+        );
+        assert_eq!(run.code, EXIT_OK, "{:?}", run.err);
+        assert!(run.out.is_empty() && run.private_out.is_empty());
+        assert!(run.err.is_empty() && run.parser_out.is_empty());
+
+        let (mut store, header) = Store::open(&fx.path).unwrap();
+        let session = unlock_pw(&header);
+        let seed = match store.find(&session, b"Work/Git/seed", false).unwrap() {
+            ScanOutcome::Found { value, .. } => value,
+            other => panic!("seed not stored: {other:?}"),
+        };
+        assert_eq!(seed.len(), 32);
+        match store.find(&session, b"keep", false).unwrap() {
+            ScanOutcome::Found { value, .. } => assert_eq!(value.as_slice(), b"unchanged"),
+            other => panic!("existing partition changed: {other:?}"),
+        }
+
+        let before = std::fs::read(&fx.path).unwrap();
+        let duplicate = dispatch(
+            &fx.path,
+            FakePlatform::new(),
+            &[b"ssh", b"seed", b"new", b"Work/Git/seed"],
+        );
+        assert_eq!(duplicate.code, EXIT_FATAL);
+        assert!(duplicate.out.is_empty());
+        assert_eq!(duplicate.err, fatal(&msg_secret_exists(b"Work/Git/seed")));
+        assert_eq!(std::fs::read(&fx.path).unwrap(), before, "never overwrite");
+    }
+
+    #[test]
+    fn ssh_seed_new_enforces_vault_name_capacity() {
+        let fx = Fixture::new("seed-name-capacity", &[(b"keep", b"v")]);
+        let longest = vec![b'k'; NAME_MAX];
+        let run = dispatch(
+            &fx.path,
+            FakePlatform::new(),
+            &[b"ssh", b"seed", b"new", &longest],
+        );
+        assert_eq!(run.code, EXIT_OK, "{:?}", run.err);
+        assert!(run.out.is_empty());
+
+        let oversized = vec![b'k'; NAME_MAX + 1];
+        let before = std::fs::read(&fx.path).unwrap();
+        let run = dispatch(
+            &fx.path,
+            FakePlatform::new(),
+            &[b"ssh", b"seed", b"new", &oversized],
+        );
+        assert_eq!(run.code, EXIT_FATAL);
+        assert!(run.out.is_empty());
+        assert_eq!(run.err, fatal(&msg_keys_limited()));
+        assert_eq!(std::fs::read(&fx.path).unwrap(), before);
+    }
+
+    #[test]
+    fn ssh_seed_new_cancellation_and_concurrent_creation_are_safe() {
+        let fx = Fixture::new("seed-cancel", &[(b"keep", b"v")]);
+        let before = std::fs::read(&fx.path).unwrap();
+        let mut cancelled = FakePlatform::new();
+        cancelled.passphrase.clear();
+        let run = dispatch(
+            &fx.path,
+            cancelled,
+            &[b"ssh", b"seed", b"new", b"seed"],
+        );
+        assert_eq!(run.code, EXIT_OK);
+        assert!(run.out.is_empty() && run.err.is_empty());
+        assert_eq!(std::fs::read(&fx.path).unwrap(), before);
+
+        let empty = Fixture::empty("seed-confirm-cancel");
+        let before = std::fs::read(&empty.path).unwrap();
+        let platform = FakePlatform {
+            confirm: Some(Vec::new()),
+            ..FakePlatform::new()
+        };
+        let run = dispatch(&empty.path, platform, &[b"ssh", b"seed", b"new", b"seed"]);
+        assert_eq!(run.code, EXIT_OK);
+        assert!(run.err.is_empty());
+        assert_eq!(std::fs::read(&empty.path).unwrap(), before);
+
+        let concurrent = Fixture::new("seed-concurrent", &[(b"keep", b"v")]);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let path = concurrent.path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                dispatch(
+                    &path,
+                    FakePlatform::new(),
+                    &[b"ssh", b"seed", b"new", b"seed"],
+                )
+            }));
+        }
+        let runs: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
+        assert_eq!(runs.iter().filter(|run| run.code == EXIT_OK).count(), 1);
+        assert_eq!(runs.iter().filter(|run| run.code == EXIT_FATAL).count(), 1);
+        assert!(runs.iter().all(|run| run.out.is_empty()));
+        let (mut store, header) = Store::open(&concurrent.path).unwrap();
+        let session = unlock_pw(&header);
+        match store.find(&session, b"seed", false).unwrap() {
+            ScanOutcome::Found { value, .. } => assert_eq!(value.len(), 32),
+            other => panic!("one seed must be stored: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ssh_seed_new_reuses_a_tombstone_and_maps_unknown_commit() {
+        let fx = Fixture::new("seed-tombstone", &[(b"DELETED:seed", b"old")]);
+        let size = std::fs::metadata(&fx.path).unwrap().len();
+        let run = dispatch(
+            &fx.path,
+            FakePlatform::new(),
+            &[b"ssh", b"seed", b"new", b"seed"],
+        );
+        assert_eq!(run.code, EXIT_OK, "{:?}", run.err);
+        assert_eq!(std::fs::metadata(&fx.path).unwrap().len(), size);
+
+        let ctx = Ctx {
+            store_path: temp_path("seed-commit-state"),
+            platform: &mut FakePlatform::new(),
+            pass_hex: false,
+            limits: Limits::default(),
+            child_cmd: &[],
+        };
+        let unknown = CommitFailure::unknown(Error::Io(io::Error::other("mid-write")));
+        let body = match ctx.seed_commit_failed(&unknown, b"k") {
+            Outcome::Fatal(body) => body,
+            _ => panic!("unknown commit must be fatal"),
+        };
+        assert!(contains(&body, b"commit status unknown"));
+        assert!(contains(&body, b"Check ssh seed public KEY before retrying"));
+        assert!(!contains(&body, b"blindly rerun"));
+    }
+
+    #[test]
+    fn ssh_seed_private_refuses_before_prompt_and_reports_broken_writes() {
+        let fx = Fixture::new("seed-private-refusal", &[(b"seed", &[0x42; 32])]);
+        let refused = dispatch(
+            &fx.path,
+            FakePlatform {
+                private_refuse: true,
+                ..FakePlatform::new()
+            },
+            &[b"ssh", b"seed", b"private", b"seed", b"p384"],
+        );
+        assert_eq!(refused.code, EXIT_FATAL);
+        assert!(refused.prompts.is_empty(), "refusal precedes store/prompt");
+        assert!(refused.out.is_empty() && refused.private_out.is_empty());
+        assert!(contains(&refused.err, b"explicitly redirected"));
+
+        let broken = dispatch(
+            &fx.path,
+            FakePlatform {
+                private_write_fail: true,
+                ..FakePlatform::new()
+            },
+            &[b"ssh", b"seed", b"private", b"seed", b"p384"],
+        );
+        assert_eq!(broken.code, EXIT_FATAL);
+        assert_eq!(broken.prompts, [PROMPT_PASSPHRASE]);
+        assert!(broken.out.is_empty() && broken.private_out.is_empty());
+        assert!(contains(&broken.err, b"cannot be retracted"));
+    }
+
     // ---- global modes (plan §4 additions) -----------------------------
 
     #[test]
@@ -2860,6 +3347,67 @@ mod tests {
         ];
         let keys = encode_argv(&strip_flags(words).0, true).unwrap();
         assert_eq!(keys[2], b"help".to_vec());
+    }
+
+    #[test]
+    fn seed_keys_hex_decodes_only_the_vault_key() {
+        let raw = vec![
+            OsString::from("wsecret"),
+            OsString::from("--keys-hex"),
+            OsString::from("ssh"),
+            OsString::from("seed"),
+            OsString::from("public"),
+            OsString::from("80ff6b"),
+            OsString::from("p384"),
+            OsString::from("--name"),
+            OsString::from("776f726b"),
+            OsString::from("-C"),
+            OsString::from("6869"),
+            OsString::from("--"),
+            OsString::from("--keys-hex"),
+            OsString::from(""),
+        ];
+        let (words, flags) = strip_flags(raw);
+        assert!(flags.keys_hex);
+        let encoded = encode_argv(&words, true).unwrap();
+        assert_eq!(encoded[4], [0x80, 0xff, b'k']);
+        assert_eq!(encoded[5], b"p384");
+        assert_eq!(encoded[7], b"776f726b");
+        assert_eq!(encoded[9], b"6869");
+        assert_eq!(words[11], "--keys-hex");
+        assert_eq!(words[12], "");
+        assert_eq!(encoded[11], b"--keys-hex");
+        assert!(encoded[12].is_empty());
+        assert_eq!(child_command_words(&words), [OsString::from("--keys-hex"), OsString::new()]);
+    }
+
+    #[test]
+    fn seed_global_flags_after_ssh_are_not_honored() {
+        let raw = vec![
+            OsString::from("wsecret"),
+            OsString::from("ssh"),
+            OsString::from("--keys-hex"),
+            OsString::from("seed"),
+            OsString::from("public"),
+            OsString::from("6b"),
+        ];
+        let (words, flags) = strip_flags(raw);
+        assert!(!flags.keys_hex);
+        assert_eq!(words, ["wsecret", "ssh", "--keys-hex", "seed", "public", "6b"]);
+
+        let (words, flags) = strip_flags(vec![
+            OsString::from("wsecret"),
+            OsString::from("ssh"),
+            OsString::from("seed"),
+            OsString::from("agent"),
+            OsString::from("k"),
+            OsString::from("--"),
+            OsString::from("--pass-hex"),
+            OsString::from("--keys-hex"),
+        ]);
+        assert!(!flags.pass_hex && !flags.keys_hex);
+        assert_eq!(words[6], "--pass-hex");
+        assert_eq!(words[7], "--keys-hex");
     }
 
     #[test]

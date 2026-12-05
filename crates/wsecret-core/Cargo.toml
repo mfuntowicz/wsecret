@@ -10,9 +10,12 @@ publish = false
 # production builds: `cargo build --release` compiles the mutation path with
 # no injection code at all.
 fault-injection = []
+ssh-seed = ["dep:getrandom", "dep:wsecret-seed"]
 
 [dependencies]
 libhydrogen-sys = { path = "../libhydrogen-sys" }
+getrandom = { version = "=0.4.3", features = ["sys_rng"], optional = true }
+wsecret-seed = { path = "../wsecret-seed", version = "=0.1.0", optional = true }
 # Minimal feature set for the planned Windows work in `src/windows/`
 # (plan §3.1: file/ACL/mutex/pipe/process APIs + console prompting):
 # - Win32_Foundation:          handle/error primitives shared by all others
@@ -52,6 +55,13 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 [dev-dependencies]
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+crypto-bigint = "=0.7.11"
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc", "zeroize"] }
+libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["mldsa44", "mldsa87"] }
+p384 = { version = "=0.14.0", features = ["ecdsa"] }
+rsa = { version = "=0.10.0", default-features = false, features = ["std", "pkcs1v15"] }
+sha2_011 = { package = "sha2", version = "=0.11.0", features = ["oid"] }
 # Fixture generator only (`examples/gen_fixtures.rs`, plan §7.2): SHA-256 for
 # the fixture manifest's integrity hashes. Not part of the shipped library or
 # CLI dependency set.

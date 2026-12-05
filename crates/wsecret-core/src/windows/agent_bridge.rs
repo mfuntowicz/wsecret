@@ -22,6 +22,9 @@
 //!   limits inheritance to the duplicated std handles, the birth descriptors
 //!   are verified before the child may run, and the launcher keeps only a
 //!   `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` handle.
+//! - [`spawn_seed_descendant`]: the requested seed command below the hardened
+//!   root — the same argv/environment/std-handle hygiene and reduced wait
+//!   handle, but ordinary Windows process/thread birth security.
 //! - [`create_anonymous_channel`] + [`spawn_broker_child`]: the
 //!   `wsecret-broker` private channel — two anonymous pipes, the child
 //!   inheriting EXACTLY the two broker-side handles (no std handles, no
@@ -48,10 +51,11 @@ use windows_sys::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnviro
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
-    INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DEBUG_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -535,9 +539,10 @@ fn fold_case(w: &[u16]) -> Vec<u16> {
         .collect()
 }
 
-/// What one trusted spawn may hand the child (plan §5.8 point 4 hardening
-/// applies to BOTH variants: the birth descriptors are verified and the
-/// launcher keeps only the reduced child handle).
+/// What one trusted spawn may hand the child. Handle-list and reduced-handle
+/// hygiene apply to every variant. Restrictive birth descriptors are verified
+/// for hardened spawns; the ordinary seed descendant intentionally uses
+/// Windows default process/thread security instead.
 pub enum InheritSpec {
     /// `wsecret ssh agent`: ONLY the deliberately duplicated standard
     /// handles (unchanged behavior).
@@ -738,6 +743,129 @@ pub fn spawn_broker_child(
     spawn_child_core(application, argv, env_block, spec)
 }
 
+/// A seed child returned while its initial thread is still suspended. The
+/// process handle is reduced to wait/query rights; the thread handle is kept
+/// only so the seed agent can resume it after its debug/pipe barriers ready.
+/// Both handles are non-inheritable and owned by the caller.
+pub(crate) struct SeedChildBirth {
+    pub process: HANDLE,
+    pub thread: HANDLE,
+    pub pid: u32,
+}
+
+// SAFETY: ownership of both non-inheritable kernel handles moves with this
+// value from the creator/debug thread to the agent owner; no borrowed pointer
+// or thread-affine handle state is retained.
+unsafe impl Send for SeedChildBirth {}
+
+impl Drop for SeedChildBirth {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.thread.is_null() {
+                CloseHandle(self.thread);
+                self.thread = ptr::null_mut();
+            }
+            if !self.process.is_null() {
+                CloseHandle(self.process);
+                self.process = ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SpawnMode {
+    Legacy,
+    Seed { job: HANDLE },
+    /// The requested seed command: ordinary Windows process/thread security,
+    /// with the same inheritance allowlist and reduced launcher handle.
+    Descendant,
+}
+
+struct SpawnedChild {
+    process: HANDLE,
+    thread: HANDLE,
+    pid: u32,
+    tid: u32,
+    #[cfg(feature = "fault-injection")]
+    original_process_handle: usize,
+    #[cfg(feature = "fault-injection")]
+    original_thread_handle: usize,
+}
+
+/// Launches the seed root suspended, inside `job`, and under the process
+/// creation debug barrier. No child code runs before the caller resumes the
+/// returned thread. The job is an assignment attribute, not an inherited
+/// handle; the ordinary standard-handle allowlist remains unchanged.
+pub(crate) fn spawn_seed_child(
+    application: &std::ffi::OsStr,
+    argv: &[&std::ffi::OsStr],
+    ssh_auth_sock: &std::ffi::OsStr,
+    job: HANDLE,
+) -> Result<SeedChildBirth, io::Error> {
+    if job.is_null() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "null seed job"));
+    }
+    let env_block = build_env_block(&[
+        EnvChange::Remove(std::ffi::OsStr::new(ENV_AGENT)),
+        EnvChange::Set(std::ffi::OsStr::new(ENV_SSH_AUTH_SOCK), ssh_auth_sock),
+    ])?;
+    let child = spawn_child_core_ex(
+        application,
+        argv,
+        env_block,
+        InheritSpec::StdHandles,
+        SpawnMode::Seed { job },
+    )?;
+    Ok(SeedChildBirth {
+        process: child.process,
+        thread: child.thread,
+        pid: child.pid,
+    })
+}
+
+/// Launches the requested seed command as an ordinary descendant of the
+/// hardened root. Unlike the root, this process and its initial thread use
+/// Windows DEFAULT security: no restrictive birth DACL, suspension, explicit
+/// debug flag, or job attribute is applied here. The root is already pinned
+/// in the non-breakaway job and under its parent's debug barrier, so normal
+/// descendant creation preserves that custody. Win32 OpenSSH can therefore
+/// perform its ordinary thread initialization. Environment filtering, exact
+/// argument quoting, the duplicated standard-handle allowlist, and reduced
+/// wait/query handle are identical to the other spawn variants.
+pub fn spawn_seed_descendant(
+    application: &std::ffi::OsStr,
+    argv: &[&std::ffi::OsStr],
+    ssh_auth_sock: &std::ffi::OsStr,
+) -> Result<AgentChild, io::Error> {
+    let env_block = build_env_block(&[
+        EnvChange::Remove(std::ffi::OsStr::new(ENV_AGENT)),
+        EnvChange::Set(std::ffi::OsStr::new(ENV_SSH_AUTH_SOCK), ssh_auth_sock),
+    ])?;
+    let child = spawn_child_core_ex(
+        application,
+        argv,
+        env_block,
+        InheritSpec::StdHandles,
+        SpawnMode::Descendant,
+    )?;
+    Ok(finish_agent_child(child))
+}
+
+fn finish_agent_child(child: SpawnedChild) -> AgentChild {
+    // The launching process retains only its reduced process handle.
+    unsafe { CloseHandle(child.thread) };
+    AgentChild {
+        handle: child.process,
+        pid: child.pid,
+        tid: child.tid,
+        #[cfg(feature = "fault-injection")]
+        original_process_handle: child.original_process_handle,
+        #[cfg(feature = "fault-injection")]
+        original_thread_handle: child.original_thread_handle,
+    }
+}
+
 /// Shared child-spawn body. `env_block` is the exact
 /// `CREATE_UNICODE_ENVIRONMENT` block. The child inherits ONLY the handles
 /// allowed by `spec` — the deliberately duplicated standard handles
@@ -749,6 +877,17 @@ fn spawn_child_core(
     env_block: Vec<u16>,
     spec: InheritSpec,
 ) -> Result<AgentChild, io::Error> {
+    let child = spawn_child_core_ex(application, argv, env_block, spec, SpawnMode::Legacy)?;
+    Ok(finish_agent_child(child))
+}
+
+fn spawn_child_core_ex(
+    application: &std::ffi::OsStr,
+    argv: &[&std::ffi::OsStr],
+    env_block: Vec<u16>,
+    spec: InheritSpec,
+    mode: SpawnMode,
+) -> Result<SpawnedChild, io::Error> {
     // Command line: argv[0] as typed + arguments, properly quoted.
     let mut cmdline: Vec<u16> = Vec::new();
     for (i, a) in argv.iter().enumerate() {
@@ -763,10 +902,16 @@ fn spawn_child_core(
         .chain(std::iter::once(0))
         .collect();
 
-    // Construct birth descriptors BEFORE any raw handle/list allocations so a
-    // descriptor failure cannot leak those resources.
-    let birth = ProcessBirthSecurity::new()
-        .map_err(|_| io::Error::other("process hardening descriptor construction failed"))?;
+    // Construct restrictive birth descriptors BEFORE any raw handle/list
+    // allocations so a descriptor failure cannot leak those resources. The
+    // ordinary descendant deliberately uses default process/thread security.
+    let birth = match mode {
+        SpawnMode::Descendant => None,
+        SpawnMode::Legacy | SpawnMode::Seed { .. } => Some(
+            ProcessBirthSecurity::new()
+                .map_err(|_| io::Error::other("process hardening descriptor construction failed"))?,
+        ),
+    };
 
     // The inheritance allowlist and std slots are decided by the spec.
     let mut std_dups: Vec<HANDLE> = Vec::with_capacity(3);
@@ -820,11 +965,13 @@ fn spawn_child_core(
     }
     let use_std_handles = !inherit.is_empty();
 
-    // Reserve one attribute slot. With nothing to inherit, keep the list
-    // initialized but omit HANDLE_LIST: a zero-length value is invalid.
+    // Reserve the handle-list slot and, for a seed root, the job-list slot.
+    // With nothing to inherit, keep the list initialized but omit
+    // HANDLE_LIST: a zero-length value is invalid.
+    let attr_count = if matches!(mode, SpawnMode::Seed { .. }) { 2 } else { 1 };
     let mut attr_size = 0;
     // SAFETY: documented sizing call; the first call fails by design.
-    unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size) };
+    unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), attr_count, 0, &mut attr_size) };
     if attr_size == 0 {
         let e = io::Error::last_os_error();
         close_all(&std_dups);
@@ -835,10 +982,32 @@ fn spawn_child_core(
     let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr().cast();
     // SAFETY: the aligned allocation has at least `attr_size` writable bytes
     // and remains in place until after DeleteProcThreadAttributeList.
-    if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+    if unsafe { InitializeProcThreadAttributeList(attr_list, attr_count, 0, &mut attr_size) } == 0 {
         let e = io::Error::last_os_error();
         close_all(&std_dups);
         return Err(e);
+    }
+    if let SpawnMode::Seed { job } = mode {
+        // SAFETY: `job` is a live, non-inheritable job handle owned by the
+        // caller. The attribute copies the handle value for atomic assignment
+        // at process birth; it does not add the job to HANDLE_LIST.
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                ptr::from_ref(&job).cast(),
+                std::mem::size_of::<HANDLE>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if updated == 0 {
+            let e = io::Error::last_os_error();
+            unsafe { DeleteProcThreadAttributeList(attr_list) };
+            close_all(&std_dups);
+            return Err(e);
+        }
     }
     if !inherit.is_empty() {
         // SAFETY: all entries are inheritable non-pseudo handles. The array
@@ -873,22 +1042,29 @@ fn spawn_child_core(
     }
     si.lpAttributeList = attr_list;
 
-    let process_attributes = birth.process_attributes();
-    let thread_attributes = birth.thread_attributes();
+    let process_attributes = birth.as_ref().map(ProcessBirthSecurity::process_attributes);
+    let thread_attributes = birth.as_ref().map(ProcessBirthSecurity::thread_attributes);
     let mut pi = windows_sys::Win32::System::Threading::PROCESS_INFORMATION::default();
     // SAFETY: `app_w`/`cmdline`/`env_block` are valid NUL-terminated wide
     // buffers (cmdline is mutable, as the API requires). The full extended
-    // startup structure, its attribute list and both birth descriptors
-    // outlive the call. Inherit only the explicitly listed handles, or
-    // disable inheritance altogether when there are none.
+    // startup structure, its attribute list and any birth descriptors outlive
+    // the call. Null security-attribute pointers request Windows defaults for
+    // the ordinary descendant. Inherit only the explicitly listed handles,
+    // or disable inheritance altogether when there are none.
+    let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_UNICODE_ENVIRONMENT
+        | match mode {
+            SpawnMode::Legacy | SpawnMode::Descendant => 0,
+            SpawnMode::Seed { .. } => CREATE_SUSPENDED | DEBUG_PROCESS,
+        };
     let created = unsafe {
         CreateProcessW(
             app_w.as_ptr(),
             cmdline.as_mut_ptr(),
-            &process_attributes,
-            &thread_attributes,
+            process_attributes.as_ref().map_or(ptr::null(), ptr::from_ref),
+            thread_attributes.as_ref().map_or(ptr::null(), ptr::from_ref),
             if inherit.is_empty() { 0 } else { 1 },
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            creation_flags,
             env_block.as_ptr() as *const _,
             ptr::null(),
             ptr::from_ref(&si).cast::<STARTUPINFOW>(),
@@ -903,16 +1079,18 @@ fn spawn_child_core(
     if let Some(error) = create_error {
         return Err(error);
     }
-    if let Err(error) = verify_birth_objects(pi.hProcess, pi.hThread) {
-        // A child without the exact birth descriptors is never allowed to run
-        // further or enter the trusted zone.
-        // SAFETY: both full-access handles were just returned by CreateProcessW.
-        unsafe {
-            TerminateProcess(pi.hProcess, 1);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
+    if !matches!(mode, SpawnMode::Descendant) {
+        if let Err(error) = verify_birth_objects(pi.hProcess, pi.hThread) {
+            // A hardened child without the exact birth descriptors is never
+            // allowed to run further or enter the trusted zone.
+            // SAFETY: both full-access handles were just returned by CreateProcessW.
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            return Err(error);
         }
-        return Err(error);
     }
 
     // Handle hygiene (plan §5.8 point 4): duplicate the child handle down to
@@ -944,14 +1122,13 @@ fn spawn_child_core(
         }
         return Err(error);
     }
-    // SAFETY: close both full-access originals after the reduced duplicate
-    // exists; the launcher never retains them.
-    unsafe {
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-    Ok(AgentChild {
-        handle: reduced,
+    // SAFETY: close the full-access process original after the reduced
+    // duplicate exists. The legacy wrapper closes the thread immediately;
+    // the seed caller owns it just long enough to resume the ready child.
+    unsafe { CloseHandle(pi.hProcess) };
+    Ok(SpawnedChild {
+        process: reduced,
+        thread: pi.hThread,
         pid: pi.dwProcessId,
         tid: pi.dwThreadId,
         #[cfg(feature = "fault-injection")]

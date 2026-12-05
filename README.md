@@ -73,8 +73,11 @@ To create a store with a different KDF cost:
 | `wsecret renew KEY` | Replace an existing value with a newly generated secret. |
 | `wsecret update KEY [NEWKEY]` | Replace a value, optionally renaming the record. |
 | `wsecret pass KEY [SUBKEY ...]` | Derive and print a deterministic secret without storing it. |
-| `wsecret ssh keygen KEY` | Generate and store an Ed25519 key without writing a private key file; print only the public key. |
-| `wsecret ssh agent KEY [CMD [ARG ...]]` | Make the stored SSH identity available through Windows OpenSSH for the child's lifetime; do not pass a vault session. |
+| `wsecret ssh keygen KEY` | Generate and store a 64-byte Ed25519 record without writing a private key file; print only the public key. |
+| `wsecret ssh agent KEY [CMD [ARG ...]]` | Load that record into the verified Microsoft `ssh-agent` service for the child's lifetime; do not pass a vault session. |
+| `wsecret ssh seed new KEY` | Generate and store a 32-byte SSH seed record; print nothing, never overwrite. |
+| `wsecret ssh seed {public\|private} KEY [ALGORITHM] [--name NAME] ... [-C COMMENT]` | Derive one SSH identity from the seed and print its OpenSSH public line; `private` writes the unencrypted OpenSSH private key only to a redirected disk file or pipe. |
+| `wsecret ssh seed agent KEY [ALGORITHM] [--name NAME] ... [-- COMMAND [ARG ...]]` | Offer exactly that derived identity to the command and its descendants through wsecret's own per-invocation agent. |
 | `wsecret version` | Print the upstream-compatible version (`0.21`). |
 
 Exit codes are `0` for success or an intentional empty result, `1` for `Fatal: …`, `254` for parser help, and `255` for usage errors or completion.
@@ -125,27 +128,72 @@ A name containing `totp` treats the stored value as a TOTP seed:
 
 The same store, passphrase, and component sequence produces the same output on upstream and wsecret.
 
-### SSH keys without private key files
+### SSH
+
+wsecret supports two independent SSH custody models with different vault records and different agents. No `ssh seed` command uses the Microsoft `ssh-agent` service or a record created by `ssh keygen`, and `ssh keygen`/`ssh agent` never read a seed record.
+
+#### Legacy Ed25519 record: `ssh keygen` and `ssh agent`
 
 Generate an Ed25519 identity without exporting a plaintext private-key file:
 
 ```powershell
-# Generate a key in memory and store it encrypted. Only the public key is printed.
+# Generate a key in memory and store its 64-byte Ed25519 record encrypted. Only the public key is printed.
 .\target\release\wsecret.exe ssh keygen github
 
-# Start PowerShell with that key available through Windows ssh-agent.
+# Start PowerShell with that key available through the verified Microsoft ssh-agent service.
 .\target\release\wsecret.exe ssh agent github powershell.exe -NoProfile
 ```
 
 `ssh keygen` publishes the OpenSSH public-key line only after the vault write commits. If stdout then fails, the private key is already stored; do not rerun key generation or use `dump` to recover the public line (`dump` emits the private value).
 
-`ssh agent` accepts only `\\.\pipe\openssh-ssh-agent`. Before writing to a connection, wsecret checks that the handle is a LocalSystem-owned pipe, checks its access rules, and matches the connected server PID to the running `ssh-agent` service. Third-party endpoints, including custom paths in `WSECRET_SSH_AGENT_PIPE`, are unsupported. If the endpoint cannot be verified, wsecret sends no key.
+`ssh agent` accepts only `\\.\pipe\openssh-ssh-agent`. Before writing to a connection, wsecret checks that the handle is a LocalSystem-owned pipe, checks its access rules, and matches the connected server PID to the running `ssh-agent` service. Third-party endpoints, including custom paths in `WSECRET_SSH_AGENT_PIPE`, are unsupported. If the endpoint cannot be verified, wsecret sends no key. This is the only command that loads a key into that service.
 
 The child receives `SSH_AUTH_SOCK`, not the vault session key. This is the user's **shared** OpenSSH agent, not an agent isolated to the child or to one signing identity. The genuine service receives the reusable private key and controls its storage.
 
 With no child command, `ssh agent` uses `$SHELL`, then `%ComSpec%`. To choose a program you installed yourself, pass a fully qualified local `.exe` path. Bare names are restricted to trusted Windows system directories; the current directory and `PATH` are not searched. Trust the child, its dependencies, and any shell startup scripts with access to the loaded SSH identity.
 
 wsecret coordinates uses of the same public key and refuses to take ownership of a key already loaded. On normal completion it removes the identity it added. Other SSH clients do not participate in wsecret's lock: do not modify that identity externally during the command. If wsecret is killed or cleanup fails, inspect `ssh-add -l` and use `ssh-add -d path\to\matching-public-key.pub` for that key; do not clear unrelated identities.
+
+#### Seed identities: `ssh seed`
+
+`ssh seed` derives SSH identities from a 32-byte master seed kept in a vault record, and serves signing through wsecret's own per-invocation agent. It never touches the Microsoft `ssh-agent` service:
+
+```powershell
+# Generate and store a new 32-byte seed record. Nothing is printed.
+.\target\release\wsecret.exe ssh seed new Work/Git/seed
+
+# Print the OpenSSH public-key line for one derived identity.
+.\target\release\wsecret.exe ssh seed public Work/Git/seed p384 --name work --name 2026
+
+# Offer exactly that identity to ssh.exe and its descendants. Note ssh -a disables agent forwarding.
+.\target\release\wsecret.exe ssh seed agent Work/Git/seed p384 --name work --name 2026 -- ssh.exe -a git@example.org
+
+# Explicit private export: refuses to run unless output is redirected to a checked disk
+# file or pipe. cmd redirection keeps the bytes; PowerShell '>' may transcode.
+cmd /c ".\target\release\wsecret.exe ssh seed private Work/Git/seed p384 --name work --name 2026 > work.p384.key"
+```
+
+**Algorithms.** Compatibility is pinned to upstream `ssh-seed` **v0.1 only**. The optional `ALGORITHM` operand is one of exactly four selectors: `mldsa44-ed25519` (the default when omitted), `mldsa87-p384`, `p384`, and `rsa4096`; a seed's length never selects a profile and no other algorithm is retried. The first two are composite ML-DSA hybrids; `p384` is plain ECDSA P-384; `rsa4096` is a 4096-bit RSA key presented as `ssh-rsa` that signs only `rsa-sha2-256`/`rsa-sha2-512` — SHA-1 requests are refused. An unknown selector is rejected rather than treated as the default. The hybrids need SSH clients and servers that understand composite signatures; `p384` and RSA/SHA-2 are explicit alternatives, never automatic fallbacks. Register the public line for the profile and name sequence actually used. The bundled ML-DSA implementation is a non-FIPS AWS-LC build; no audit or FIPS validation is claimed for this combination.
+
+**Names and comments.** `--name NAME` may be repeated. Names feed derivation in the given order as exact, case-sensitive bytes: `--name work --name 2026` derives a different identity than `--name 2026 --name work`, and changing a name's spelling or case changes the identity. Each name must be nonempty, contain no NUL byte, not begin with `-`, and not collide with a reserved selector. `-C COMMENT` (at most once, `public`/`private` only) is display-only, rejects CR/LF/NUL, and never feeds derivation. The vault record name is never derivation input.
+
+**The seed record.** `ssh seed new KEY` fills the record with 32 fresh random bytes, prints nothing, and never overwrites an existing record. If the commit outcome is unclear, run `ssh seed public KEY` with the same operands to check before retrying. `public`, `private`, and `agent` read the record as **exactly 32 raw bytes** (including NUL/CR/LF): no TOTP or text normalization, no Base64, no suffix matching, and no truncation to 32 bytes. Any other length fails. The vault record name only locates the seed; it is not a derivation name and not a default comment. In this subtree `--keys-hex` decodes only the vault `KEY` operand, and global flags go before `ssh`.
+
+**Enrollment and derived identities.** `ssh seed public` prints one OpenSSH public-key line to enroll on the server for the identity the command derived. Derivation is deterministic: the same seed, selector, and name sequence always yield the same identity. Adding a name or switching algorithm derives a **new** identity; it does not revoke or disable a public key already enrolled — remove that key from the server yourself when it must stop working. If the seed is compromised, every identity derived from it is exposed, for every name and algorithm.
+
+**Private export.** `ssh seed private` is the only command that emits a private key, and only explicitly. It refuses to run when its standard output is a console or pseudoterminal; only a checked nonterminal disk file or pipe is accepted. The output handle is checked before the store is unlocked, and refusal or a pre-write failure emits zero key bytes. The key is **unencrypted** once written: whoever receives the file or pipe can retain it, and bytes already written to a broken output cannot be retracted. Nothing goes to the clipboard, to temp files, or to a child process by default.
+
+**Agent.** `ssh seed agent` prepares exactly one identity and launches `-- COMMAND [ARG ...]`; with no child command it uses `$SHELL`, then `%ComSpec%`. Arguments after `--` are the child's own, preserved verbatim including flag-like and empty arguments; a dangling `--` is rejected. The trusted-executable rules above apply: bare program names resolve only in trusted Windows system directories (the current directory and `PATH` are not searched); pass a fully qualified local `.exe` path for anything else. Trust the child, its dependencies, and its startup scripts with the offered identity.
+
+A minimal, hardened `wsecret.exe` launcher is the visible root while the agent runs. Its private handoff performs no store or passphrase work, starts the fully resolved application with the original argv (including argv[0]), waits for it, and returns its exit status. The requested command is a pinned ordinary descendant in the same non-breakaway, kill-on-close job and process-creation debug stream; it still receives only the duplicated standard handles and the filtered environment with `SSH_AUTH_SOCK`. The extra launcher is not a public command or a persistent relay.
+
+**Normal-descendant DACL tradeoff.** The requested command and its initial thread use Windows default security descriptors, not the launcher's restrictive birth DACLs, so Win32 OpenSSH can perform its normal thread initialization. This deliberately gives the requested command ordinary Windows process/thread protection rather than the hardened root's protection; the launcher's own DACL is not relaxed. Pipe admission still requires the live connection-bound process pin and generation checks, and the job, handle allowlist, revocation, and cleanup rules are unchanged.
+
+Signing admission remains limited to the pinned invocation tree: the minimal hardened launcher, the launched command, and its ordinary descendants. The launcher does not proxy signing for unrelated processes. Exiting the root ends the job: admission stops, pending I/O is cancelled, signing material is wiped, and remaining descendants and pipe handles are closed. There is no machine-wide agent, service, or daemon; nothing stays loaded after the command.
+
+On workstation lock or sign-off, signing admission closes and the resident signing material is erased. It does not silently resume on unlock: the running command keeps refusing requests until the root exits, and signing again requires a relaunch after the next unlock.
+
+This scope controls which processes may **open** a signing connection, not who ultimately benefits from a signature. An authorized process can request arbitrary signatures with the offered identity, delegate its connection, or relay requests to others; there is no protection against intentional forwarding, privileged debugging, or a compromised child. Use `ssh -a` or `ForwardAgent no` so the identity is not forwarded beyond the machine, and note that an explicit `IdentityAgent` in the SSH client configuration overrides `SSH_AUTH_SOCK`.
 
 ## Store location and byte handling
 
@@ -231,6 +279,7 @@ Evidence below was collected on **2026-11-17**, Windows 11 x64, unless stated ot
 | ARM64 | `aarch64-pc-windows-msvc` release build passes; PE machine field is `0xAA64` | Native Windows 11 ARM64 execution and tests |
 | Process protection | P4a/b/d/e/f/g/h/i/j probes pass | P4c privileged controls require an elevated `SeDebugPrivilege` runner |
 | SSH agent | All 9 native integration tests passed after removal of the full-vault agent, including signing through the real service without vault access, preloaded identities, and cooperating launches. | Ed25519 only. No isolation from external agent clients or guaranteed cleanup after a process kill. |
+| `ssh seed` | v0.1 release fixtures and focused portable/core/CLI/native gates pass. Windows OpenSSH 10.4p1 P-384 and RSA/SHA-2 `ssh-add -T` pass. OpenSSH 10.6p1 P-384, RSA/SHA-2, and exact `ssh-mldsa44-ed25519` `ssh-add -T` plus public-key-only loopback logins pass through the documented test-only WSL relay; OpenSSL 4.0.3 independently verifies hybrid87 with its exact context. | No OpenSSH hybrid87 login is claimed. A real dedicated-console Ctrl+C test passes; real lock/logoff injection, an isolated service-absent Windows VM, and native ARM64 execution remain unverified. No audit or FIPS validation is claimed. |
 | Concurrency/crash model | Writer-mutex DACL read back from the kernel; two-writer and access-error tests passed in both Debug and Release on Windows 11 x64 (2026-11-18). Commit-state, crash-consistency and overlapping-unlock checks cover the store. | No power-loss durability claim |
 | Filesystems | NTFS rows executed on C:, D:, E:, F:, and G: | ReFS, FAT32, exFAT, and SMB rows have no evidence |
 | Security review | Behavior-focused tests and an implementation-plan audit were performed | No formal cryptographic audit or proof of security |

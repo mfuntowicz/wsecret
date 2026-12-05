@@ -1795,9 +1795,9 @@ pub fn begin_secret_acquisition() -> Result<AcquisitionGuard, Error> {
     Ok(AcquisitionGuard { armed: true })
 }
 
-/// A live session's contribution to residency. Dropping the lease (from
-/// `Session::lock` or session destruction) lets the watchdog stop after all
-/// acquisitions and sessions have drained.
+/// A live protected slot's contribution to residency. Dropping the lease
+/// (from `Session::lock`, seed-identity revocation, or owner destruction)
+/// lets the watchdog stop after all acquisitions and sessions have drained.
 pub(crate) struct ResidencyLease {
     _private: (),
 }
@@ -1809,8 +1809,9 @@ impl Drop for ResidencyLease {
     }
 }
 
-/// Publishes a newly derived key only if admission is still clean. A poisoned
-/// in-flight unlock therefore never creates a session.
+/// Publishes a newly protected session key or seed-identity slot only if
+/// admission is still clean. A poisoned in-flight activation therefore never
+/// returns a live secret owner.
 pub(crate) fn publish_session(
     key: &Arc<crate::session::SessionKey>,
 ) -> Result<ResidencyLease, Error> {

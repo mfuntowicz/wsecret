@@ -6,10 +6,12 @@
 //! modules, which document their own narrow unsafe surfaces.
 //!
 //! Submodules: [`agent_bridge`], [`console`], [`file`], [`security`],
-//! [`ssh_agent`].
+//! [`seed_agent`], [`ssh_agent`].
 
 pub mod agent_bridge;
 pub mod console;
 pub mod file;
 pub mod security;
+pub mod seed_agent;
+mod seed_agent_protocol;
 pub mod ssh_agent;

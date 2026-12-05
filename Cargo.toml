@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/libhydrogen-sys",
+    "crates/wsecret-seed",
     "crates/wsecret-broker",
     "crates/wsecret-core",
     "crates/wsecret-cli",
@@ -9,3 +10,11 @@ members = [
 
 [workspace.dependencies]
 cc = "=1.11.2"
+
+# Keep deterministic RSA tests practical without changing release code.
+[profile.dev.package.wsecret-seed]
+opt-level = 2
+[profile.dev.package.crypto-bigint]
+opt-level = 2
+[profile.dev.package.rsa]
+opt-level = 2

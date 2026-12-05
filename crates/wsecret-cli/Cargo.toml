@@ -14,7 +14,7 @@ path = "tests/p4.rs"
 harness = false
 
 [dependencies]
-wsecret-core = { path = "../wsecret-core" }
+wsecret-core = { path = "../wsecret-core", features = ["ssh-seed"] }
 # Narrow pinned-libhydrogen boundary for the CLI's `new`/`renew` random
 # generation (`hydro_random_buf`) and the passphrase-retype comparison
 # (`hydro_equal`), both verbatim upstream C (plan: no cryptography in Rust).
@@ -28,8 +28,13 @@ rand_core = { version = "=0.6.4", features = ["getrandom"] }
 # no CRT text mode, no CRLF/code-page conversion, no BOM (plan §4).
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # The integration-test harness (tests/harness/) drives the real binary through

@@ -217,7 +217,7 @@ impl fmt::Debug for SecretBytes {
 /// The buffer length must be a nonzero multiple of
 /// `CRYPTPROTECTMEMORY_BLOCK_SIZE` (16); violations fail closed.
 /// Failure → [`Error::MemoryProtection`].
-fn protect_in_place(buf: &mut [u8]) -> Result<(), Error> {
+pub(crate) fn protect_in_place(buf: &mut [u8]) -> Result<(), Error> {
     let block = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
     if buf.is_empty() || buf.len() % block != 0 || buf.len() > u32::MAX as usize {
         return Err(Error::MemoryProtection);
@@ -251,7 +251,7 @@ pub fn initialize_native_memory() -> Result<(), Error> {
 
 /// Decrypts `buf` in place (the inverse of [`protect_in_place`]).
 /// Failure → [`Error::MemoryProtection`].
-fn unprotect_in_place(buf: &mut [u8]) -> Result<(), Error> {
+pub(crate) fn unprotect_in_place(buf: &mut [u8]) -> Result<(), Error> {
     let block = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
     if buf.is_empty() || buf.len() % block != 0 || buf.len() > u32::MAX as usize {
         return Err(Error::MemoryProtection);
@@ -321,21 +321,40 @@ pub fn transient_key_address_for_test() -> usize {
     LAST_TRANSIENT_ADDRESS.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// A watchdog-registered slot holding DPAPI ciphertext. Sessions and seed
+/// identities share this single at-rest custody and transient-decrypt path.
 pub(crate) struct SessionKey {
     inner: Mutex<SecretBytes>,
 }
 
 impl SessionKey {
-    fn new(key: SecretBytes) -> Arc<Self> {
+    pub(crate) fn new(key: SecretBytes) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(key),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, SecretBytes> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, SecretBytes> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Decrypts this slot into a locked transient allocation. The operation
+    /// guard is owned by the allocation so erasure precedes the closing
+    /// admission snapshot on every return path.
+    pub(crate) fn open_transient(&self) -> Result<SecretBytes, Error> {
+        let operation = security::begin_key_operation()?;
+        let key = self.lock();
+        if key.is_empty() {
+            return Err(Error::Locked);
+        }
+        let mut transient = SecretBytes::new(key.len())?;
+        transient.operation = Some(operation);
+        transient.as_mut_slice().copy_from_slice(key.as_slice());
+        drop(key);
+        unprotect_in_place(transient.as_mut_slice())?;
+        Ok(transient)
     }
 
     pub(crate) fn clear_for_watchdog(&self) {
@@ -490,19 +509,7 @@ impl Session {
     /// must drop the returned buffer as soon as the operation completes
     /// (dropping zeroizes it); the at-rest copy stays ciphertext.
     fn open_transient(&self) -> Result<SecretBytes, Error> {
-        // Increment the in-flight count before checking the key. The watchdog
-        // can poison concurrently, but then waits for this guard to drain.
-        let operation = security::begin_key_operation()?;
-        let mut transient = SecretBytes::new(32)?;
-        transient.operation = Some(operation);
-        {
-            let key = self.key.lock();
-            if key.is_empty() {
-                return Err(Error::Locked);
-            }
-            transient.as_mut_slice().copy_from_slice(key.as_slice());
-        }
-        unprotect_in_place(transient.as_mut_slice())?;
+        let transient = self.key.open_transient()?;
         #[cfg(feature = "fault-injection")]
         LAST_TRANSIENT_ADDRESS.store(
             transient.as_slice().as_ptr() as usize,

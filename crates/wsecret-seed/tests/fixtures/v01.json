@@ -1,0 +1,117 @@
+{
+  "format": 1,
+  "provenance": {
+    "upstream": "https://github.com/angt/ssh-seed/tree/a8f1c9d311d5d920a0f194358b8ff3b83183c11f0c8ce6ce39b858c6d859cf4a",
+    "release": "https://github.com/angt/ssh-seed/releases/download/v0.1/ssh-seed-0.1-x86_64-windows.zip",
+    "archive_sha256": "fd849b67bb8b4d4474759d070736250881111f3640bf48520a02db29bb9c92b2",
+    "executable_sha256": "dceea9cbdae3094da76b7558eaf3a0013d19d903cb735f1b3dfb296f1d3a142e",
+    "generated_utc": "2026-12-04",
+    "method": "Verified the archive before execution, then ran ssh-seed.exe [algorithm unless null] [-C comment when nonempty] [names...] with the 32 binary seed bytes on stdin; private output added -s. public_sha256 covers exact public output. private_masked_sha256 covers decoded openssh-key-v1 bytes with only the two checkints zeroed."
+  },
+  "cases": [
+    {
+      "id": "default-omitted",
+      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "algorithm": null,
+      "names": [],
+      "comment": "",
+      "public_sha256": "e6f7591530f87ec8bd58d1ca564ca50d367924f83702a3d95b4815e9c63f71d8",
+      "private_masked_sha256": "a38f6fb60784488f1b93cb65335815e5d07e2e70428a82e46a3fb4708150ddba",
+      "private_section_len": 1456
+    },
+    {
+      "id": "default-explicit-empty",
+      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "algorithm": "mldsa44-ed25519",
+      "names": [],
+      "comment": "",
+      "public_sha256": "e6f7591530f87ec8bd58d1ca564ca50d367924f83702a3d95b4815e9c63f71d8",
+      "private_masked_sha256": "a38f6fb60784488f1b93cb65335815e5d07e2e70428a82e46a3fb4708150ddba",
+      "private_section_len": 1456
+    },
+    {
+      "id": "default-explicit-named",
+      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "algorithm": "mldsa44-ed25519",
+      "names": [
+        "work",
+        "2026"
+      ],
+      "comment": "Work 2026",
+      "public_sha256": "6780ce77f803f7ec46ff13ae5cd9c38630e25593e9bed9021c380ef4c1c9bfb8",
+      "private_masked_sha256": "75300bc808c0c9fe473e596d37f722dee5c8f293ae898d96539012eee1b50086",
+      "private_section_len": 1464
+    },
+    {
+      "id": "default-repeated-names",
+      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "algorithm": "mldsa44-ed25519",
+      "names": [
+        "work",
+        "work"
+      ],
+      "comment": "",
+      "public_sha256": "a0dc5149b048ecb1698ac0f96e1c3bc78c075c3cd9e3dc824e891611191ff12f",
+      "private_masked_sha256": "1b6d30ae27e1ce10fe01855bca21a3500f2538cac5b240a3373baf36e459f3c5",
+      "private_section_len": 1456
+    },
+    {
+      "id": "mldsa87-named",
+      "seed_hex": "000002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d0d0a",
+      "algorithm": "mldsa87-p384",
+      "names": [
+        "work",
+        "2026"
+      ],
+      "comment": "",
+      "public_sha256": "c8e1e54cab4c79d025f39359c4d80d799cd2ee0d2e0d8f387f62eec3cfac3e62",
+      "private_masked_sha256": "62f743e2966f92a9c7610eeb489626f34af4cea598ac46029ed22b6fe16551d1",
+      "private_section_len": 2824
+    },
+    {
+      "id": "mldsa87-reordered",
+      "seed_hex": "000002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d0d0a",
+      "algorithm": "mldsa87-p384",
+      "names": [
+        "2026",
+        "work"
+      ],
+      "comment": "reordered",
+      "public_sha256": "310e49e615d1e2a2db1b5803f8bdc8affa7cad7470fc57ca3086d4f36793186a",
+      "private_masked_sha256": "9eaffa32afdbdf0b380dd006fd556250681b0d5d60706feaee92d4a00d7ec5eb",
+      "private_section_len": 2832
+    },
+    {
+      "id": "p384-quoted-name",
+      "seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "algorithm": "p384",
+      "names": [
+        "two words"
+      ],
+      "comment": "quoted name",
+      "public_sha256": "2aa70b320e4616594ec8e86ad26f5e90a34e8510a4ec1e181ed23f6679903f95",
+      "private_masked_sha256": "1db5b485d47820a2e2a5c3357e7de05fe667cf8e60848c4f520029150758d0a4",
+      "private_section_len": 216
+    },
+    {
+      "id": "p384-empty-names",
+      "seed_hex": "000002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d0d0a",
+      "algorithm": "p384",
+      "names": [],
+      "comment": "",
+      "public_sha256": "b5dd3194a7efe90f50e3ef7665e2400bc24ff91d187602f3e7fd18d0d6e211b4",
+      "private_masked_sha256": "3184bd523a855712f457de11558ce684a51f43c7f9d7d798bed9f404dd46de6a",
+      "private_section_len": 208
+    },
+    {
+      "id": "rsa4096-empty-names",
+      "seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "algorithm": "rsa4096",
+      "names": [],
+      "comment": "rsa fixture",
+      "public_sha256": "b11f9d4bcc39d6360a90a2403d330ffb5c433f565aa6d808c5d8df92a310f9f3",
+      "private_masked_sha256": "290ccccd058a683e81b63b1179398df4740c227d39aeca35a92c658ec96b6f21",
+      "private_section_len": 1856
+    }
+  ]
+}
