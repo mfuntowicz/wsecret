@@ -908,41 +908,44 @@ impl Store {
     ) -> Result<Lookup<T>, Error> {
         check_name(name)?;
         let len = name.len();
-        let mut block = [0u8; BLOCK];
-        let mut tombstone: Option<u64> = None;
-        let mut decrypted_any = false;
-        let mut offset = BLOCK as u64;
-        while winfile::read_at(&self.file, offset, &mut block).map_err(io_err)? {
-            if self.decrypt(s, &block, payload)? {
-                // Upstream-exact matching over the raw record (plan §1.8):
-                // the tombstone capture is a raw 8-byte prefix compare and
-                // the match compares `name NUL` including the terminator
-                // (upstream `hydro_equal(data, key, len + 1)`), so a record
-                // that fails structural validation is neither a match nor a
-                // scan abort here (upstream `s_get_secret` scans past it;
-                // only the exact-match arm fatals "Invalid secret" and runs
-                // `s_keylen`). `Entry::decode` reproduces both checks below
-                // without exposing partial record bytes.
-                let data: &[u8] = &payload[2..2 + ENTRY_DATA_LEN];
-                if create && tombstone.is_none() && data.starts_with(b"DELETED:") {
-                    tombstone = Some(offset);
-                }
-                let matched = data.len() >= len + 1 && &data[..len] == name && data[len] == 0;
-                if matched {
-                    if create {
-                        return Err(Error::Name(NameError::Exists));
+        s.with_key(|key| {
+            let mut block = [0u8; BLOCK];
+            let mut tombstone: Option<u64> = None;
+            let mut decrypted_any = false;
+            let mut offset = BLOCK as u64;
+            while winfile::read_at(&self.file, offset, &mut block).map_err(io_err)? {
+                if decrypt_with_key(key, &block, payload) {
+                    // Upstream-exact matching over the raw record (plan §1.8):
+                    // the tombstone capture is a raw 8-byte prefix compare and
+                    // the match compares `name NUL` including the terminator
+                    // (upstream `hydro_equal(data, key, len + 1)`), so a record
+                    // that fails structural validation is neither a match nor a
+                    // scan abort here (upstream `s_get_secret` scans past it;
+                    // only the exact-match arm fatals "Invalid secret" and runs
+                    // `s_keylen`). `Entry::decode` reproduces both checks below
+                    // without exposing partial record bytes.
+                    let data: &[u8] = &payload[2..2 + ENTRY_DATA_LEN];
+                    if create && tombstone.is_none() && data.starts_with(b"DELETED:") {
+                        tombstone = Some(offset);
                     }
-                    let entry = Entry::decode(payload).map_err(Error::from)?;
-                    return Ok(Lookup::Found(on_found(offset, &entry)?));
+                    let matched =
+                        data.len() >= len + 1 && &data[..len] == name && data[len] == 0;
+                    if matched {
+                        if create {
+                            return Err(Error::Name(NameError::Exists));
+                        }
+                        let entry = Entry::decode(payload).map_err(Error::from)?;
+                        return Ok(Lookup::Found(on_found(offset, &entry)?));
+                    }
+                    decrypted_any = true;
                 }
-                decrypted_any = true;
+                offset += BLOCK as u64;
             }
-            offset += BLOCK as u64;
-        }
-        Ok(Lookup::NotFound {
-            tombstone: if create { tombstone } else { None },
-            decrypted_any,
-        })
+            Ok(Lookup::NotFound {
+                tombstone: if create { tombstone } else { None },
+                decrypted_any,
+            })
+        })?
     }
 
     /// In-place 512-byte slot write (spec §5.6 point 3): replaces the record
@@ -1338,6 +1341,19 @@ impl Store {
             libhydrogen_sys::secretbox_decrypt(payload, block, &libhydrogen_sys::CTX_SECRET, key)
         })
     }
+}
+
+/// Decrypts one block with an already-open transient key: lookup and scan
+/// paths (`Store::lookup`, `Store::scan_each_at_inner`) open the key once per
+/// request and reuse it for every block; single-slot paths use
+/// `Store::decrypt`, which opens the key itself. The key reference must not be
+/// retained beyond the `Session::with_key` closure that supplied it.
+fn decrypt_with_key(
+    key: &[u8; 32],
+    block: &[u8; BLOCK],
+    payload: &mut [u8; ENTRY_PLAIN_LEN],
+) -> bool {
+    libhydrogen_sys::secretbox_decrypt(payload, block, &libhydrogen_sys::CTX_SECRET, key)
 }
 
 fn map_open_err(e: std::io::Error) -> Error {
