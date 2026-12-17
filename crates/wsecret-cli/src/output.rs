@@ -63,7 +63,7 @@ pub fn s_printable(value: &[u8]) -> bool {
         let c = value[pos];
         pos += 1;
 
-        if (c >= b' ' && c <= b'~') || c == b'\n' || c == b'\t' {
+        if (b' '..=b'~').contains(&c) || c == b'\n' || c == b'\t' {
             continue;
         }
 

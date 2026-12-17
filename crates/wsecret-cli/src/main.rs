@@ -565,11 +565,14 @@ impl<P: Platform> Ctx<'_, P> {
 
     /// Secret value entry with the upstream `s_do` empty-input policy left to
     /// the caller (`None` = empty input; the buffer is wiped either way).
-    fn read_secret(&mut self) -> Result<Option<SecretBytes>, Outcome> {
+    /// TOTP-named records strip one trailing line ending from redirected
+    /// input so Windows text pipelines do not embed CRLF in the seed.
+    fn read_secret(&mut self, name: &[u8]) -> Result<Option<SecretBytes>, Outcome> {
         let mut raw = match self.platform.read_secret(PROMPT_SECRET) {
             Ok(raw) => raw,
             Err(e) => return Err(Outcome::fatal(console_message(&e))),
         };
+        wsecret_core::totp::normalize_totp_seed(name, &mut raw);
         if raw.is_empty() {
             return Ok(None);
         }
@@ -688,10 +691,10 @@ impl<P: Platform> Ctx<'_, P> {
         }
         // Upstream `s_show` writes the console newline as its own
         // `s_write(1, "\n", 1)` after the value bytes.
-        if rendered.newline() {
-            if let Err(outcome) = self.write_stdout(b"\n") {
-                return outcome;
-            }
+        if rendered.newline()
+            && let Err(outcome) = self.write_stdout(b"\n")
+        {
+            return outcome;
         }
         Outcome::Code(EXIT_OK)
     }
@@ -723,10 +726,10 @@ impl<P: Platform> Ctx<'_, P> {
                 decrypted_any,
             }) => (tombstone, decrypted_any),
         };
-        if !decrypted_any {
-            if let Err(outcome) = self.confirm_partition(session) {
-                return outcome;
-            }
+        if !decrypted_any
+            && let Err(outcome) = self.confirm_partition(session)
+        {
+            return outcome;
         }
         let candidate = match self.generate_candidate() {
             Ok(candidate) => candidate,
@@ -767,12 +770,12 @@ impl<P: Platform> Ctx<'_, P> {
                 decrypted_any,
             }) => (tombstone, decrypted_any),
         };
-        if !decrypted_any {
-            if let Err(outcome) = self.confirm_partition(session) {
-                return outcome;
-            }
+        if !decrypted_any
+            && let Err(outcome) = self.confirm_partition(session)
+        {
+            return outcome;
         }
-        let secret = match self.read_secret() {
+        let secret = match self.read_secret(key) {
             Ok(secret) => secret,
             Err(outcome) => return outcome,
         };
@@ -856,7 +859,7 @@ impl<P: Platform> Ctx<'_, P> {
             }
         };
         let name = new_key.unwrap_or(key);
-        let new_value = match self.read_secret() {
+        let new_value = match self.read_secret(name) {
             Err(outcome) => return outcome,
             Ok(Some(secret)) => secret,
             Ok(None) => match (new_key, old_value) {
@@ -900,10 +903,10 @@ impl<P: Platform> Ctx<'_, P> {
                 return self.error(&e);
             }
         }
-        if !decrypted_any {
-            if let Err(outcome) = self.confirm_partition(&unlocked.session) {
-                return outcome;
-            }
+        if !decrypted_any
+            && let Err(outcome) = self.confirm_partition(&unlocked.session)
+        {
+            return outcome;
         }
         let mut derived = match deterministic_pass(&unlocked.session, keys) {
             Ok(derived) => derived,
@@ -953,10 +956,10 @@ impl<P: Platform> Ctx<'_, P> {
                 decrypted_any,
             }) => (tombstone, decrypted_any),
         };
-        if !decrypted_any {
-            if let Err(outcome) = self.confirm_partition(session) {
-                return outcome;
-            }
+        if !decrypted_any
+            && let Err(outcome) = self.confirm_partition(session)
+        {
+            return outcome;
         }
 
         let (public, mut generated) = ssh_agent::generate_ed25519();
@@ -1350,7 +1353,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 /// Strict hex decoding for `--keys-hex` operands: `[0-9a-fA-F]` pairs only.
 fn decode_hex(word: &[u8]) -> Option<Vec<u8>> {
-    if word.len() % 2 != 0 {
+    if !word.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(word.len() / 2);
@@ -2758,6 +2761,45 @@ mod tests {
     }
 
     #[test]
+    fn set_totp_strips_one_trailing_line_ending() {
+        let fx = Fixture::empty("set-totp-crlf");
+        let run = dispatch(
+            &fx.path,
+            FakePlatform::new().with_secret(b"JBSWY3DPEHPK3PXP\r\n"),
+            &[b"set", b"k/totp32"],
+        );
+        assert_eq!(run.code, EXIT_OK);
+        let dump = dispatch(&fx.path, FakePlatform::new(), &[b"dump", b"k/totp32"]);
+        assert_eq!(dump.out, b"JBSWY3DPEHPK3PXP");
+    }
+
+    #[test]
+    fn set_non_totp_preserves_trailing_line_ending() {
+        let fx = Fixture::empty("set-plain-lf");
+        let run = dispatch(
+            &fx.path,
+            FakePlatform::new().with_secret(b"line\n"),
+            &[b"set", b"plain"],
+        );
+        assert_eq!(run.code, EXIT_OK);
+        let dump = dispatch(&fx.path, FakePlatform::new(), &[b"dump", b"plain"]);
+        assert_eq!(dump.out, b"line\n");
+    }
+
+    #[test]
+    fn update_totp_strips_one_trailing_line_ending() {
+        let fx = Fixture::new("update-totp-crlf", &[(b"k/totp32", b"OLD")]);
+        let run = dispatch(
+            &fx.path,
+            FakePlatform::new().with_secret(b"NEWSEED\r\n"),
+            &[b"update", b"k/totp32"],
+        );
+        assert_eq!(run.code, EXIT_OK);
+        let dump = dispatch(&fx.path, FakePlatform::new(), &[b"dump", b"k/totp32"]);
+        assert_eq!(dump.out, b"NEWSEED");
+    }
+
+    #[test]
     fn set_with_empty_input_exits_zero_without_a_write() {
         let fx = Fixture::new("set-empty", &[(b"other", b"x")]);
         let run = dispatch(&fx.path, FakePlatform::new(), &[b"set", b"k2"]);
@@ -3626,7 +3668,7 @@ mod tests {
         fn from_store(path: &Path) -> Oracle {
             let raw = std::fs::read(path).expect("oracle: read store");
             assert!(
-                raw.len() >= HEADER_LEN && raw.len() % BLOCK == 0,
+                raw.len() >= HEADER_LEN && raw.len().is_multiple_of(BLOCK),
                 "oracle: store {} has unexpected length {}",
                 path.display(),
                 raw.len()

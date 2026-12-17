@@ -229,15 +229,15 @@ impl Limits {
     /// parse/create and is not lifted by any policy. A rejection carries the
     /// full diagnosis (limit exceeded, numerical bound, explicit remedy).
     pub fn check_opslimit(&self, ops_limit: u64) -> Result<(), Error> {
-        if let Some(limit) = self.max_opslimit {
-            if ops_limit > limit {
-                return Err(Error::ResourceLimit(LimitExceeded {
-                    kind: LimitKind::OpsLimit,
-                    actual: ops_limit,
-                    limit,
-                    remedy: LimitRemedy::AllowExpensiveKdf,
-                }));
-            }
+        if let Some(limit) = self.max_opslimit
+            && ops_limit > limit
+        {
+            return Err(Error::ResourceLimit(LimitExceeded {
+                kind: LimitKind::OpsLimit,
+                actual: ops_limit,
+                limit,
+                remedy: LimitRemedy::AllowExpensiveKdf,
+            }));
         }
         Ok(())
     }
@@ -296,6 +296,21 @@ impl Drop for WriterGuard<'_> {
     fn drop(&mut self) {
         self.0.unlock_writers();
     }
+}
+
+/// Streaming record callback: slot, exact name bytes, tombstone flag.
+type ScanEachAtCallback<'a> = dyn FnMut(u64, &[u8], bool) -> Result<bool, Error> + 'a;
+
+/// One compare-and-set request, kept together so the mutex-held critical
+/// section does not thread seven positional arguments through two frames.
+struct CasRequest<'a> {
+    slot: u64,
+    session: &'a Session,
+    expect_name: &'a [u8],
+    expect_value: Option<&'a [u8]>,
+    payload: &'a mut [u8; ENTRY_PLAIN_LEN],
+    phase: &'a Cell<CommitState>,
+    warnings: &'a Cell<u32>,
 }
 
 impl Store {
@@ -574,7 +589,7 @@ impl Store {
 
     /// Opens an existing store read/write: reads the 512-byte header block
     /// and validates it as upstream `s_header` does (version 0, `ops_limit`
-    /// >= 10000). Ordinary policy ([`Limits::default`]): `ops_limit` capped
+    /// at least 10000). Ordinary policy ([`Limits::default`]): `ops_limit` capped
     /// at [`OPS_LIMIT_MAX`] before any KDF or prompt (see [`Limits`]).
     pub fn open(path: &Path) -> Result<(Store, Header), Error> {
         Self::open_with_limits(path, Limits::default())
@@ -705,7 +720,7 @@ impl Store {
         &mut self,
         s: &Session,
         needle: Option<&[u8]>,
-        on_record: &mut dyn FnMut(u64, &[u8], bool) -> Result<bool, Error>,
+        on_record: &mut ScanEachAtCallback<'_>,
     ) -> Result<bool, Error> {
         let mut payload = [0u8; ENTRY_PLAIN_LEN];
         let result = self.scan_each_at_inner(s, needle, on_record, &mut payload);
@@ -717,29 +732,34 @@ impl Store {
         &mut self,
         s: &Session,
         needle: Option<&[u8]>,
-        on_record: &mut dyn FnMut(u64, &[u8], bool) -> Result<bool, Error>,
+        on_record: &mut ScanEachAtCallback<'_>,
         payload: &mut [u8; ENTRY_PLAIN_LEN],
     ) -> Result<bool, Error> {
-        let mut block = [0u8; BLOCK];
-        let mut offset = BLOCK as u64;
-        // Fixed 512-byte read buffer; a short read is the tolerated trailing
-        // partial block (spec §1.1) and ends the scan.
-        while winfile::read_at(&self.file, offset, &mut block).map_err(io_err)? {
-            if self.decrypt(s, &block, payload)? {
-                // `Entry::decode` runs the full structural validation
-                // (bounded NUL, `check_name`, slen bounds) — upstream
-                // `s_keylen` fatals on poison names; we abort the scan the
-                // same way (errors carry no record bytes).
-                let entry = Entry::decode(payload).map_err(Error::from)?;
-                if needle.is_none_or(|n| ascii_contains(entry.name, n)) {
-                    if !on_record(offset, entry.name, is_tombstone(entry.name))? {
+        // The plaintext key window is one scan, not one record: the transient
+        // key is opened exactly once around the whole block loop, bounded by
+        // this scan, and zeroized by `with_key` on every path.
+        s.with_key(|key| -> Result<bool, Error> {
+            let mut block = [0u8; BLOCK];
+            let mut offset = BLOCK as u64;
+            // Fixed 512-byte read buffer; a short read is the tolerated trailing
+            // partial block (spec §1.1) and ends the scan.
+            while winfile::read_at(&self.file, offset, &mut block).map_err(io_err)? {
+                if decrypt_with_key(key, &block, payload) {
+                    // `Entry::decode` runs the full structural validation
+                    // (bounded NUL, `check_name`, slen bounds) — upstream
+                    // `s_keylen` fatals on poison names; we abort the scan the
+                    // same way (errors carry no record bytes).
+                    let entry = Entry::decode(payload).map_err(Error::from)?;
+                    if needle.is_none_or(|n| ascii_contains(entry.name, n))
+                        && !on_record(offset, entry.name, is_tombstone(entry.name))?
+                    {
                         return Ok(true);
                     }
                 }
+                offset += BLOCK as u64;
             }
-            offset += BLOCK as u64;
-        }
-        Ok(false)
+            Ok(false)
+        })?
     }
 
     /// Materialized enumeration: the names of every record decryptable with
@@ -815,7 +835,7 @@ impl Store {
         payload: &mut [u8; ENTRY_PLAIN_LEN],
         on_found: impl FnOnce(&Entry<'_>) -> Result<T, Error>,
     ) -> Result<Option<T>, Error> {
-        if slot % BLOCK as u64 != 0 || slot < BLOCK as u64 {
+        if !slot.is_multiple_of(BLOCK as u64) || slot < BLOCK as u64 {
             return Err(Error::Format(FormatError::StoreLayout));
         }
         let mut block = [0u8; BLOCK];
@@ -908,41 +928,43 @@ impl Store {
     ) -> Result<Lookup<T>, Error> {
         check_name(name)?;
         let len = name.len();
-        let mut block = [0u8; BLOCK];
-        let mut tombstone: Option<u64> = None;
-        let mut decrypted_any = false;
-        let mut offset = BLOCK as u64;
-        while winfile::read_at(&self.file, offset, &mut block).map_err(io_err)? {
-            if self.decrypt(s, &block, payload)? {
-                // Upstream-exact matching over the raw record (plan §1.8):
-                // the tombstone capture is a raw 8-byte prefix compare and
-                // the match compares `name NUL` including the terminator
-                // (upstream `hydro_equal(data, key, len + 1)`), so a record
-                // that fails structural validation is neither a match nor a
-                // scan abort here (upstream `s_get_secret` scans past it;
-                // only the exact-match arm fatals "Invalid secret" and runs
-                // `s_keylen`). `Entry::decode` reproduces both checks below
-                // without exposing partial record bytes.
-                let data: &[u8] = &payload[2..2 + ENTRY_DATA_LEN];
-                if create && tombstone.is_none() && data.starts_with(b"DELETED:") {
-                    tombstone = Some(offset);
-                }
-                let matched = data.len() >= len + 1 && &data[..len] == name && data[len] == 0;
-                if matched {
-                    if create {
-                        return Err(Error::Name(NameError::Exists));
+        s.with_key(|key| {
+            let mut block = [0u8; BLOCK];
+            let mut tombstone: Option<u64> = None;
+            let mut decrypted_any = false;
+            let mut offset = BLOCK as u64;
+            while winfile::read_at(&self.file, offset, &mut block).map_err(io_err)? {
+                if decrypt_with_key(key, &block, payload) {
+                    // Upstream-exact matching over the raw record (plan §1.8):
+                    // the tombstone capture is a raw 8-byte prefix compare and
+                    // the match compares `name NUL` including the terminator
+                    // (upstream `hydro_equal(data, key, len + 1)`), so a record
+                    // that fails structural validation is neither a match nor a
+                    // scan abort here (upstream `s_get_secret` scans past it;
+                    // only the exact-match arm fatals "Invalid secret" and runs
+                    // `s_keylen`). `Entry::decode` reproduces both checks below
+                    // without exposing partial record bytes.
+                    let data: &[u8] = &payload[2..2 + ENTRY_DATA_LEN];
+                    if create && tombstone.is_none() && data.starts_with(b"DELETED:") {
+                        tombstone = Some(offset);
                     }
-                    let entry = Entry::decode(payload).map_err(Error::from)?;
-                    return Ok(Lookup::Found(on_found(offset, &entry)?));
+                    let matched = data.len() > len && &data[..len] == name && data[len] == 0;
+                    if matched {
+                        if create {
+                            return Err(Error::Name(NameError::Exists));
+                        }
+                        let entry = Entry::decode(payload).map_err(Error::from)?;
+                        return Ok(Lookup::Found(on_found(offset, &entry)?));
+                    }
+                    decrypted_any = true;
                 }
-                decrypted_any = true;
+                offset += BLOCK as u64;
             }
-            offset += BLOCK as u64;
-        }
-        Ok(Lookup::NotFound {
-            tombstone: if create { tombstone } else { None },
-            decrypted_any,
-        })
+            Ok(Lookup::NotFound {
+                tombstone: if create { tombstone } else { None },
+                decrypted_any,
+            })
+        })?
     }
 
     /// In-place 512-byte slot write (spec §5.6 point 3): replaces the record
@@ -1005,15 +1027,16 @@ impl Store {
         let phase = Cell::new(CommitState::NotCommitted);
         let warnings = Cell::new(0u32);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.cas_inner(
+            let mut request = CasRequest {
                 slot,
-                s,
+                session: s,
                 expect_name,
                 expect_value,
-                &mut payload,
-                &phase,
-                &warnings,
-            )
+                payload: &mut payload,
+                phase: &phase,
+                warnings: &warnings,
+            };
+            self.cas_inner(&mut request)
         }));
         libhydrogen_sys::memzero(&mut payload);
         match result {
@@ -1029,16 +1052,7 @@ impl Store {
         }
     }
 
-    fn cas_inner(
-        &mut self,
-        slot: u64,
-        s: &Session,
-        expect_name: &[u8],
-        expect_value: Option<&[u8]>,
-        payload: &mut [u8; ENTRY_PLAIN_LEN],
-        phase: &Cell<CommitState>,
-        warnings: &Cell<u32>,
-    ) -> Result<CommitReceipt, CasFailure> {
+    fn cas_inner(&mut self, request: &mut CasRequest<'_>) -> Result<CommitReceipt, CasFailure> {
         // wsecret-writer serialization (spec §5.6 points 1-2): held across
         // the compare AND the write (the mutex ACL/effective-permission
         // validation runs inside `WriterMutex::acquire`, before any write).
@@ -1052,26 +1066,18 @@ impl Store {
             );
         }
         if self.mutex.as_ref().is_some_and(|m| m.abandoned) {
-            warnings.set(warnings.get() | WARN_ABANDONED_MUTEX);
+            request
+                .warnings
+                .set(request.warnings.get() | WARN_ABANDONED_MUTEX);
         }
-        let result =
-            self.cas_locked(slot, s, expect_name, expect_value, payload, phase, warnings);
+        let result = self.cas_locked(request);
         self.release_if(acquired_here);
         result
     }
 
     /// The CAS critical section with the writer mutex held: §5.6 6b
     /// revalidation, in-place shape checks, content compare, encrypt, write.
-    fn cas_locked(
-        &mut self,
-        slot: u64,
-        s: &Session,
-        expect_name: &[u8],
-        expect_value: Option<&[u8]>,
-        payload: &mut [u8; ENTRY_PLAIN_LEN],
-        phase: &Cell<CommitState>,
-        warnings: &Cell<u32>,
-    ) -> Result<CommitReceipt, CasFailure> {
+    fn cas_locked(&mut self, request: &mut CasRequest<'_>) -> Result<CommitReceipt, CasFailure> {
         self.revalidate().map_err(CasFailure::Write)?;
 
         // In-place shape rules (spec §3.5): the store length must be a
@@ -1080,11 +1086,11 @@ impl Store {
         // compare-and-set never appends. All rejections are pre-write.
         let len = winfile::file_len(&self.file)
             .map_err(|e| CasFailure::Write(CommitFailure::from(e)))?;
-        if len % BLOCK as u64 != 0
+        if !len.is_multiple_of(BLOCK as u64)
             || len < BLOCK as u64
-            || slot % BLOCK as u64 != 0
-            || slot < BLOCK as u64
-            || slot + BLOCK as u64 > len
+            || !request.slot.is_multiple_of(BLOCK as u64)
+            || request.slot < BLOCK as u64
+            || request.slot + BLOCK as u64 > len
         {
             return Err(CasFailure::Write(CommitFailure::before_write(
                 Error::Format(FormatError::StoreLayout),
@@ -1093,22 +1099,30 @@ impl Store {
 
         // Content CAS under the mutex (the read gap closes here).
         let mut current = [0u8; ENTRY_PLAIN_LEN];
-        let compare = self.cas_compare(s, slot, expect_name, expect_value, &mut current);
+        let compare = self.cas_compare(
+            request.session,
+            request.slot,
+            request.expect_name,
+            request.expect_value,
+            &mut current,
+        );
         libhydrogen_sys::memzero(&mut current);
         compare?;
 
         let mut block = [0u8; BLOCK];
-        s.with_key(|key| {
-            libhydrogen_sys::secretbox_encrypt(
-                &mut block,
-                payload,
-                &libhydrogen_sys::CTX_SECRET,
-                key,
-            );
-        })
-        .map_err(|e| CasFailure::Write(CommitFailure::before_write(e)))?;
+        request
+            .session
+            .with_key(|key| {
+                libhydrogen_sys::secretbox_encrypt(
+                    &mut block,
+                    &*request.payload,
+                    &libhydrogen_sys::CTX_SECRET,
+                    key,
+                );
+            })
+            .map_err(|e| CasFailure::Write(CommitFailure::before_write(e)))?;
 
-        self.write_block(slot, &block, phase, warnings)
+        self.write_block(request.slot, &block, request.phase, request.warnings)
             .map_err(CasFailure::Write)
     }
 
@@ -1144,13 +1158,13 @@ impl Store {
                     value_changed: false,
                 }));
             }
-            if let Some(expected) = expect_value {
-                if !libhydrogen_sys::equal(entry.value, expected) {
-                    return Err(CasFailure::Mismatch(CasMismatch {
-                        found: Some(meta),
-                        value_changed: true,
-                    }));
-                }
+            if let Some(expected) = expect_value
+                && !libhydrogen_sys::equal(entry.value, expected)
+            {
+                return Err(CasFailure::Mismatch(CasMismatch {
+                    found: Some(meta),
+                    value_changed: true,
+                }));
             }
             true
         } else {
@@ -1240,14 +1254,16 @@ impl Store {
         // len for an append. All rejections are pre-write: the store is
         // unchanged (plan §5.6 point 5).
         let len = winfile::file_len(&self.file)?;
-        if len % BLOCK as u64 != 0 || len < BLOCK as u64 {
+        if !len.is_multiple_of(BLOCK as u64) || len < BLOCK as u64 {
             return Err(CommitFailure::before_write(Error::Format(
                 FormatError::StoreLayout,
             )));
         }
         let append = offset == len;
         if !append
-            && (offset % BLOCK as u64 != 0 || offset < BLOCK as u64 || offset + BLOCK as u64 > len)
+            && (!offset.is_multiple_of(BLOCK as u64)
+                || offset < BLOCK as u64
+                || offset + BLOCK as u64 > len)
         {
             return Err(CommitFailure::before_write(Error::Format(
                 FormatError::StoreLayout,
@@ -1338,6 +1354,19 @@ impl Store {
             libhydrogen_sys::secretbox_decrypt(payload, block, &libhydrogen_sys::CTX_SECRET, key)
         })
     }
+}
+
+/// Decrypts one block with an already-open transient key: lookup and scan
+/// paths (`Store::lookup`, `Store::scan_each_at_inner`) open the key once per
+/// request and reuse it for every block; single-slot paths use
+/// `Store::decrypt`, which opens the key itself. The key reference must not be
+/// retained beyond the `Session::with_key` closure that supplied it.
+fn decrypt_with_key(
+    key: &[u8; 32],
+    block: &[u8; BLOCK],
+    payload: &mut [u8; ENTRY_PLAIN_LEN],
+) -> bool {
+    libhydrogen_sys::secretbox_decrypt(payload, block, &libhydrogen_sys::CTX_SECRET, key)
 }
 
 fn map_open_err(e: std::io::Error) -> Error {

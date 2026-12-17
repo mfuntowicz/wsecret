@@ -456,7 +456,7 @@ fn prf_assertion(
                 ok = flags & FLAG_UP != 0 && flags & FLAG_UV != 0;
             }
         }
-        Some(key).filter(|_| ok)
+        ok.then_some(key)
     };
     // SAFETY: matches the allocation above.
     unsafe { WebAuthNFreeAssertion(assertion) };

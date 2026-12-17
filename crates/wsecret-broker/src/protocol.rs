@@ -68,6 +68,20 @@
 //! obey the same rule: [`Opcode::Code`] copies them to the clipboard and
 //! returns only the countdown.
 //!
+//! Exactly TWO user-accepted weakenings of that rule exist, and nothing
+//! else:
+//!
+//! - Unlock mode 2 ([`Request::Unlock`]) carries the master passphrase (and
+//!   an optional retype) as UTF-8 bytes in the frame body — in-window
+//!   `PasswordBox` entry instead of the broker-native prompt. The bytes
+//!   transit the private pipe and live in the client's CLR string; the
+//!   broker copies them into locked memory and wipes every copy on every
+//!   path.
+//! - [`Opcode::GetUrl`] returns the stored VALUE of one record whose final
+//!   `/`-separated name component is exactly `url`, so the UI can fetch and
+//!   cache the favicon itself. No other value, seed, session key or TOTP
+//!   digit ever crosses.
+//!
 //! Name bytes are the record identity: EXACT raw store bytes, up to
 //! [`MAX_NAME`] bytes, compared byte-for-byte, never normalized or
 //! re-encoded.
@@ -221,6 +235,7 @@ impl Lifecycle {
             | Opcode::Copy
             | Opcode::Code
             | Opcode::CodeTargets
+            | Opcode::GetUrl
             | Opcode::New
             | Opcode::Set
             | Opcode::Update
@@ -275,7 +290,8 @@ pub enum Opcode {
     Cancel = 0x0003,
     /// Teardown and exit 0.
     Shutdown = 0x0004,
-    /// Unlock the store (broker-native masked prompt, or Hello PRF).
+    /// Unlock the store (broker-native masked prompt, Hello PRF, or a
+    /// caller-supplied in-window passphrase).
     Unlock = 0x0010,
     /// Wipe the session; optionally clear the owned clipboard.
     Lock = 0x0011,
@@ -290,6 +306,11 @@ pub enum Opcode {
     /// Code targets for one picked record (metadata only; the Ctrl+Enter
     /// "Copy code" chooser input).
     CodeTargets = 0x0024,
+    /// Fetch one record's stored `url` value for the UI's own favicon
+    /// fetch (the deliberate value-to-UI exception; see the security
+    /// policy). Session-scoped; only names whose final `/` component is
+    /// exactly `url` are legal ([`is_url_leaf_name`]).
+    GetUrl = 0x0025,
     /// Generate and store a fresh secret (value goes to the clipboard).
     New = 0x0030,
     /// Create/replace a secret with broker-native masked value entry.
@@ -317,6 +338,7 @@ impl Opcode {
             0x0022 => Opcode::Copy,
             0x0023 => Opcode::Code,
             0x0024 => Opcode::CodeTargets,
+            0x0025 => Opcode::GetUrl,
             0x0030 => Opcode::New,
             0x0031 => Opcode::Set,
             0x0032 => Opcode::Update,
@@ -337,6 +359,7 @@ impl Opcode {
                 | Opcode::Copy
                 | Opcode::Code
                 | Opcode::CodeTargets
+                | Opcode::GetUrl
                 | Opcode::New
                 | Opcode::Set
                 | Opcode::Update
@@ -364,8 +387,10 @@ pub enum WireStatus {
     /// The store file does not exist (core 4).
     StoreNotFound = 4,
     /// The store file already exists (core 5; reserved — use `AlreadyExists`).
+    #[expect(dead_code, reason = "reserved core status code; wire uses AlreadyExists")]
     StoreExists = 5,
     /// STORE format version unsupported (core 6; not the wire version).
+    #[expect(dead_code, reason = "reserved core status code; wire uses VersionMismatch")]
     UnsupportedVersion = 6,
     /// Store structure violates the format contract (core 7).
     MalformedStore = 7,
@@ -397,6 +422,7 @@ pub enum WireStatus {
     /// Secret-memory protection failed (core 20).
     MemoryProtection = 20,
     /// Filesystem lacks required semantics (core 21; reserved).
+    #[expect(dead_code, reason = "reserved core status code; broker maps this to Io")]
     UnsupportedFilesystem = 21,
     /// SSH-agent access unavailable (core 22; reserved — no agents here).
     AgentUnavailable = 22,
@@ -556,11 +582,6 @@ impl<'a> BodyReader<'a> {
         BodyReader { body, at: 0 }
     }
 
-    /// Cursor position (for diagnostics).
-    pub fn position(&self) -> usize {
-        self.at
-    }
-
     /// Bytes left after the cursor.
     pub fn remaining(&self) -> usize {
         self.body.len() - self.at
@@ -675,8 +696,15 @@ pub enum Request {
     Shutdown,
     /// Unlock attempt.
     Unlock {
-        /// 0 = broker-native masked prompt, 1 = Hello PRF.
+        /// 0 = broker-native masked prompt, 1 = Hello PRF, 2 = caller-supplied
+        /// in-window passphrase (`passphrase`/`confirm` below).
         mode: u8,
+        /// Mode 2 ONLY: the master passphrase (UTF-8 bytes, 1..=127). Empty
+        /// for modes 0/1. The broker wipes every copy on every path.
+        passphrase: Vec<u8>,
+        /// Mode 2 ONLY: the caller's retype of the passphrase (0..=127 bytes)
+        /// or empty for "no retype". Empty for modes 0/1.
+        confirm: Vec<u8>,
     },
     /// Lock the session.
     Lock {
@@ -730,6 +758,13 @@ pub enum Request {
         /// Source raw name bytes.
         name: Vec<u8>,
     },
+    /// Fetch one record's stored `url` value (favicon fetch; the deliberate
+    /// value-to-UI exception, see the module docs).
+    GetUrl {
+        /// Raw name bytes; the final `/` component MUST be exactly `url`
+        /// ([`is_url_leaf_name`]) — enforced by the handler.
+        name: Vec<u8>,
+    },
     /// Generate + store (fresh value goes to the secure clipboard).
     New {
         /// Raw name bytes.
@@ -769,6 +804,15 @@ pub fn validate_name(name: &[u8]) -> Result<(), WireStatus> {
         return Err(WireStatus::InvalidName);
     }
     Ok(())
+}
+
+/// The [`Opcode::GetUrl`] name rule: only a name whose FINAL `/`-separated
+/// component is exactly `url` may have its value returned to the client
+/// (`url`, `Work/GitHub/url`, … — never `urls`, `URL`, `Work/url/x` or
+/// `Work/url `). Pure predicate over the raw name bytes: no allocation, no
+/// normalization.
+pub fn is_url_leaf_name(name: &[u8]) -> bool {
+    name == b"url" || name.ends_with(b"/url")
 }
 
 /// Decode failure classification. Structural failures are protocol
@@ -813,11 +857,37 @@ pub fn parse_request(opcode: Opcode, body: &[u8]) -> Result<Request, ParseError>
         Opcode::Shutdown => Request::Shutdown,
         Opcode::Unlock => {
             let mode = r.u8().ok_or_else(fatal)?;
-            let _pad = r.bytes(3).ok_or_else(fatal)?;
-            if mode > 1 {
-                return Err(Reject(WireStatus::InvalidArgument));
+            match mode {
+                // Modes 0/1: legacy 4-byte body, no material.
+                0 | 1 => {
+                    let _pad = r.bytes(3).ok_or_else(fatal)?;
+                    Request::Unlock {
+                        mode,
+                        passphrase: Vec::new(),
+                        confirm: Vec::new(),
+                    }
+                }
+                // Mode 2 (in-window passphrase entry): a 4-byte preamble
+                // `mode | pass_len | confirm_len | pad`, then the material.
+                // pass_len is 1..=127, confirm_len 0..=127 — illegal VALUES,
+                // non-fatal. Truncation/trailing bytes stay structural.
+                2 => {
+                    let pass_len = r.u8().ok_or_else(fatal)?;
+                    let confirm_len = r.u8().ok_or_else(fatal)?;
+                    let _pad = r.bytes(1).ok_or_else(fatal)?;
+                    if !(1..=127).contains(&pass_len) || confirm_len > 127 {
+                        return Err(Reject(WireStatus::InvalidArgument));
+                    }
+                    let passphrase = r.bytes(pass_len as usize).ok_or_else(fatal)?.to_vec();
+                    let confirm = r.bytes(confirm_len as usize).ok_or_else(fatal)?.to_vec();
+                    Request::Unlock {
+                        mode,
+                        passphrase,
+                        confirm,
+                    }
+                }
+                _ => return Err(Reject(WireStatus::InvalidArgument)),
             }
-            Request::Unlock { mode }
         }
         Opcode::Lock => Request::Lock {
             clear_clipboard: r.u8().ok_or_else(fatal)?,
@@ -870,6 +940,11 @@ pub fn parse_request(opcode: Opcode, body: &[u8]) -> Result<Request, ParseError>
                 name: read_name(&mut r)?,
             }
         }
+        // The `url`-leaf rule is a handler-side acceptance rule (its error
+        // is `InvalidArgument`, not a name-rule status): decode only.
+        Opcode::GetUrl => Request::GetUrl {
+            name: read_name(&mut r)?,
+        },
         Opcode::New => {
             let name = read_name(&mut r)?;
             let gen_kind = r.u8().ok_or_else(fatal)?;
@@ -1225,5 +1300,133 @@ mod tests {
         // Old opcodes keep their wire values.
         assert_eq!(Opcode::from_wire(0x0022), Some(Opcode::Copy));
         assert_eq!(Opcode::from_wire(0x0023), Some(Opcode::Code));
+    }
+
+    #[test]
+    fn unlock_mode_2_carries_the_passphrase_and_confirm_material() {
+        // Valid: mode | pass_len | confirm_len | pad | pass | confirm.
+        let mut body = vec![2u8, 3, 2, 0];
+        body.extend_from_slice(b"abc");
+        body.extend_from_slice(b"xy");
+        assert_eq!(
+            parse_request(Opcode::Unlock, &body).unwrap(),
+            Request::Unlock {
+                mode: 2,
+                passphrase: b"abc".to_vec(),
+                confirm: b"xy".to_vec(),
+            }
+        );
+
+        // Empty pass: pass_len is 1..=127 — illegal VALUE, non-fatal.
+        assert_eq!(
+            parse_request(Opcode::Unlock, &[2u8, 0, 0, 0]),
+            Err(ParseError::Reject(WireStatus::InvalidArgument))
+        );
+
+        // Overlong pass/confirm: above 127 — illegal VALUE, non-fatal.
+        let mut overlong_pass = vec![2u8, 128, 0, 0];
+        overlong_pass.extend_from_slice(&[0u8; 128]);
+        assert_eq!(
+            parse_request(Opcode::Unlock, &overlong_pass),
+            Err(ParseError::Reject(WireStatus::InvalidArgument))
+        );
+        let mut overlong_confirm = vec![2u8, 1, 128, 0, b'a'];
+        overlong_confirm.extend_from_slice(&[0u8; 128]);
+        assert_eq!(
+            parse_request(Opcode::Unlock, &overlong_confirm),
+            Err(ParseError::Reject(WireStatus::InvalidArgument))
+        );
+
+        // Trailing byte = structural protocol violation.
+        let mut with_tail = body.clone();
+        with_tail.push(0);
+        assert_eq!(
+            parse_request(Opcode::Unlock, &with_tail),
+            Err(ParseError::Fatal(WireStatus::InvalidArgument))
+        );
+        // Short body (preamble cut) = structural protocol violation.
+        assert_eq!(
+            parse_request(Opcode::Unlock, &[2u8, 3, 2, 0, b'a']),
+            Err(ParseError::Fatal(WireStatus::InvalidArgument))
+        );
+
+        // Modes 0/1 keep the legacy 4-byte body and carry no material.
+        for mode in [0u8, 1] {
+            assert_eq!(
+                parse_request(Opcode::Unlock, &[mode, 0, 0, 0]).unwrap(),
+                Request::Unlock {
+                    mode,
+                    passphrase: Vec::new(),
+                    confirm: Vec::new(),
+                }
+            );
+        }
+        // Mode > 2 is an illegal VALUE, non-fatal.
+        assert_eq!(
+            parse_request(Opcode::Unlock, &[3, 0, 0, 0]),
+            Err(ParseError::Reject(WireStatus::InvalidArgument))
+        );
+    }
+
+    #[test]
+    fn get_url_parses_and_is_session_scoped() {
+        // Name blob parses; the url-leaf rule is a handler acceptance rule.
+        let mut body = Vec::new();
+        body.extend_from_slice(&15u16.to_le_bytes());
+        body.extend_from_slice(b"Work/GitHub/url");
+        assert_eq!(
+            parse_request(Opcode::GetUrl, &body).unwrap(),
+            Request::GetUrl {
+                name: b"Work/GitHub/url".to_vec(),
+            }
+        );
+
+        // Trailing byte = structural protocol violation.
+        let mut with_tail = body.clone();
+        with_tail.push(0);
+        assert_eq!(
+            parse_request(Opcode::GetUrl, &with_tail),
+            Err(ParseError::Fatal(WireStatus::InvalidArgument))
+        );
+
+        // Name rules enforced at decode as a NON-fatal rejection.
+        let mut bad_name = Vec::new();
+        bad_name.extend_from_slice(&2u16.to_le_bytes());
+        bad_name.extend_from_slice(b"a ");
+        assert_eq!(
+            parse_request(Opcode::GetUrl, &bad_name),
+            Err(ParseError::Reject(WireStatus::InvalidName))
+        );
+
+        // Classification: registered at 0x0025, session-scoped, Unlocked only.
+        assert_eq!(Opcode::from_wire(0x0025), Some(Opcode::GetUrl));
+        assert!(Opcode::GetUrl.is_session_scoped());
+        assert!(Lifecycle::Unlocked.permits(Opcode::GetUrl));
+        assert!(!Lifecycle::Locked.permits(Opcode::GetUrl));
+        assert!(!Lifecycle::Unlocking.permits(Opcode::GetUrl));
+    }
+
+    #[test]
+    fn get_url_name_rule_is_the_final_component() {
+        for name in [
+            &b"url"[..],
+            &b"Work/GitHub/url"[..],
+            &b"a/b/c/url"[..],
+            &b"vault/group/url"[..],
+        ] {
+            assert!(is_url_leaf_name(name), "{name:?}");
+        }
+        for name in [
+            &b""[..],
+            &b"urls"[..],
+            &b"URL"[..],
+            &b"Work/url/x"[..],
+            &b"Work/url/"[..],
+            &b"Work/urlname"[..],
+            &b"Work/url "[..],
+            &b"x/url/y/urlx"[..],
+        ] {
+            assert!(!is_url_leaf_name(name), "{name:?}");
+        }
     }
 }

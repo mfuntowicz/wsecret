@@ -21,8 +21,12 @@ namespace WSecret;
 /// <summary>
 /// Quick Access shell window and controller. Owns the broker channel, the
 /// native hosts (message window, global hotkey, tray) and all view state
-/// transitions. SECURITY CONTRACT: only metadata ever reaches this class —
-/// values, passphrases and TOTP codes live and die inside the broker process.
+/// transitions. SECURITY CONTRACT: this class holds metadata only — secret
+/// values, TOTP seeds and codes live and die inside the broker process. Two
+/// accepted weakenings (user-approved, documented in threat-model): the
+/// lock-screen passphrase briefly exists here (PasswordBox string plus UTF-8
+/// bytes crossing the private pipe for unlock mode 2), and one stored "url"
+/// value crosses here for favicon fetch and URL open.
 ///
 /// Stale-response rejection is enforced at three layers:
 /// 1. BrokerClient drops responses whose generation is not the last known one;
@@ -62,6 +66,9 @@ public sealed partial class MainWindow : Window, IShellActions
     private bool _syncingView;
     private bool _codesRefreshRunning;
     private bool _exiting;
+    private bool _syncingGroupSelection;
+    private int _passphraseUnlockRunning;
+    private CancellationTokenSource? _logoCts;
 
     public MainWindow()
     {
@@ -365,14 +372,17 @@ public sealed partial class MainWindow : Window, IShellActions
         {
             VM.BrokerConnected = false;
             VM.State = BrokerLifecycle.Locked;
-            VM.ShowError("Broker unavailable", ex.Message + " Use “Retry broker” to try again.");
+            VM.StatusText = "Broker unavailable.";
+            VM.ShowError("Broker unavailable", ex.Message);
         }
         catch (OperationCanceledException ex)
         {
             if (!_lifetime.IsCancellationRequested)
             {
                 VM.BrokerConnected = false;
-                VM.ShowError("Broker unavailable", ex.Message + " Use “Retry broker” to try again.");
+                VM.State = BrokerLifecycle.Locked;
+                VM.StatusText = "Broker unavailable.";
+                VM.ShowError("Broker unavailable", ex.Message);
             }
         }
         catch (IOException ex)
@@ -383,7 +393,8 @@ public sealed partial class MainWindow : Window, IShellActions
         {
             VM.BrokerConnected = false;
             VM.State = BrokerLifecycle.Locked;
-            VM.ShowError("Broker unavailable", ex.GetType().Name + ": " + ex.Message + " Use “Retry broker” to try again.");
+            VM.StatusText = "Broker unavailable.";
+            VM.ShowError("Broker unavailable", ex.GetType().Name + ": " + ex.Message);
         }
     }
 
@@ -420,6 +431,7 @@ public sealed partial class MainWindow : Window, IShellActions
         if (lifecycle == BrokerLifecycle.Locked)
         {
             VM.ResetForLock();
+            CancelLogoLoads();
             _nameIndex = null;
             _searchDebounce.Stop();
             SearchBox.Text = EditorNameBox.Text = EditorNewNameBox.Text = EditorSubkeysBox.Text = string.Empty;
@@ -437,12 +449,32 @@ public sealed partial class MainWindow : Window, IShellActions
 
         VM.BrokerConnected = false;
         ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
-        VM.StatusText = "Broker disconnected.";
-        VM.ShowError("Broker channel lost", ex.Message + " Use “Retry broker” to reconnect.");
+        ResetPassphraseUi();
+        VM.StatusText = "Broker disconnected. Unlocking starts a new broker session.";
+        VM.ShowError(
+            "Broker channel lost",
+            "The broker connection closed. Unlocking starts a new broker session.");
         await Task.CompletedTask;
     }
 
     // ---- IShellActions ---------------------------------------------------
+
+    /// <summary>
+    /// Returns the connected broker, auto-starting one when
+    /// <see cref="_broker"/> is null or disconnected. MUST be called under
+    /// <see cref="_brokerGate"/>: it calls <see cref="StartBrokerCoreAsync"/>
+    /// directly because <see cref="StartBrokerAsync"/> would re-enter the gate.
+    /// </summary>
+    private async Task<BrokerClient?> EnsureBrokerCoreAsync()
+    {
+        if (_broker is { } broker && VM.BrokerConnected)
+        {
+            return broker;
+        }
+
+        await StartBrokerCoreAsync();
+        return VM.BrokerConnected ? _broker : null;
+    }
 
     public async Task UnlockAsync(bool withHello)
     {
@@ -459,11 +491,10 @@ public sealed partial class MainWindow : Window, IShellActions
 
     private async Task UnlockCoreAsync(bool withHello)
     {
-        BrokerClient? broker = _broker;
+        BrokerClient? broker = await EnsureBrokerCoreAsync();
         if (broker is null)
         {
-            VM.ShowError("Broker unavailable", "Start the broker first (Retry broker).");
-            return;
+            return; // EnsureBrokerCoreAsync reported the failure.
         }
 
         VM.ClearError();
@@ -474,7 +505,7 @@ public sealed partial class MainWindow : Window, IShellActions
         try
         {
             await broker.UnlockAsync(withHello ? UnlockMode.HelloPrf : UnlockMode.BrokerPrompt, _lifetime.Token);
-            if (!ReferenceEquals(_broker, broker))
+            if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
             {
                 return;
             }
@@ -484,11 +515,19 @@ public sealed partial class MainWindow : Window, IShellActions
         }
         catch (OperationCanceledException)
         {
+            if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
+            {
+                return;
+            }
             await RefreshLifecycleAsync(broker);
             VM.StatusText = "Unlock cancelled.";
         }
         catch (BrokerRequestException ex)
         {
+            if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
+            {
+                return;
+            }
             await RefreshLifecycleAsync(broker);
             VM.ShowError("Unlock failed", ex.Message);
         }
@@ -496,6 +535,144 @@ public sealed partial class MainWindow : Window, IShellActions
         {
             await HandleChannelLostAsync(ex, broker);
         }
+    }
+
+    /// <summary>
+    /// Lock-screen passphrase unlock (wire mode 2). The passphrase is read from
+    /// <see cref="PassphraseBox"/> and UTF-8 encoded here (accepted weakening:
+    /// it exists in this process and crosses the pipe); the byte buffers are
+    /// zeroized on every outcome. A <see cref="BrokerStatus.ConfirmationRequired"/>
+    /// answer keeps the passphrase box and reveals the confirmation box; every
+    /// other outcome clears both boxes.
+    /// </summary>
+    private async Task UnlockWithPassphraseAsync(bool withConfirmation)
+    {
+        if (Interlocked.Exchange(ref _passphraseUnlockRunning, 1) != 0)
+        {
+            return;
+        }
+
+        byte[]? passphrase = null;
+        byte[]? confirm = null;
+        bool keepPassphraseBox = false;
+        try
+        {
+            try
+            {
+                passphrase = NameCodec.Utf8Bytes(PassphraseBox.Password);
+                confirm = withConfirmation ? NameCodec.Utf8Bytes(ConfirmPassphraseBox.Password) : null;
+            }
+            catch (ArgumentException ex)
+            {
+                VM.ShowError("Unlock failed", ex.Message, warning: true);
+                return;
+            }
+
+            if (passphrase.Length == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await _brokerGate.WaitAsync(_lifetime.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                BrokerClient? broker = await EnsureBrokerCoreAsync();
+                if (broker is null)
+                {
+                    return; // EnsureBrokerCoreAsync reported the failure.
+                }
+
+                VM.ClearError();
+                VM.State = BrokerLifecycle.Unlocking;
+                VM.StatusText = "Unlocking…";
+                try
+                {
+                    await broker.UnlockWithPassphraseAsync(passphrase, confirm, _lifetime.Token);
+                    if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
+                    {
+                        return;
+                    }
+                    VM.NeedsPassphraseConfirmation = false;
+                    await RefreshLifecycleAsync(broker);
+                    VM.StatusText = "Unlocked.";
+                    await RefreshAsync();
+                }
+                catch (BrokerRequestException ex) when (ex.Status == BrokerStatus.ConfirmationRequired)
+                {
+                    // No record decrypted and no confirmation was sent: reveal
+                    // the confirmation box, keep the first box for the retype.
+                    // The flag is set AFTER the lifecycle refresh because
+                    // ResetForLock (applied there) resets it.
+                    keepPassphraseBox = true;
+                    await RefreshLifecycleAsync(broker);
+                    VM.NeedsPassphraseConfirmation = true;
+                    VM.StatusText = "Type the passphrase again to confirm.";
+                }
+                catch (OperationCanceledException)
+                {
+                    VM.NeedsPassphraseConfirmation = false;
+                    if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
+                    {
+                        return;
+                    }
+                    await RefreshLifecycleAsync(broker);
+                    VM.StatusText = "Unlock cancelled.";
+                }
+                catch (BrokerRequestException ex)
+                {
+                    VM.NeedsPassphraseConfirmation = false;
+                    if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
+                    {
+                        return;
+                    }
+                    await RefreshLifecycleAsync(broker);
+                    VM.StatusText = "Unlock failed.";
+                    VM.ShowError("Unlock failed", ex.Message);
+                }
+                catch (IOException ex)
+                {
+                    VM.NeedsPassphraseConfirmation = false;
+                    await HandleChannelLostAsync(ex, broker);
+                }
+            }
+            finally
+            {
+                _brokerGate.Release();
+            }
+        }
+        finally
+        {
+            if (passphrase is not null)
+            {
+                Array.Clear(passphrase);
+            }
+            if (confirm is not null)
+            {
+                Array.Clear(confirm);
+            }
+            if (!keepPassphraseBox)
+            {
+                PassphraseBox.Password = string.Empty;
+            }
+            ConfirmPassphraseBox.Password = string.Empty;
+            Interlocked.Exchange(ref _passphraseUnlockRunning, 0);
+        }
+    }
+
+    /// <summary>Resets the lock-screen passphrase UI (explicit lock, channel loss).</summary>
+    private void ResetPassphraseUi()
+    {
+        VM.NeedsPassphraseConfirmation = false;
+        PassphraseBox.Password = string.Empty;
+        ConfirmPassphraseBox.Password = string.Empty;
     }
 
     public async Task LockAsync()
@@ -530,6 +707,7 @@ public sealed partial class MainWindow : Window, IShellActions
                 return;
             }
             ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
+            ResetPassphraseUi();
             VM.StatusText = "Locked.";
         }
         catch (OperationCanceledException)
@@ -571,9 +749,9 @@ public sealed partial class MainWindow : Window, IShellActions
                 // No name can contain a needle longer than 255 bytes.
                 VM.Results.Clear();
                 _resultsQuery = VM.SearchText;
-                UpdateResultActions();
+                VM.SetGroups(Array.Empty<SecretGroup>());
+                SelectGroup(null, null, 0);
                 VM.Codes.Clear();
-                VM.EntryCountText = "0 entries";
                 VM.StatusText = "No entries match.";
                 return;
             }
@@ -595,25 +773,27 @@ public sealed partial class MainWindow : Window, IShellActions
                 if (needle.Length == 0 && entries.Count == total) _nameIndex = entries;
             }
 
-            EntryItem? previous = _resultsQuery == VM.SearchText ? VM.SelectedEntry : null;
-            int next = entries.Count == 0 ? -1 : 0;
+            // Selection is preserved by GroupKey with field (FieldPath, Slot):
+            // rows are (raw name, slot) identity and raw names may repeat.
+            bool keepSelection = _resultsQuery == VM.SearchText;
+            string? previousKey = keepSelection ? VM.SelectedGroup?.GroupKey : null;
+            string? previousFieldPath = keepSelection ? VM.SelectedField?.FieldPath : null;
+            ulong previousSlot = keepSelection && VM.SelectedField is { } previousField ? previousField.Slot : 0;
             _resultsQuery = null;
             VM.Results.Clear();
             foreach (EntryItem item in entries)
             {
-                if (previous is not null && item.Slot == previous.Slot &&
-                    item.RawName.AsSpan().SequenceEqual(previous.RawName))
-                    next = VM.Results.Count;
                 VM.Results.Add(item);
             }
 
             _resultsQuery = VM.SearchText;
-            ResultsList.SelectedIndex = next;
-            UpdateResultActions();
-            VM.EntryCountText = entries.Count == total
-                ? $"{entries.Count} entries"
-                : $"{entries.Count} / {total} entries";
-            VM.StatusText = $"Refreshed {entries.Count} entries.";
+            List<SecretGroup> groups = GroupBuilder.Build(entries);
+            _syncingGroupSelection = true;
+            VM.SetGroups(groups);
+            _syncingGroupSelection = false;
+            SecretGroup? restore = previousKey is null ? null : groups.Find(g => g.GroupKey == previousKey);
+            SelectGroup(restore ?? groups.FirstOrDefault(), restore is null ? null : previousFieldPath, previousSlot);
+            VM.StatusText = $"Refreshed {entries.Count} entries in {groups.Count} groups.";
             if (_showingTools && VM.ActiveView == ShellView.Codes)
                 await RefreshCodesAsync(broker, listEpoch, token);
         }
@@ -679,14 +859,28 @@ public sealed partial class MainWindow : Window, IShellActions
         }
     }
 
-    public Task CopySelectedAsync() => CopyCoreAsync(VM.SelectedEntry, CopyMode.Auto);
+    public Task CopySelectedAsync() => CopyCoreAsync(ResolveCopyTarget(), CopyMode.Auto);
 
-    public Task CopyCodeAsync(EntryItem? entry) => entry is null
-        ? CopySelectedCodeAsync() : CopyCoreAsync(entry, CopyMode.Code);
+    /// <summary>
+    /// Code copy for the selected group: its code field (contract: CopyCodeAsync
+    /// uses <see cref="SecretGroup.CodeEntry"/>), otherwise feedback — never a
+    /// guessed target.
+    /// </summary>
+    public Task CopyCodeAsync(EntryItem? entry)
+    {
+        EntryItem? code = entry ?? VM.SelectedGroup?.CodeEntry;
+        if (code is null)
+        {
+            ShowFeedback("No authenticator code is linked to this item.");
+            return Task.CompletedTask;
+        }
+
+        return CopyCoreAsync(code, CopyMode.Code);
+    }
 
     private async Task CopySelectedCodeAsync()
     {
-        if (VM.SelectedEntry is not { } selected || _broker is not { } broker || !HasCurrentSelection) return;
+        if (ResolveEditTarget() is not { } selected || _broker is not { } broker || !HasCurrentSelection) return;
         long epoch = _selectionEpoch;
         try
         {
@@ -771,6 +965,228 @@ public sealed partial class MainWindow : Window, IShellActions
         if (_showingTools && VM.ActiveView == ShellView.Details) _ = LoadDetailsAsync(entry);
     }
 
+    // ---- grouped selection (GroupsList / GroupFieldsList) ----------------
+
+    /// <summary>
+    /// Selects a group and its field. Field restoration is by exact
+    /// (FieldPath, Slot) — rows are (raw name, slot) identity and raw names may
+    /// repeat — falling back to the first row in sort order, then the password
+    /// field, then the first field. Selection changes cancel pending logo loads.
+    /// </summary>
+    private void SelectGroup(SecretGroup? group, string? fieldPath, ulong fieldSlot)
+    {
+        CancelLogoLoads();
+        EntryItem? field = null;
+        _syncingGroupSelection = true;
+        try
+        {
+            if (!ReferenceEquals(GroupsList.SelectedItem, group))
+            {
+                GroupsList.SelectedItem = group;
+            }
+
+            VM.SelectedGroup = group;
+            if (group is not null)
+            {
+                if (fieldPath is not null)
+                {
+                    List<EntryItem> matches = group.Entries.Where(item => item.FieldPath == fieldPath).ToList();
+                    field = matches.Find(item => item.Slot == fieldSlot) ?? (matches.Count > 0 ? matches[0] : null);
+                }
+
+                field ??= group.PasswordEntry ?? group.Entries.FirstOrDefault();
+            }
+
+            VM.SelectedField = field;
+            VM.SelectedEntry = field;
+            if (!ReferenceEquals(GroupFieldsList.SelectedItem, field))
+            {
+                GroupFieldsList.SelectedItem = field;
+            }
+        }
+        finally
+        {
+            _syncingGroupSelection = false;
+        }
+
+        OnSelectionChanged(field);
+        if (group is { UrlEntry: not null })
+        {
+            StartGroupLogoLoad(group);
+        }
+    }
+
+    private void GroupsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingGroupSelection)
+        {
+            return;
+        }
+
+        SelectGroup(GroupsList.SelectedItem as SecretGroup, null, 0);
+    }
+
+    private void GroupFieldsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingGroupSelection)
+        {
+            return;
+        }
+
+        EntryItem? field = GroupFieldsList.SelectedItem as EntryItem;
+        VM.SelectedField = field;
+        VM.SelectedEntry = field;
+        OnSelectionChanged(field);
+    }
+
+    /// <summary>Opens the selected group's field list (footer Open action).</summary>
+    private void OpenGroup_Click(object sender, RoutedEventArgs e)
+    {
+        SecretGroup? group = (sender as FrameworkElement)?.Tag as SecretGroup ?? VM.SelectedGroup;
+        if (group is null)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(VM.SelectedGroup, group))
+        {
+            SelectGroup(group, null, 0);
+        }
+
+        SelectView(ShellView.Details);
+    }
+
+    /// <summary>
+    /// Opens the field's stored link in the default browser. The URL value is
+    /// fetched through the broker (accepted weakening) and is never logged or
+    /// echoed in error UI.
+    /// </summary>
+    private async void OpenUrl_Click(object sender, RoutedEventArgs e)
+    {
+        EntryItem? field = (sender as FrameworkElement)?.Tag as EntryItem ?? VM.SelectedGroup?.UrlEntry;
+        if (field is null || _broker is not { } broker || !VM.IsUnlocked)
+        {
+            return;
+        }
+
+        try
+        {
+            byte[] rawUrl = await broker.GetUrlAsync(field.RawName, _lifetime.Token);
+            string url = NameCodec.ToDisplayString(rawUrl);
+            if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+                && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+            {
+                await Launcher.LaunchUriAsync(uri);
+                return;
+            }
+
+            VM.ShowError("Open link", "The stored link is not a valid web address.", warning: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException ex)
+        {
+            await HandleChannelLostAsync(ex, broker);
+        }
+        catch (Exception)
+        {
+            VM.ShowError("Open link", "The stored link could not be opened.", warning: true);
+        }
+    }
+
+    private void CopyField_Click(object sender, RoutedEventArgs e)
+    {
+        EntryItem? field = (sender as FrameworkElement)?.Tag as EntryItem;
+        _ = CopyCoreAsync(field ?? ResolveCopyTarget(), CopyMode.Auto);
+    }
+
+    private void CopyFieldCode_Click(object sender, RoutedEventArgs e)
+    {
+        EntryItem? field = (sender as FrameworkElement)?.Tag as EntryItem;
+        _ = CopyCodeAsync(field);
+    }
+
+    // ---- lock-screen passphrase -----------------------------------------
+
+    private void PassphraseBox_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        _ = UnlockWithPassphraseAsync(withConfirmation: false);
+    }
+
+    private void ConfirmPassphraseBox_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        _ = UnlockWithPassphraseAsync(withConfirmation: true);
+    }
+
+    private void FocusPassphrase()
+    {
+        if (VM.NeedsPassphraseConfirmation)
+        {
+            ConfirmPassphraseBox.Focus(FocusState.Programmatic);
+        }
+        else
+        {
+            PassphraseBox.Focus(FocusState.Programmatic);
+        }
+    }
+
+    // ---- group logo (accepted weakening: one stored url value enters the UI)
+
+    private void StartGroupLogoLoad(SecretGroup group)
+    {
+        _logoCts ??= CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _ = LoadGroupLogoAsync(group, _logoCts.Token);
+    }
+
+    /// <summary>
+    /// Loads the selected group's favicon from its stored url value. Failures
+    /// are ignored; the URL is never logged.
+    /// </summary>
+    private async Task LoadGroupLogoAsync(SecretGroup group, CancellationToken token)
+    {
+        try
+        {
+            if (group.UrlEntry is not { } urlEntry || _broker is not { } broker || !VM.IsUnlocked)
+            {
+                return;
+            }
+
+            byte[] rawUrl = await broker.GetUrlAsync(urlEntry.RawName, token);
+            string url = NameCodec.ToDisplayString(rawUrl);
+            ImageSource? logo = await GroupLogoService.LoadAsync(url, token);
+            if (token.IsCancellationRequested || !ReferenceEquals(VM.SelectedGroup, group))
+            {
+                return;
+            }
+
+            group.Logo = logo;
+        }
+        catch (Exception)
+        {
+            // Logo is decoration: any failure is ignored; never log the URL.
+        }
+    }
+
+    private void CancelLogoLoads()
+    {
+        _logoCts?.Cancel();
+        _logoCts?.Dispose();
+        _logoCts = null;
+    }
+
     private async Task LoadDetailsAsync(EntryItem? entry)
     {
         long selectionEpoch = Interlocked.Increment(ref _selectionEpoch);
@@ -827,7 +1243,7 @@ public sealed partial class MainWindow : Window, IShellActions
 
     public Task EditSelectedAsync()
     {
-        EntryItem? entry = VM.SelectedEntry;
+        EntryItem? entry = ResolveEditTarget();
         if (entry is null)
         {
             return Task.CompletedTask;
@@ -844,7 +1260,7 @@ public sealed partial class MainWindow : Window, IShellActions
 
     public async Task RenewSelectedAsync()
     {
-        EntryItem? entry = VM.SelectedEntry;
+        EntryItem? entry = ResolveEditTarget();
         BrokerClient? broker = _broker;
         if (entry is null || broker is null)
         {
@@ -856,7 +1272,7 @@ public sealed partial class MainWindow : Window, IShellActions
 
     public async Task TombstoneSelectedAsync()
     {
-        EntryItem? entry = VM.SelectedEntry;
+        EntryItem? entry = ResolveEditTarget();
         BrokerClient? broker = _broker;
         if (entry is null || broker is null)
         {
@@ -924,7 +1340,7 @@ public sealed partial class MainWindow : Window, IShellActions
     /// </summary>
     private byte[] ResolveEditorName()
     {
-        EntryItem? selected = VM.SelectedEntry;
+        EntryItem? selected = ResolveEditTarget();
         if (selected is not null && selected.DisplayName == VM.EditorNameText)
         {
             return selected.RawName;
@@ -982,7 +1398,7 @@ public sealed partial class MainWindow : Window, IShellActions
     /// <summary>Compare-and-swap guard: only when the editor targets the selection.</summary>
     private ulong ExpectSlotFor(byte[] name)
     {
-        EntryItem? selected = VM.SelectedEntry;
+        EntryItem? selected = ResolveEditTarget();
         return selected is not null && selected.RawName.AsSpan().SequenceEqual(name) ? selected.Slot : 0;
     }
 
@@ -1120,7 +1536,7 @@ public sealed partial class MainWindow : Window, IShellActions
     {
         if (!VM.IsUnlocked) return;
         _resultsQuery = null;
-        ResultsList.SelectedIndex = -1;
+        SelectGroup(null, null, 0);
         UpdateResultActions();
         VM.SearchText = text;
         Interlocked.Increment(ref _listEpoch);
@@ -1229,6 +1645,8 @@ public sealed partial class MainWindow : Window, IShellActions
         switch (e.PropertyName)
         {
             case nameof(ShellViewModel.State):
+            case nameof(ShellViewModel.NeedsPassphraseConfirmation):
+            case nameof(ShellViewModel.SelectedGroup):
                 ApplyStateChrome();
                 break;
             case nameof(ShellViewModel.ErrorIsWarning):
@@ -1246,13 +1664,35 @@ public sealed partial class MainWindow : Window, IShellActions
             PaletteFeedback.Visibility = Visibility.Collapsed;
         }
         LockedHero.Visibility = ToVisibility(!VM.IsUnlocked);
+        ConfirmPassphraseBox.Visibility = ToVisibility(VM.NeedsPassphraseConfirmation);
+        GroupsList.Visibility = ToVisibility(VM.IsUnlocked && !_showingTools);
+        GroupFieldsList.Visibility = ToVisibility(VM.IsUnlocked && VM.SelectedGroup is not null);
         ApplyWorkspace();
         if (VM.IsUnlocked) DispatcherQueue.TryEnqueue(ShowSearch);
+        else if (VM.IsLocked) DispatcherQueue.TryEnqueue(FocusPassphrase);
         Title = VM.WindowTitle;
         _tray?.SetTooltip("WSecret Quick Access — " + VM.StateLabel);
     }
 
-    private bool HasCurrentSelection => VM.IsUnlocked && _resultsQuery == SearchBox.Text && VM.SelectedEntry is not null;
+    private bool HasCurrentSelection => VM.IsUnlocked && _resultsQuery == SearchBox.Text && ResolveCopyTarget() is not null;
+
+    /// <summary>Copy target: the selected field, else the group's password field, else its first field.</summary>
+    private EntryItem? ResolveCopyTarget() =>
+        VM.SelectedField ?? VM.SelectedGroup?.PasswordEntry ?? VM.SelectedGroup?.Entries.FirstOrDefault();
+
+    /// <summary>Editor target: the selected field, else the group's password field.</summary>
+    private EntryItem? ResolveEditTarget() =>
+        VM.SelectedField ?? VM.SelectedGroup?.PasswordEntry;
+
+    private static string CopyLabelFor(EntryItem? target) => target switch
+    {
+        null => "Copy password",
+        { IsCode: true } => "Copy code",
+        { IsUsername: true } => "Copy username",
+        { IsUrl: true } => "Copy url",
+        { IsPassword: true } => "Copy password",
+        _ => "Copy secret",
+    };
 
     private void ApplyWorkspace()
     {
@@ -1269,8 +1709,8 @@ public sealed partial class MainWindow : Window, IShellActions
     {
         bool ready = HasCurrentSelection;
         PrimaryAction.IsEnabled = CodeAction.IsEnabled = OpenAction.IsEnabled = CopyCodeButton.IsEnabled = ready;
-        PrimaryActionLabel.Text = VM.SelectedEntry?.IsCode == true ? "Copy code" : "Copy password";
-        EmptyResults.Visibility = ToVisibility(VM.IsUnlocked && _resultsQuery == SearchBox.Text && VM.Results.Count == 0);
+        PrimaryActionLabel.Text = CopyLabelFor(ResolveCopyTarget());
+        EmptyResults.Visibility = ToVisibility(VM.IsUnlocked && _resultsQuery == SearchBox.Text && VM.Groups.Count == 0);
     }
 
     private void ShowFeedback(string message)
@@ -1291,17 +1731,13 @@ public sealed partial class MainWindow : Window, IShellActions
         }
         else if (VM.IsLocked)
         {
-            _ = UnlockAsync(withHello: false);
+            FocusPassphrase();
         }
     }
 
     private void BackToSearch_Click(object sender, RoutedEventArgs e) => ShowSearch();
     private void ShowCodes_Click(object sender, RoutedEventArgs e) => SelectView(ShellView.Codes);
     private void ShowEditor_Click(object sender, RoutedEventArgs e) => SelectView(ShellView.Editor);
-    private void OpenItem_Click(object sender, RoutedEventArgs e)
-    {
-        if (HasCurrentSelection) SelectView(ShellView.Details);
-    }
 
     private void PrimaryAction_Click(object sender, RoutedEventArgs e)
     {
@@ -1313,10 +1749,11 @@ public sealed partial class MainWindow : Window, IShellActions
     private void Result_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         DependencyObject? source = e.OriginalSource as DependencyObject;
-        while (source is not null && source is not ListViewItem && source != ResultsList)
+        while (source is not null && source is not ListViewItem && source != GroupsList)
             source = VisualTreeHelper.GetParent(source);
-        if (HasCurrentSelection && source is ListViewItem row && ResultsList.ItemFromContainer(row) == VM.SelectedEntry)
+        if (source is ListViewItem row && GroupsList.ItemFromContainer(row) is SecretGroup group)
         {
+            SelectGroup(group, null, 0);
             SelectView(ShellView.Details);
             e.Handled = true;
         }
@@ -1328,12 +1765,6 @@ public sealed partial class MainWindow : Window, IShellActions
     {
         // TextChanged is queued: it can reset selection after a rapid Down/Enter.
         if (!_initializing && sender.Text != VM.SearchText) OnSearchTextChanged(sender.Text);
-    }
-
-    private void ResultsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        VM.SelectedEntry = ResultsList.SelectedItem as EntryItem;
-        OnSelectionChanged(VM.SelectedEntry);
     }
 
     private void ViewSelector_SelectionChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
@@ -1438,11 +1869,11 @@ public sealed partial class MainWindow : Window, IShellActions
         switch (e.Key)
         {
             case VirtualKey.Up or VirtualKey.Down when !ctrl:
-                if (_resultsQuery == SearchBox.Text && VM.Results.Count > 0)
+                if (_resultsQuery == SearchBox.Text && VM.Groups.Count > 0)
                 {
-                    ResultsList.SelectedIndex = Math.Clamp(ResultsList.SelectedIndex +
-                        (e.Key == VirtualKey.Down ? 1 : -1), 0, VM.Results.Count - 1);
-                    ResultsList.ScrollIntoView(ResultsList.SelectedItem);
+                    GroupsList.SelectedIndex = Math.Clamp(GroupsList.SelectedIndex +
+                        (e.Key == VirtualKey.Down ? 1 : -1), 0, VM.Groups.Count - 1);
+                    GroupsList.ScrollIntoView(GroupsList.SelectedItem);
                 }
                 break;
             case VirtualKey.Enter:
@@ -1475,7 +1906,7 @@ public sealed partial class MainWindow : Window, IShellActions
         }
         else if (VM.IsLocked)
         {
-            _ = UnlockAsync(withHello: false);
+            FocusPassphrase();
         }
 
         args.Handled = true;
@@ -1485,7 +1916,7 @@ public sealed partial class MainWindow : Window, IShellActions
     {
         if (VM.IsLocked)
         {
-            _ = UnlockAsync(withHello: false);
+            FocusPassphrase();
         }
 
         args.Handled = true;

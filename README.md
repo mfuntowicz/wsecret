@@ -69,7 +69,7 @@ To create a store with a different KDF cost:
 | `wsecret show KEY` | Print a value. Names containing `totp` produce a six-digit code. |
 | `wsecret dump KEY` | Dump the stored bytes without TOTP transformation. |
 | `wsecret new KEY` | Generate, print, and store a new random secret. Fails if `KEY` exists. |
-| `wsecret set KEY` | Store a value read from the console or redirected stdin. Fails if `KEY` exists. |
+| `wsecret set KEY` | Store a value read from the console or redirected stdin. For TOTP-named records, one trailing line ending is stripped from redirected input. Fails if `KEY` exists. |
 | `wsecret renew KEY` | Replace an existing value with a newly generated secret. |
 | `wsecret update KEY [NEWKEY]` | Replace a value, optionally renaming the record. |
 | `wsecret pass KEY [SUBKEY ...]` | Derive and print a deterministic secret without storing it. |

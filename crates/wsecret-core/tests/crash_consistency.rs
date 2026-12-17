@@ -214,8 +214,7 @@ fn e4_short_write_append_leaves_a_tolerated_suffix() {
     // The next mutation rejects the non-512-multiple length.
     let failure = store
         .append_or_reuse(None, &session, b"after", b"x")
-        .err()
-        .expect("mutation must reject the suffix");
+        .expect_err("mutation must reject the suffix");
     assert!(
         matches!(failure.error, Error::Format(_)),
         "must be MALFORMED_STORE: {:?}",
@@ -301,9 +300,20 @@ fn e4_flush_failure_reports_unknown_with_visible_write() {
 fn e5_kill_before_write_leaves_the_complete_old_store() {
     let (dir, path) = seed("e5-before");
     let before = file_hash(&path);
-    // A second writer's handle keeps the mutex object alive across the kill
-    // so the abandoned ownership is observable (Windows semantics).
-    let _mutex_alive = support::keep_mutex_alive(&path);
+    // A second writer's handle keeps the production mutex object alive across
+    // the kill so the abandoned ownership is observable (Windows semantics).
+    // The hold probe creates the mutex with the production DACL; opening it
+    // here avoids creating a default-DACL object the writer would reject.
+    let ready = support::temp_scratch("e5-before-ready");
+    let release = support::temp_scratch("e5-before-release");
+    let mut holder = support::spawn_hold(&path, &ready, &release);
+    support::wait_for(&ready);
+    let _mutex_alive = support::open_mutex_alive(&path);
+    fs::write(&release, b"release").expect("release holder");
+    assert!(
+        holder.wait().expect("wait holder").success(),
+        "hold probe must release cleanly"
+    );
 
     kill_write(&path, KEEP.0, b"KEEP-NEW\n", "before");
 
@@ -385,8 +395,7 @@ fn e5_kill_mid_write_append_leaves_an_orphaned_suffix() {
     );
     let failure = store
         .append_or_reuse(None, &session, b"after", b"x")
-        .err()
-        .expect("mutation must reject the orphaned suffix");
+        .expect_err("mutation must reject the orphaned suffix");
     assert!(
         matches!(failure.error, Error::Format(_)),
         "must be MALFORMED_STORE: {:?}",

@@ -47,6 +47,31 @@ pub fn totp_for(name: &[u8], value: &[u8], unix_now: u64) -> Option<TotpCode> {
     }
 }
 
+/// Removes exactly one trailing line ending (`\r\n`, `\n`, or `\r`) from a
+/// TOTP-named input value. The name rule is the historical case-sensitive
+/// `totp` substring used by [`totp_for`]; non-TOTP names are untouched.
+/// The removed bytes are zeroized before truncation, and embedded line
+/// endings are preserved.
+///
+/// This is an input-boundary policy, not a storage transform:
+/// [`crate::store::Store`] writes remain byte-exact for every caller.
+pub fn normalize_totp_seed(name: &[u8], value: &mut Vec<u8>) {
+    if !contains_sub(name, b"totp") {
+        return;
+    }
+    let new_len = if value.ends_with(b"\r\n") {
+        value.len() - 2
+    } else if value.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        value.len() - 1
+    } else {
+        return;
+    };
+    for byte in &mut value[new_len..] {
+        *byte = 0;
+    }
+    value.truncate(new_len);
+}
+
 /// Upstream `s_totp(secret, counter)`: HMAC-SHA-1 with the value as key and
 /// the counter as message, then dynamic truncation to 6 digits.
 pub fn totp(value: &[u8], counter: u64) -> Option<TotpCode> {
@@ -557,6 +582,26 @@ mod tests {
         assert_eq!(totp32(b"\nAB", 0), None);
     }
 
+    #[test]
+    fn normalize_totp_seed_strips_one_line_ending() {
+        for (input, expected) in [
+            (b"seed\r\n".as_slice(), b"seed".as_slice()),
+            (b"seed\n", b"seed"),
+            (b"seed\r", b"seed"),
+            (b"seed", b"seed"),
+            (b"seed\nmore\n", b"seed\nmore"),
+            (b"seed\r\n\r\n", b"seed\r\n"),
+            (b"\r\n", b""),
+        ] {
+            let mut value = input.to_vec();
+            normalize_totp_seed(b"x/totp32", &mut value);
+            assert_eq!(value, expected, "input {input:?}");
+        }
+        let mut plain = b"line\n".to_vec();
+        normalize_totp_seed(b"plain", &mut plain);
+        assert_eq!(plain, b"line\n", "non-TOTP input stays byte-exact");
+    }
+
     // ---- §7.3 C8 base32 quirk matrix, assignment rows. Codes below are
     // exact KATs cross-checked against an independent HMAC-SHA-1 oracle
     // (Node `crypto`); inputs shared with `matches_upstream_c_oracle` agree
@@ -636,7 +681,7 @@ mod tests {
         }
         // Digits 0/1/8/9 are outside the RFC 4648 alphabet (2–7) — a '0'
         // anywhere is invalid, not just in the canonical fixture.
-        for d in [b'0', b'1', b'8', b'9'] {
+        for d in *b"0189" {
             let mut input = b"MY".to_vec();
             input.push(d);
             assert_eq!(totp32(&input, 0), None, "input {input:?}");

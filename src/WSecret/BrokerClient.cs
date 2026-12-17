@@ -13,6 +13,8 @@ namespace WSecret;
 // All frames little-endian; payloads are packed sequential fields with no
 // alignment padding except explicit pad bytes. Secrets NEVER appear in any
 // response payload: values and TOTP codes are copied by the broker itself.
+// One documented exception (accepted weakening): the stored "url" field value
+// crosses to the UI via op 0x0025 for favicon fetch and URL open.
 // ---------------------------------------------------------------------------
 
 internal enum BrokerLifecycle : byte
@@ -47,6 +49,12 @@ internal enum BrokerStatus : ushort
     ResourceLimit = 8,
     NotFound = 9,
     AlreadyExists = 10,
+
+    /// <summary>
+    /// Mode-2 unlock: no record decrypted and no confirmation was supplied
+    /// (the UI re-prompts and resends with the confirmation).
+    /// </summary>
+    ConfirmationRequired = 11,
     PassphraseMismatch = 12,
     Locked = 13,
 
@@ -95,6 +103,13 @@ internal enum UnlockMode : byte
 
     /// <summary>Windows Hello (WebAuthn PRF with required UV).</summary>
     HelloPrf = 1,
+
+    /// <summary>
+    /// Passphrase typed in the UI lock screen and sent over the private pipe
+    /// (accepted weakening: the passphrase crosses IPC and exists in the UI
+    /// process memory; see threat model).
+    /// </summary>
+    Passphrase = 2,
 }
 
 internal enum CopyMode : byte
@@ -294,6 +309,13 @@ internal static class BrokerWire
     internal const ushort OpCopy = 0x0022;
     internal const ushort OpCode = 0x0023;
     internal const ushort OpCodeTargets = 0x0024;
+
+    /// <summary>
+    /// Session-scoped URL value fetch (accepted weakening: the stored <c>url</c>
+    /// value crosses to the UI for favicon fetch / URL open). Only names whose
+    /// final component is exactly "url" are accepted.
+    /// </summary>
+    internal const ushort OpGetUrl = 0x0025;
     internal const ushort OpNew = 0x0030;
     internal const ushort OpSet = 0x0031;
     internal const ushort OpUpdate = 0x0032;
@@ -506,6 +528,21 @@ internal ref struct PayloadReader
         return name;
     }
 
+    /// <summary>Reads a length-prefixed blob (u16 length, ≤ <paramref name="maxLength"/>).</summary>
+    internal byte[] Blob(int maxLength)
+    {
+        int length = U16();
+        if ((uint)length > (uint)maxLength)
+        {
+            throw new BrokerProtocolException("Blob length outside protocol bounds.");
+        }
+
+        Require(length);
+        byte[] blob = _data.Slice(_position, length).ToArray();
+        _position += length;
+        return blob;
+    }
+
     /// <summary>
     /// Verifies the response payload was consumed exactly (strict codec rule:
     /// trailing bytes or short payload is a protocol violation).
@@ -531,6 +568,10 @@ internal ref struct PayloadReader
 /// Client of the wsecret-broker process over a private inherited anonymous
 /// pipe pair (no named endpoint). Carries metadata only: the broker owns every
 /// secret, the sessions, the masked prompts, the secure clipboard and Hello.
+/// Two documented exceptions (accepted weakenings): the mode-2 unlock request
+/// carries the passphrase typed in the UI lock screen (its buffers are zeroized
+/// after use), and op 0x0025 returns one stored "url" value for favicon fetch
+/// and URL open.
 ///
 /// Stale-response rejection: every request records the generation it was sent
 /// under; a response is delivered only when its request id is still
@@ -543,8 +584,11 @@ internal sealed class BrokerClient : IAsyncDisposable
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(130);
     private const int MaxPagedEntries = 10_000;
 
-    /// <summary>Broker-side <c>protocol::MAX_CODE_TARGETS</c> (defensive bound).</summary>
+    /// <summary>Broker-side code-target bound for op 0x0024 (defensive bound).</summary>
     private const int MaxCodeTargets = 64;
+
+    /// <summary>Broker-side bound for op 0x0025 URL value blobs.</summary>
+    private const int MaxUrlValueBytes = 2048;
 
     private readonly FileStream _toBroker;
     private readonly FileStream _fromBroker;
@@ -742,6 +786,59 @@ internal sealed class BrokerClient : IAsyncDisposable
         return newGeneration;
     }
 
+    /// <summary>
+    /// In-window passphrase unlock (mode 2). SECURITY (accepted weakening): the
+    /// passphrase exists in the UI process (CLR string + these UTF-8 bytes) and
+    /// crosses the private pipe; both buffers are zeroized here once the
+    /// request completes. The response is the regular Unlock response; a
+    /// <see cref="BrokerStatus.ConfirmationRequired"/> failure means no record
+    /// decrypted and the UI must resend with <paramref name="confirm"/>.
+    /// </summary>
+    internal async Task<uint> UnlockWithPassphraseAsync(byte[] passphrase, byte[]? confirm, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(passphrase);
+        if (passphrase.Length is 0 or > 127)
+        {
+            throw new ArgumentException("Passphrase must be 1..127 bytes.", nameof(passphrase));
+        }
+
+        int confirmLength = confirm?.Length ?? 0;
+        if (confirmLength > 127)
+        {
+            throw new ArgumentException("Confirmation must be at most 127 bytes.", nameof(confirm));
+        }
+
+        try
+        {
+            // mode 2 body: u8 mode, u8 pass_len, u8 confirm_len, u8 pad, pass, confirm.
+            var builder = new PayloadBuilder()
+                .U8((byte)UnlockMode.Passphrase)
+                .U8((byte)passphrase.Length)
+                .U8((byte)confirmLength)
+                .U8(0)
+                .Raw(passphrase);
+            if (confirmLength > 0)
+            {
+                builder.Raw(confirm!);
+            }
+
+            byte[] payload = await RequestAsync(BrokerWire.OpUnlock, builder, cancellationToken).ConfigureAwait(false);
+            PayloadReader reader = new(payload);
+            ReadStatus(ref reader);
+            uint newGeneration = reader.U32();
+            reader.RequireEnd();
+            return newGeneration;
+        }
+        finally
+        {
+            Array.Clear(passphrase);
+            if (confirm is not null)
+            {
+                Array.Clear(confirm);
+            }
+        }
+    }
+
     /// <summary>Locks the session; the completion moves the generation.</summary>
     internal async Task<uint> LockAsync(bool clearClipboard, CancellationToken cancellationToken)
     {
@@ -819,6 +916,25 @@ internal sealed class BrokerClient : IAsyncDisposable
         byte[] echo = reader.Name();
         reader.RequireEnd();
         return new EntryDetail(slot, echo, kind == 1, valueLength, codeRemaining);
+    }
+
+    /// <summary>
+    /// Session-scoped fetch of a stored <c>url</c> field value for the UI's
+    /// favicon fetch and URL open (accepted weakening: this one value crosses
+    /// to the UI). The broker accepts only names whose final component is
+    /// exactly "url" (<see cref="BrokerStatus.InvalidArgument"/> otherwise) and
+    /// answers <see cref="BrokerStatus.NotFound"/> when absent. The returned
+    /// bytes must never be logged.
+    /// </summary>
+    internal async Task<byte[]> GetUrlAsync(byte[] name, CancellationToken cancellationToken)
+    {
+        var builder = new PayloadBuilder().Name(name);
+        byte[] payload = await RequestAsync(BrokerWire.OpGetUrl, builder, cancellationToken).ConfigureAwait(false);
+        PayloadReader reader = new(payload);
+        ReadStatus(ref reader);
+        byte[] value = reader.Blob(MaxUrlValueBytes);
+        reader.RequireEnd();
+        return value;
     }
 
     /// <summary>
@@ -1263,6 +1379,7 @@ internal sealed class BrokerClient : IAsyncDisposable
             BrokerStatus.ResourceLimit => "A configured resource limit was exceeded (KDF cost or index bounds).",
             BrokerStatus.NotFound => "No such entry.",
             BrokerStatus.AlreadyExists => "That entry already exists.",
+            BrokerStatus.ConfirmationRequired => "No record decrypted with this passphrase; type it again to confirm.",
             BrokerStatus.PassphraseMismatch => "The passphrase confirmation did not match; nothing was unlocked.",
             BrokerStatus.Locked => "The vault is locked.",
             BrokerStatus.Conflict => "The record changed or its name is ambiguous (more than one entry has it); nothing was copied or written.",

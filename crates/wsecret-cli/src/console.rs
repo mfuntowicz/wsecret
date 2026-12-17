@@ -306,11 +306,11 @@ fn decode_console_line(
 /// [`ConsoleError::InvalidInput`]; the partial output is zeroized on the
 /// error path. The caller wipes `text` (it holds the secret in hex form).
 fn decode_hex(text: &[u8]) -> Result<Vec<u8>, ConsoleError> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(ConsoleError::InvalidInput);
     }
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.chunks_exact(2) {
+    for pair in text.as_chunks::<2>().0 {
         match (hex_digit(pair[0]), hex_digit(pair[1])) {
             (Ok(hi), Ok(lo)) => out.push((hi << 4) | lo),
             _ => {

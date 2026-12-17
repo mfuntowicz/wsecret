@@ -196,7 +196,7 @@ pub enum ImportCode {
 /// must never be passed blindly to it.
 pub fn discover_code(name: &[u8]) -> Option<CodeTarget> {
     let segments = split_segments(name);
-    let has = |c: &[u8]| segments.iter().any(|s| *s == c);
+    let has = |c: &[u8]| segments.contains(&c);
     let (kind, via) = if has(b"totp32") {
         (CodeKind::Base32, CodeVia::Totp32)
     } else if has(b"totp") {
@@ -495,8 +495,8 @@ fn project(name: &[u8]) -> (NodeKey, Vec<&[u8]>) {
 fn insert_row(roots: &mut Vec<NavNode>, row: &NavRow) {
     let (root_key, path) = project(&row.r.name);
     let mut node = find_or_insert_root(roots, root_key);
-    for i in 0..path.len() - 1 {
-        node = find_or_insert_child(node, path[i]);
+    for &segment in path.iter().take(path.len() - 1) {
+        node = find_or_insert_child(node, segment);
     }
     let leaf = find_or_insert_child(node, path[path.len() - 1]);
     if leaf.item.is_some() {
@@ -515,7 +515,7 @@ fn root_label(key: &NodeKey) -> String {
     }
 }
 
-fn find_or_insert_root<'n>(roots: &'n mut Vec<NavNode>, key: NodeKey) -> &'n mut NavNode {
+fn find_or_insert_root(roots: &mut Vec<NavNode>, key: NodeKey) -> &mut NavNode {
     let (kind, bytes) = key.sort_pair();
     let at = roots
         .binary_search_by(|node| node.key.sort_pair().cmp(&(kind, bytes)))

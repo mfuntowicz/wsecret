@@ -12,9 +12,12 @@ namespace WSecret;
 // ---------------------------------------------------------------------------
 // View models for the Quick Access shell. SECURITY CONTRACT: this file (and
 // everything reachable from it) holds METADATA ONLY — raw name bytes, slots,
-// counts, countdowns, lifecycle state. Secret values, passphrases, TOTP seeds
-// and TOTP digits never enter the CLR; they are handled exclusively by the
-// broker process (masked prompts, secure clipboard).
+// counts, countdowns, lifecycle state. Secret values, TOTP seeds and TOTP
+// digits never enter the CLR; they are handled exclusively by the broker
+// process (masked prompts, secure clipboard). Documented exception (approved
+// weakening): the unlock passphrase is typed into the in-window PasswordBox
+// and transiently exists as a CLR string and UTF-8 bytes before crossing IPC
+// to the broker (unlock mode 2); no view model holds it.
 //
 // Visibility: XAML-bound types and members are public because the XAML
 // compiler resolves them without the local assembly context; purely
@@ -157,15 +160,50 @@ public sealed class EntryItem
         Breadcrumb = presentation.Breadcrumb;
         _iconPath = presentation.IconPath;
         _brandMark = presentation.BrandMark;
+
+        NamePath = GroupBuilder.Normalize(info.RawName);
+        FieldLabel = NamePath.Leaf;
+        FieldPath = NamePath.FieldPath;
+        FieldKindLabel = GroupBuilder.KindLabel(NamePath.Kind);
+        IsUsername = NamePath.Kind == FieldKind.Username;
+        IsPassword = NamePath.Kind == FieldKind.Password;
+        IsUrl = NamePath.Kind == FieldKind.Url;
     }
 
     internal EntryInfo Info { get; }
     internal ulong Slot => Info.Slot;
     internal byte[] RawName => Info.RawName;
-    internal bool IsCode => Info.IsCodeName;
+
+    /// <summary>Normalized path projection (shared grouping contract).</summary>
+    internal NamePathParts NamePath { get; }
+
+    /// <summary>True when the presentation mark is a brand mark (group fallback icon styling).</summary>
+    internal bool HasBrandMark => _brandMark;
+
+    /// <summary>
+    /// Code field: a totp/totp32 leaf (case-insensitive field kind) or the
+    /// historical code-name heuristic (<see cref="NameCodec.IsCodeName"/>).
+    /// </summary>
+    public bool IsCode => NamePath.Kind is FieldKind.Totp or FieldKind.Totp32 || Info.IsCodeName;
 
     public string DisplayName => Info.DisplayName;
     public string KindLabel => IsCode ? "Code" : "Secret";
+
+    /// <summary>Escaped field leaf — the last raw name segment.</summary>
+    public string FieldLabel { get; }
+
+    /// <summary>Escaped in-group field path — the normalized "rest" below vault/group.</summary>
+    public string FieldPath { get; }
+
+    /// <summary>
+    /// Field-kind label: "username", "password", "url", "totp", "totp32"
+    /// (leaf match, case-insensitive); "Secret" otherwise.
+    /// </summary>
+    public string FieldKindLabel { get; }
+
+    public bool IsUsername { get; }
+    public bool IsPassword { get; }
+    public bool IsUrl { get; }
 
     /// <summary>
     /// Row headline: the account (the component above a credential-field leaf)
@@ -282,7 +320,7 @@ internal static class EntryPresentation
     /// byte renders as "\xNN" (lowercase hex); an empty segment renders "⌀".
     /// Literal marker text therefore cannot collide with the markers.
     /// </summary>
-    private static string EscapeSegment(ReadOnlySpan<byte> segment)
+    internal static string EscapeSegment(ReadOnlySpan<byte> segment)
     {
         if (segment.Length == 0)
         {
@@ -454,7 +492,14 @@ public sealed class ShellViewModel : ObservableObject
     // Search / results.
     private string _searchText = string.Empty;
     private EntryItem? _selectedEntry;
-    private string _entryCountText = "0 entries";
+    private string _entryCountText = "0 groups · 0 entries";
+
+    // Grouping / field selection.
+    private SecretGroup? _selectedGroup;
+    private EntryItem? _selectedField;
+    private string _selectedGroupTitle = string.Empty;
+    private string _selectedGroupMeta = NoGroupMetaText;
+    private bool _needsPassphraseConfirmation;
 
     // Details.
     private string _selectedDisplayName = string.Empty;
@@ -482,18 +527,32 @@ public sealed class ShellViewModel : ObservableObject
     public ShellViewModel(IShellActions actions)
     {
         _actions = actions;
-        UnlockCommand = new AsyncRelayCommand(_ => _actions.UnlockAsync(withHello: false));
-        UnlockWithHelloCommand = new AsyncRelayCommand(_ => _actions.UnlockAsync(withHello: true), _ => HelloAvailable);
-        LockCommand = new AsyncRelayCommand(_ => _actions.LockAsync(), _ => IsUnlocked);
-        RefreshCommand = new AsyncRelayCommand(_ => _actions.RefreshAsync());
+        UnlockCommand = new AsyncRelayCommand(
+            _ => _actions.UnlockAsync(withHello: false),
+            // Not gated on BrokerConnected (same contract as the Hello path):
+            // masked-prompt unlock stays available while locked so the
+            // controller can auto-start the broker from UnlockAsync(false).
+            _ => IsLocked);
+        UnlockWithHelloCommand = new AsyncRelayCommand(
+            _ => _actions.UnlockAsync(withHello: true),
+            // Not gated on BrokerConnected: the contract keeps Hello unlock
+            // available while enrolled + locked even after channel loss, so the
+            // controller can auto-start the broker from UnlockAsync(true).
+            _ => HelloAvailable && Hello == HelloState.Enrolled && IsLocked);
+        LockCommand = new AsyncRelayCommand(_ => _actions.LockAsync(), _ => BrokerConnected && IsUnlocked);
+        RefreshCommand = new AsyncRelayCommand(_ => _actions.RefreshAsync(), _ => BrokerConnected && IsUnlocked);
         CopyCommand = new AsyncRelayCommand(_ => _actions.CopySelectedAsync(), _ => SelectedEntry is not null && IsUnlocked);
         CopyCodeCommand = new AsyncRelayCommand(p => _actions.CopyCodeAsync(p as EntryItem ?? SelectedEntry), _ => IsUnlocked);
         EditCommand = new AsyncRelayCommand(_ => _actions.EditSelectedAsync(), _ => SelectedEntry is not null && IsUnlocked);
         RenewCommand = new AsyncRelayCommand(_ => _actions.RenewSelectedAsync(), _ => SelectedEntry is not null && IsUnlocked);
         TombstoneCommand = new AsyncRelayCommand(_ => _actions.TombstoneSelectedAsync(), _ => SelectedEntry is not null && IsUnlocked);
         ApplyEditorCommand = new AsyncRelayCommand(_ => _actions.ApplyEditorAsync(), _ => IsUnlocked && EditorWritesEnabled);
-        EnrollHelloCommand = new AsyncRelayCommand(_ => _actions.EnrollHelloAsync(), _ => HelloAvailable && IsUnlocked);
-        ForgetHelloCommand = new AsyncRelayCommand(_ => _actions.ForgetHelloAsync(), _ => HelloAvailable);
+        EnrollHelloCommand = new AsyncRelayCommand(
+            _ => _actions.EnrollHelloAsync(),
+            _ => BrokerConnected && HelloAvailable && IsUnlocked);
+        ForgetHelloCommand = new AsyncRelayCommand(
+            _ => _actions.ForgetHelloAsync(),
+            _ => BrokerConnected && HelloAvailable);
         RetryBrokerCommand = new AsyncRelayCommand(_ => _actions.RetryBrokerAsync());
     }
 
@@ -682,6 +741,75 @@ public sealed class ShellViewModel : ObservableObject
         set => SetProperty(ref _entryCountText, value);
     }
 
+    // ---- grouping / field selection -------------------------------------
+
+    /// <summary>Meta placeholder while no group is selected.</summary>
+    private const string NoGroupMetaText = "Select a group to see its fields.";
+
+    public ObservableCollection<SecretGroup> Groups { get; } = new();
+
+    /// <summary>
+    /// Selected group. Changing it repopulates <see cref="SelectedGroupEntries"/>,
+    /// clears <see cref="SelectedField"/> and derives the header strings
+    /// (Title; breadcrumb · field count).
+    /// </summary>
+    public SecretGroup? SelectedGroup
+    {
+        get => _selectedGroup;
+        set
+        {
+            if (!SetProperty(ref _selectedGroup, value))
+            {
+                return;
+            }
+
+            SelectedGroupEntries.Clear();
+            if (value is not null)
+            {
+                foreach (EntryItem entry in value.Entries)
+                {
+                    SelectedGroupEntries.Add(entry);
+                }
+            }
+
+            SelectedField = null;
+            SelectedGroupTitle = value?.Title ?? string.Empty;
+            SelectedGroupMeta = value is null ? NoGroupMetaText : value.Breadcrumb + " · " + value.EntryCountText;
+        }
+    }
+
+    public ObservableCollection<EntryItem> SelectedGroupEntries { get; } = new();
+
+    public EntryItem? SelectedField
+    {
+        get => _selectedField;
+        set => SetProperty(ref _selectedField, value);
+    }
+
+    public string SelectedGroupTitle
+    {
+        get => _selectedGroupTitle;
+        set => SetProperty(ref _selectedGroupTitle, value);
+    }
+
+    public string SelectedGroupMeta
+    {
+        get => _selectedGroupMeta;
+        set => SetProperty(ref _selectedGroupMeta, value);
+    }
+
+    /// <summary>
+    /// True while unlock awaits a passphrase confirmation (broker status
+    /// ConfirmationRequired). METADATA ONLY: the passphrase itself is typed
+    /// into the in-window box and crosses IPC to the broker (unlock mode 2,
+    /// documented weakening); it is never held by this view model.
+    /// </summary>
+    public bool NeedsPassphraseConfirmation
+    {
+        get => _needsPassphraseConfirmation;
+        set => SetProperty(ref _needsPassphraseConfirmation, value);
+    }
+
     // ---- details ---------------------------------------------------------
 
     public string SelectedDisplayName
@@ -825,15 +953,46 @@ public sealed class ShellViewModel : ObservableObject
 
     // ---- helpers ---------------------------------------------------------
 
+    /// <summary>
+    /// Replaces the group list (from <see cref="GroupBuilder.Build"/>), resets
+    /// group/field selection and refreshes <see cref="EntryCountText"/>.
+    /// </summary>
+    internal void SetGroups(IReadOnlyList<SecretGroup> groups)
+    {
+        Groups.Clear();
+        int fieldCount = 0;
+        foreach (SecretGroup group in groups)
+        {
+            Groups.Add(group);
+            fieldCount += group.Entries.Count;
+        }
+
+        SelectedGroup = null;
+        EntryCountText = FormatCountText(Groups.Count, fieldCount);
+    }
+
+    /// <summary>Group/entry count summary, e.g. "2 groups · 5 entries".</summary>
+    internal static string FormatCountText(int groupCount, int entryCount) =>
+        (groupCount == 1 ? "1 group" : groupCount + " groups") + " · " +
+        (entryCount == 1 ? "1 entry" : entryCount + " entries");
+
     public void ResetForLock()
     {
-        // Metadata wipe on lock: no entry names, countdowns or details survive
-        // the locked state in the CLR.
+        // Metadata wipe on lock: no entry names, counts, countdowns or details
+        // survive the locked state in the CLR.
         Results.Clear();
         Codes.Clear();
+        Groups.Clear();
         SelectedEntry = null;
+        SelectedGroup = null;
+        SelectedGroupEntries.Clear();
+        SelectedField = null;
         SelectedDisplayName = string.Empty;
         SelectedMetaText = "Select an entry to see its details.";
+        SelectedGroupTitle = string.Empty;
+        SelectedGroupMeta = NoGroupMetaText;
+        NeedsPassphraseConfirmation = false;
+        EntryCountText = FormatCountText(0, 0);
         EditorResultText = string.Empty;
     }
 

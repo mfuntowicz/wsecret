@@ -164,10 +164,9 @@ fn is_device_name(comp: &[u16]) -> bool {
         .iter()
         .map(|&c| u8::try_from(c).ok())
         .collect::<Option<Vec<u8>>>()
+        && ASCII_DEVICES.contains(&name.as_slice())
     {
-        if ASCII_DEVICES.iter().any(|d| *d == name.as_slice()) {
-            return true;
-        }
+        return true;
     }
     // Superscript-digit aliases Win32 also maps to the COM/LPT devices.
     const SUPERSCRIPT_DEVICES: [&[u16]; 6] = [
@@ -178,7 +177,7 @@ fn is_device_name(comp: &[u16]) -> bool {
         &[0x4C, 0x50, 0x54, 0x00B2], // LPT²
         &[0x4C, 0x50, 0x54, 0x00B3], // LPT³
     ];
-    SUPERSCRIPT_DEVICES.iter().any(|d| *d == stem.as_slice())
+    SUPERSCRIPT_DEVICES.contains(&stem.as_slice())
 }
 
 /// The candidate file names for a validated name/path under the explicit
@@ -516,7 +515,7 @@ fn build_env_block(changes: &[EnvChange<'_>]) -> io::Result<Vec<u16>> {
         }
     }
     // Case-insensitive Unicode order (fold A-Z, compare ordinally).
-    entries.sort_by(|a, b| fold_case(a).cmp(&fold_case(b)));
+    entries.sort_by_cached_key(|a| fold_case(a));
 
     let mut block: Vec<u16> = Vec::new();
     for e in &entries {

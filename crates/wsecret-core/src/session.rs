@@ -219,7 +219,7 @@ impl fmt::Debug for SecretBytes {
 /// Failure → [`Error::MemoryProtection`].
 pub(crate) fn protect_in_place(buf: &mut [u8]) -> Result<(), Error> {
     let block = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
-    if buf.is_empty() || buf.len() % block != 0 || buf.len() > u32::MAX as usize {
+    if buf.is_empty() || !buf.len().is_multiple_of(block) || buf.len() > u32::MAX as usize {
         return Err(Error::MemoryProtection);
     }
     // SAFETY: `buf` is valid writable memory of `buf.len()` bytes, which the
@@ -253,7 +253,7 @@ pub fn initialize_native_memory() -> Result<(), Error> {
 /// Failure → [`Error::MemoryProtection`].
 pub(crate) fn unprotect_in_place(buf: &mut [u8]) -> Result<(), Error> {
     let block = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
-    if buf.is_empty() || buf.len() % block != 0 || buf.len() > u32::MAX as usize {
+    if buf.is_empty() || !buf.len().is_multiple_of(block) || buf.len() > u32::MAX as usize {
         return Err(Error::MemoryProtection);
     }
     // SAFETY: as `protect_in_place`; `buf` holds ciphertext of this size.

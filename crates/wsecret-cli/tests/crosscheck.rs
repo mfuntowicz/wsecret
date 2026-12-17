@@ -519,6 +519,36 @@ fn show_totp32_six_digits_match_base32_decoded_key_oracle() {
     panic!("TOTP window boundary hit on 5 consecutive attempts (last counter {last_window})");
 }
 
+#[test]
+fn set_totp_strips_crlf_from_redirected_stdin() {
+    let session = ConsoleSession::new();
+    session.reset();
+    let store = fresh_copy("set-totp-crlf", &linux_origin_fixture());
+    let out = temp_store("set-totp-crlf-out");
+    let pass = std::str::from_utf8(PASS_A).unwrap();
+
+    let run = run_wsecret(
+        &session,
+        &store,
+        &["set", "crlf/totp32"],
+        pass,
+        Some(b"JBSWY3DPEHPK3PXP\r\n"),
+        ChildStdout::CaptureFile(&out),
+    );
+    assert_eq!(run.code, 0, "set exit {}", run.code);
+
+    let run = run_wsecret(
+        &session,
+        &store,
+        &["dump", "crlf/totp32"],
+        pass,
+        None,
+        ChildStdout::CaptureFile(&out),
+    );
+    assert_eq!(run.code, 0, "dump exit {}", run.code);
+    assert_eq!(run.stdout, b"JBSWY3DPEHPK3PXP");
+}
+
 // ---------------------------------------------------------------------------
 // 8. mutation under P_A preserves every other block (P_B slots byte-identical)
 // ---------------------------------------------------------------------------

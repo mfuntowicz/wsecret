@@ -13,8 +13,10 @@ In scope:
 
 - The packaged C# WinUI 3 app (`WSecret.exe`, MSIX, unelevated) and the Rust broker
   (`wsecret-broker.exe`) it launches for one Quick Access session over one `.secret` store.
-- The private launch-bound IPC channel between them, broker-owned secure input, Windows
-  Hello PRF unlock, the Windows clipboard during sensitive copy, writes through the core
+- The private launch-bound IPC channel between them, in-window passphrase entry (an
+  accepted weakening, §7) alongside broker-owned secure input for secret values, Windows
+  Hello PRF unlock, the UI-side favicon fetch and local logo cache driven by the stored
+  `url` value, the Windows clipboard during sensitive copy, writes through the core
   writer-lock protocol, and the session lifecycle
   `Locked → Unlocking → Unlocked → Locking → Locked`.
 - The portable store file as an untrusted, user-relocatable artifact (stolen-store and
@@ -28,18 +30,21 @@ Out of scope (explicitly):
 - The `wsecret` CLI, its OpenSSH agent path, and any SSH functionality. Quick Access does
   not use, spawn, or expose them.
 - VBS enclaves. No enclave component exists; no enclave guarantee is claimed.
-- Power-loss durability of the store, cloud sync, browser extensions, remote favicons,
-  and screenshot capture by the user.
+- Power-loss durability of the store, cloud sync, browser extensions, and screenshot
+  capture by the user. Favicon *content* returned by a remote server is untrusted display
+  data: only the path of the stored `url` value to the UI (F13) is modeled, not what a
+  malicious favicon server returns or observes.
 
 ## 2. System components
 
 | Component | Process / location | Privilege | Secret material held |
 |---|---|---|---|
-| Quick Access UI | `WSecret.exe` (C#/.NET 11/WinUI 3, MSIX full trust) | unelevated, interactive user | none; names and result metadata only, session-scoped |
+| Quick Access UI | `WSecret.exe` (C#/.NET 11/WinUI 3, MSIX full trust) | unelevated, interactive user | names and result metadata (session-scoped); the stored `url` value for favicon fetch; the passphrase transiently during in-window unlock (CLR string + UTF-8 buffer) — accepted weakenings (§7) |
 | Broker | `wsecret-broker.exe` (Rust) | unelevated, interactive user | store handle, derived session keys, decrypted names/values, TOTP seeds and codes, passphrase scratch |
 | Store | `.secret` file (portable, format v0) | user-readable file | all ciphertext; no plaintext |
 | Hello binding record | `<store>.hello` sidecar next to the store (see §8) | exclusive-create hardened file path, reparse-rejecting reads | wrapped passphrase-equivalent (ciphertext) |
-| Secure input control | native Win32 masked `EDIT` in the isolated `wsecret-broker.exe --native-prompt` helper | separate helper process, no vault/session | transient passphrase / new secret value while typing |
+| Secure input control | native Win32 masked `EDIT` in the isolated `wsecret-broker.exe --native-prompt` helper | separate helper process, no vault/session | transient new secret value while typing (passphrase entry is in-window, §7) |
+| Logo cache | UI-managed local cache of fetched favicons | interactive user profile | favicon images derived from the stored `url` value |
 | Windows Hello | `webauthn.dll` → Hello platform passkey (NGC/TPM) | OS | PRF key (device-bound, non-exportable) |
 | Clipboard | Windows clipboard | shared system surface | one secret value for a bounded window |
 
@@ -72,15 +77,16 @@ drain before returning success. It is never retroactively excused.
 
 | ID | Asset | Sensitivity |
 |---|---|---|
-| A1 | Passphrase bytes (and the derived session key) | highest; typed once, erased on all paths; while unlocked the broker also holds a passphrase-equivalent capability envelope in locked memory (§8 residency disclosure) |
+| A1 | Passphrase bytes (and the derived session key) | highest; typed once, broker copies erased on all paths — but transiently resident in the UI as a CLR string and UTF-8 buffer and on the pipe as mode-2 request bytes (accepted weakening, §7); while unlocked the broker also holds a passphrase-equivalent capability envelope in locked memory (§8 residency disclosure) |
 | A2 | Partition unlock capability (derived session key) | highest; DPAPI `CryptProtectMemory(SAME_PROCESS)` ciphertext at rest in memory, `VirtualAlloc`+`VirtualLock` plaintext during operation windows only |
-| A3 | Secret values and TOTP seeds | high; decrypted on demand into zeroizing buffers |
+| A3 | Secret values and TOTP seeds | high; decrypted on demand into zeroizing buffers; never leave the broker — except the `url` value, readable by the UI via `GetUrl` (A10) |
 | A4 | Record names / paths / breadcrumbs | sensitive metadata; session-only in the UI |
 | A5 | TOTP codes | derived secret material; six ASCII digits, momentary |
 | A6 | Hello PRF output / secretbox key | highest while live; zeroized after unwrap |
 | A7 | Clipboard contents | high during the copy window |
 | A8 | Store file | ciphertext; the v0 header is unauthenticated (see §12) |
 | A9 | Item IDs / search text | sensitive metadata; session-scoped |
+| A10 | Stored `url` value | medium; the only stored value that crosses to the UI (`GetUrl` for favicon fetch, cached locally) — accepted weakening (F13, §12) |
 
 ## 4. Data flow
 
@@ -91,7 +97,8 @@ drain before returning success. It is never retroactively excused.
  ┌──────────────────────────────────────────────────────────────┐
  │ WSecret.exe  (C# WinUI 3, MSIX)                              │
  │  • metadata index (names, session-scoped IDs)                │
- │  • NO secrets, NO passphrase, NO session key, NO seeds       │
+ │  • NO session key, NO seeds, NO values except url            │
+ │  • passphrase transient at unlock (accepted, §7)             │
  └───────────────┬────────────────────────────▲─────────────────┘
                  │  two anonymous pipes       │
                  │  (versioned bounded frames)│
@@ -104,24 +111,25 @@ drain before returning success. It is never retroactively excused.
      ▼              ▼                  ▼                  ▼
  .secret store   broker-owned      webauthn.dll        Windows
  (portable,      masked native     → Hello PRF         clipboard
-  format v0)     input (CONIN$/    (UV required;       (exclusions,
-                 Win32 control)    wraps capability)    bounded window)
+  format v0)     input (secret     (UV required;       (exclusions,
+                 values only)      wraps capability)    bounded window)
 ```
 
 | ID | Flow | Content | Boundary |
 |---|---|---|---|
 | F1 | Launch | pipe handle values on the broker command line (inert without the handles) | UI → broker spawn |
 | F2 | Handshake | protocol version, feature flags, broker build identity | UI ↔ broker |
-| F3 | Unlock (passphrase) | keystrokes stay inside the broker-owned input; IPC carries only `Unlock` request and `Ok`/`Cancelled`/`PassphraseMismatch` | user → broker |
+| F3 | Unlock (passphrase, mode 2) | passphrase typed into the in-window `PasswordBox` (CLR string + UTF-8 buffer in the UI, accepted weakening §7); the mode-2 `Unlock` request carries passphrase (and optional confirm) bytes over the private pipe; the broker zeroizes its copies; response `Ok` / `ConfirmationRequired` / `PassphraseMismatch` / `Cancelled` | user → UI → broker |
 | F4 | Unlock (Hello) | assertion request and PRF output stay broker ↔ `webauthn.dll` | broker ↔ OS |
 | F5 | Search / enumerate | exact raw name bytes and opaque item IDs (session generation bound) | broker → UI (metadata) |
 | F6 | Copy password | value bytes go to the clipboard only, never to the UI | broker → clipboard |
 | F7 | Copy code | derived six digits to the clipboard; seed never leaves the broker | broker → clipboard |
-| F8 | Create/update value | new value typed into broker-owned masked input; IPC carries path/metadata only | user → broker |
+| F8 | Create/update value | new value typed into broker-owned masked input; IPC carries path/metadata only — a stored `url` value is separately readable via `GetUrl` (F13) | user → broker |
 | F9 | Lock | ordered invalidation; owned clipboard content cleared | both |
 | F10 | Channel loss | pipe EOF → broker locks, drops sessions, exits | both |
 | F11 | Hello enrollment | binding record written outside the store | broker → user state |
 | F12 | Idle timer | five-minute lock armed by real user interaction only | internal |
+| F13 | Logo fetch | the stored `url` value (u16 length + bytes) for one name whose final component is exactly `url`, returned by `GetUrl` (0x0025); the UI fetches the favicon and caches it locally | broker → UI (accepted value exposure) |
 
 ## 5. Trust boundaries and IPC identity
 
@@ -177,7 +185,8 @@ bytes. The first frame is a version handshake (`Hello`); there are no broker-ini
 push frames — exactly one response per request, matched by `request_id`. Requests carry
 the session generation and opaque item IDs (store identity + session generation +
 physical slot); stale IDs are rejected (`0x102 StaleGeneration`, `15 Conflict`, see
-[quick-access.md](quick-access.md#broker-protocol)). Structural violations (bad
+[quick-access.md](quick-access.md#broker-protocol)). Operation bodies — including the
+Unlock mode-2 layout and `GetUrl` (0x0025) — are normative there too. Structural violations (bad
 magic/flags/version, oversized or mis-sized frames) get one `1 InvalidArgument` response
 and then the broker terminates the connection; semantic rejections answer a typed status
 and the session continues. The byte-exact frame layout is normative in
@@ -190,47 +199,73 @@ and the session continues. The byte-exact frame layout is normative in
 | T1 | Stolen store file | KDF (opslimit in file, min 10 000), per-partition encryption, names+values encrypted | v0 header unauthenticated; CPU-only KDF; weak passphrase = offline guessing (§12) |
 | T2 | Malicious store contents | bounded parsing, structural validation per record, store-size and `ops_limit` ceilings checked **before** derivation/allocation (`OPS_LIMIT_MAX` 1 000 000, trusted per-open override to raise), refusal with actionable errors | upstream read tolerance retained for documented cases; DoS via valid-but-huge KDF cost below the ceiling costs CPU time |
 | T3 | Unrelated same-user process | §5.3; capability channel; deny-ACE hardening | P4 parity gap: Windows has no exact `PR_SET_DUMPABLE(0)` equivalent; elevated attackers out of scope |
-| T4 | Compromised UI | UI can only invoke its permitted commands; no generic decrypt endpoint; no secrets in responses | A compromised UI can enumerate names of the unlocked partition, trigger copies, and issue writes — the permitted surface |
+| T4 | Compromised UI | UI can only invoke its permitted commands; no generic decrypt endpoint; the only value-returning request is `GetUrl`, restricted to names whose final component is `url` | A compromised UI can enumerate names of the unlocked partition, trigger copies, issue writes, read `url` values, and capture the passphrase at the next in-window unlock — the permitted surface |
 | T5 | Clipboard observers | §9: exclusions with no plaintext fallback, bounded window, generation-checked cleanup, clear on lock | Any local software reading the clipboard during the window sees the value; pre-existing history entries are not retroactively deletable |
-| T6 | Input capture | broker-owned masked input; no CLR strings; caps (127-byte passphrase); zeroization on all paths (§7) | OS input stack, IME/TIP alternatives, on-screen/assistive keyboards are outside the boundary |
+| T6 | Input capture | secret values are typed into broker-owned masked input; the passphrase is typed into the in-window masked `PasswordBox` (accepted weakening: it transiently exists as a UI CLR string and UTF-8 buffer and crosses the pipe as mode-2 request bytes — the CLR string cannot be reliably zeroized, §7); caps (127-byte passphrase); broker zeroization on all paths | the UI process can expose the passphrase while the transient string is live (memory, swap, dumps); OS input stack, IME/TIP alternatives, on-screen/assistive keyboards are outside the boundary |
 | T7 | Hello abuse / recovery | §8: UV-required PRF release, AEAD-wrapped capability, fail-disabled, explicit invalidation and passphrase fallback | PRF is deterministic and not challenge-bound; Hello PIN caching ticket semantics; PIN reset destroys enrolled keys |
 | T8 | Lifecycle races | generation-checked publication; lock invalidates before clearing; late clipboard/search/Hello completions discarded (§10) | none known beyond crash during the ordering (broker exit closes everything) |
-| T9 | Metadata leakage | names/session IDs are session-only; no plaintext index on disk; no recents/telemetry/dump payloads; redacted diagnostics; UIA nodes cleared on lock | A CLR string cannot be reliably overwritten; metadata exposure to the UI process is inherent to display |
+| T9 | Metadata leakage | names/session IDs are session-only; no plaintext index on disk; no recents/telemetry/dump payloads; redacted diagnostics; UIA nodes cleared on lock | the stored `url` value crosses to the UI for favicon fetch and favicons are cached locally (accepted weakening, F13); a CLR string cannot be reliably overwritten (names, `url`, and the passphrase during unlock); metadata exposure to the UI process is inherent to display |
 | T10 | Concurrent writers | core writer mutex + per-block `LockFileEx` + 6b revalidation + `CommitOutcome` reconciliation; identity revalidated immediately before commit | cross-host writers on shared filesystems remain unsafe (documented CLI limitation) |
 | T11 | Broker loss / restart | channel EOF → lock/drop/exit; UI shows locked state; item IDs die with the session generation | in-flight copy may already have published (window applies until timeout) |
 | T12 | Store replacement | 6b identity binding (final path + file identity) → `Conflict`, session invalidated | attacker who can swap the file can also deny service |
 
 ## 7. Secure input ownership
 
-Contract for passphrase entry and for secret values entered in the Quick Access editor:
+Two input paths with different owners. The passphrase path is an **accepted weakening**,
+recorded here plainly; the secret-value path is unchanged and stays broker-owned.
 
-- **Ownership:** passphrase and secret-value entry use a **native Win32 window in an
-  isolated `--native-prompt` helper process**, not any WinUI element and not the process
-  that holds vault sessions. The reusable topmost window has a masked `ES_PASSWORD`
-  `EDIT`, prompt label, and OK/Cancel controls. The main broker launches the helper over
-  private inherited anonymous pipes with bounded `WSP1` framing and a kill-on-close job;
-  the helper owns only transient prompt bytes. Show/focus/hide, masked-character, and
+**Passphrase entry — in-window `PasswordBox` (accepted weakening):**
+
+- **Ownership:** the passphrase is typed into a masked WinUI `PasswordBox` on the lock
+  screen; a second confirm `PasswordBox` appears when the broker answers
+  `11 ConfirmationRequired`, and **Enter** submits either (Windows Hello remains an
+  alternative gesture, §8). There is no broker-owned prompt for passphrase entry and no
+  Retry broker action.
+- **Residency (accepted):** the passphrase transiently exists in the UI process as a
+  managed **CLR string** and a **UTF-8 buffer**, and crosses to the broker as **mode-2
+  `Unlock` request bytes** over the private pipe (F3;
+  [quick-access.md](quick-access.md#broker-protocol)). **A CLR string cannot be reliably
+  zeroized.** The UI clears the box and drops its references immediately after submission,
+  never retains the passphrase for automatic retry, and keeps it out of view models,
+  command lines, environment variables, temporary files, logs, crash-dump payloads it
+  controls, and telemetry — but UI-process memory (swap, a dump of `WSecret.exe`) can
+  capture it while the transient string is live.
+- **Broker side:** the mode-2 request is bounded (`pass_len` 1..=127, `confirm_len`
+  0..=127, `PASSPHRASE_MAX_BYTES` cap) and the broker zeroizes the passphrase and confirm
+  buffers on every path — success, failure, mismatch, cancellation, and teardown.
+  Oversized or malformed length fields are refused **before** derivation or allocation.
+  Derived keys exist at rest only as `CryptProtectMemory(SAME_PROCESS)` ciphertext.
+
+**Secret-value entry — broker-owned masked input (unchanged):**
+
+- **Ownership:** secret-value entry uses a **native Win32 window in an isolated
+  `--native-prompt` helper process**, not any WinUI element and not the process that holds
+  vault sessions. The reusable topmost window has a masked `ES_PASSWORD` `EDIT`, prompt
+  label, and OK/Cancel controls. The main broker launches the helper over private
+  inherited anonymous pipes with bounded `WSP1` framing and a kill-on-close job; the
+  helper owns only transient prompt bytes. Show/focus/hide, masked-character, and
   cross-thread UI Automation warm-ups happen before native-thread registration and before
-  the first secret prompt. No XAML `PasswordBox` and no managed string is ever created
-  from the input.
+  the first value prompt. No managed string is ever created from the input.
 - **Buffer path:** native masked `EDIT` (OS-owned) → bounded `EM_GETLINE` UTF-16 scratch →
-  UTF-8 decode/validation into a broker buffer → KDF input or store value. The edit text
-  and undo buffer are cleared immediately after every read; UTF-16 and result scratch are
-  zeroized on every path, including cancellation and queued/dropped replies. Embedded NUL
-  and other control bytes are rejected rather than truncated. The window is destroyed and
-  its hardened thread joined at teardown. Derived keys exist at rest only as
-  `CryptProtectMemory(SAME_PROCESS)` ciphertext.
-- **Limits:** passphrase ≤ 127 bytes (`PASSPHRASE_MAX_BYTES`, upstream `s_ask_pass` cap);
-  hex entry ≤ 254 characters; secret value ≤ 511 bytes console (`SECRET_MAX_BYTES`).
+  UTF-8 decode/validation into a broker buffer → store value. The edit text and undo
+  buffer are cleared immediately after every read; UTF-16 and result scratch are zeroized
+  on every path, including cancellation and queued/dropped replies. Embedded NUL and other
+  control bytes are rejected rather than truncated. The window is destroyed and its
+  hardened thread joined at teardown.
+- **Limits:** hex entry ≤ 254 characters; secret value ≤ 511 bytes (`SECRET_MAX_BYTES`).
   Oversized input is refused with an actionable error **before** derivation or allocation.
-- **Never present in:** C# strings, view models, IPC frames, command lines, environment
-  variables, temporary files, logs, crash dumps (WER excluded), or telemetry.
-- **Erasure:** scratch zeroized on success, failure, cancellation, lock, hide, and
-  shutdown; control content cleared at unlock end and at every lock; the passphrase is
-  never retained for automatic retry.
+- **Never present in:** secret values and TOTP seeds are never present in C# strings, view
+  models, UI↔broker IPC frames, command lines, environment variables, temporary files,
+  logs, crash dumps (WER excluded), or telemetry. The only stored value the UI may read is
+  the `url` value via `GetUrl` (F13, accepted), and the only secret the UI ever holds is
+  the passphrase above.
+- **Erasure:** value scratch zeroized on success, failure, cancellation, lock, hide, and
+  shutdown; control content cleared at unlock end and at every lock; neither input path
+  retains anything for automatic retry.
 - **Residual limits:** the keyboard input path below the application (kernel input
-  drivers, assistive technology, hardware key loggers) is outside the boundary; a
-  compromised broker process owns all secrets by design.
+  drivers, assistive technology, hardware key loggers) is outside the boundary for both
+  paths; a compromised broker process owns all secrets by design; a compromised UI
+  process captures the passphrase at the next unlock and every `url` value (T4).
 
 ## 8. Windows Hello PRF binding and recovery
 
@@ -404,8 +439,13 @@ States: **Locked → Unlocking → Unlocked → Locking → Locked**.
   and is not a claim of parity with those primitives. Elevated attackers are out of scope.
 - Tombstone rename is not secure deletion; deleted values may survive in the file's
   padding or in prior copies of the store.
-- A CLR string cannot be reliably overwritten; this is why no secret or passphrase ever
-  enters the UI process, and why names and metadata are released at lock.
+- A CLR string cannot be reliably overwritten. Two exceptions to the old "no secrets in
+  the UI" rule are therefore explicit, accepted weakenings, not incidental exposure: (1)
+  the passphrase transiently exists in the UI as a CLR string and UTF-8 buffer during an
+  in-window unlock and crosses the IPC as mode-2 request bytes (§7); (2) the stored `url`
+  value crosses to the UI via `GetUrl` for favicon fetch and the fetched logo is cached
+  locally (F13). Everything else — session keys, all other values, seeds, and codes —
+  stays in the broker; names and metadata are released at lock.
 - No statement in this document constitutes a formal cryptographic audit, and file-format
   compatibility with upstream does not imply that upstream-inherited weaknesses are fixed.
 - Hello enrollment wraps a **passphrase-equivalent** under the Hello PRF output in the
@@ -421,5 +461,7 @@ performance samples were executed on 2026-11-20; see
 `../evidence/quick-access-20261120.md` for commands, environment, results, and review
 remediation. ARM64 execution, packaged UI Hello on an unlocked desktop,
 warm-summon/keystroke/secure-copy timings, actual sign-in activation, and elevated
-SeDebugPrivilege controls remain **unverified**. Cross-cutting evidence already on file for the library and CLI (see the
+SeDebugPrivilege controls remain **unverified**. The in-window mode-2 passphrase entry,
+the `GetUrl`/logo path, and the grouped projection postdate that evidence and are not yet
+covered by it. Cross-cutting evidence already on file for the library and CLI (see the
 root `README.md` proof-status table) predates Quick Access and does not extend to it.

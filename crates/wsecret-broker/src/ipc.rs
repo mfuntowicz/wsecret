@@ -84,8 +84,6 @@ pub enum ReaderEvent {
     CancelAck {
         /// The cancel frame's own `request_id`.
         request_id: u32,
-        /// The request id it targeted.
-        target: u32,
     },
     /// A frame arrived with an unsupported wire version; the main loop must
     /// answer [`WireStatus::VersionMismatch`] (`aux` = received version) and
@@ -93,8 +91,6 @@ pub enum ReaderEvent {
     VersionMismatch {
         /// The offending frame's `request_id`.
         request_id: u32,
-        /// The version it carried.
-        version: u16,
     },
 }
 
@@ -298,7 +294,10 @@ fn reader_loop(
     signals: Arc<ReaderSignals>,
     handshake: bool,
 ) {
-    let handshake_deadline = Instant::now() + Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
+    let deadlines = ReadDeadlines {
+        handshake: Instant::now() + Duration::from_millis(HANDSHAKE_TIMEOUT_MS),
+        frame: Duration::from_millis(FRAME_TIMEOUT_MS),
+    };
     let mut first = handshake;
     'outer: loop {
         // 1. Header under the handshake deadline (first frame) or the
@@ -309,12 +308,11 @@ fn reader_loop(
         if !read_exact_bounded(
             rd,
             &mut head,
-            handshake_deadline,
+            &deadlines,
             &signals,
             first,
             false,
             &mut last_progress,
-            Duration::from_millis(FRAME_TIMEOUT_MS),
         ) {
             break 'outer;
         }
@@ -322,10 +320,9 @@ fn reader_loop(
         let received_id = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
         let header = match FrameHeader::decode(&head) {
             Ok(header) => header,
-            Err(FrameError::Version(v)) => {
+            Err(FrameError::Version(_)) => {
                 let _ = tx.send(ReaderEvent::VersionMismatch {
                     request_id: received_id,
-                    version: v,
                 });
                 break 'outer;
             }
@@ -341,12 +338,11 @@ fn reader_loop(
             && !read_exact_bounded(
                 rd,
                 &mut body,
-                handshake_deadline,
+                &deadlines,
                 &signals,
                 first_frame,
                 true,
                 &mut last_progress,
-                Duration::from_millis(FRAME_TIMEOUT_MS),
             )
         {
             break 'outer;
@@ -365,7 +361,6 @@ fn reader_loop(
             if tx
                 .send(ReaderEvent::CancelAck {
                     request_id: header.request_id,
-                    target,
                 })
                 .is_err()
             {
@@ -383,20 +378,25 @@ fn reader_loop(
     signals.request_disconnect();
 }
 
+/// Deadlines for one bounded pipe read.
+struct ReadDeadlines {
+    handshake: Instant,
+    frame: Duration,
+}
+
 /// Reads exactly `buf.len()` bytes. The FIRST frame is bounded outright by
-/// `handshake_deadline`; every frame restarts the [`FRAME_TIMEOUT_MS`]
+/// `deadlines.handshake`; every frame restarts the [`FRAME_TIMEOUT_MS`]
 /// inter-byte deadline after each successful read. Waiting for the first byte
 /// of a later frame is idle time, not inter-byte time, and has no frame
 /// deadline. Returns false on EOF, error, or an applicable deadline expiry.
 fn read_exact_bounded(
     rd: HANDLE,
     buf: &mut [u8],
-    handshake_deadline: Instant,
+    deadlines: &ReadDeadlines,
     signals: &ReaderSignals,
     is_first: bool,
     frame_started: bool,
     last_progress: &mut Instant,
-    frame_timeout: Duration,
 ) -> bool {
     let mut got = 0usize;
     while got < buf.len() {
@@ -423,10 +423,12 @@ fn read_exact_bounded(
         }
         if avail == 0 {
             let now = Instant::now();
-            if is_first && now >= handshake_deadline {
+            if is_first && now >= deadlines.handshake {
                 return false;
             }
-            if (frame_started || got > 0) && now.duration_since(*last_progress) >= frame_timeout {
+            if (frame_started || got > 0)
+                && now.duration_since(*last_progress) >= deadlines.frame
+            {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -505,12 +507,14 @@ mod tests {
         let ok = read_exact_bounded(
             rd,
             &mut byte,
-            Instant::now() + Duration::from_secs(1),
+            &ReadDeadlines {
+                handshake: Instant::now() + Duration::from_secs(1),
+                frame: Duration::from_millis(20),
+            },
             &signals,
             false,
             false,
             &mut last_progress,
-            Duration::from_millis(20),
         );
         // SAFETY: the reader owns `rd`.
         unsafe { CloseHandle(rd) };
@@ -544,12 +548,14 @@ mod tests {
         let ok = read_exact_bounded(
             rd,
             &mut bytes,
-            Instant::now() + Duration::from_secs(1),
+            &ReadDeadlines {
+                handshake: Instant::now() + Duration::from_secs(1),
+                frame: Duration::from_millis(20),
+            },
             &signals,
             false,
             false,
             &mut last_progress,
-            Duration::from_millis(20),
         );
         // SAFETY: the reader owns `rd`.
         unsafe { CloseHandle(rd) };
@@ -566,12 +572,14 @@ mod tests {
         let ok = read_exact_bounded(
             rd,
             &mut body,
-            Instant::now() + Duration::from_secs(1),
+            &ReadDeadlines {
+                handshake: Instant::now() + Duration::from_secs(1),
+                frame: Duration::from_millis(20),
+            },
             &signals,
             false,
             true,
             &mut last_progress,
-            Duration::from_millis(20),
         );
         // SAFETY: the test owns both pipe ends.
         unsafe {
@@ -590,12 +598,14 @@ mod tests {
         let ok = read_exact_bounded(
             rd,
             &mut body,
-            Instant::now() + Duration::from_millis(20),
+            &ReadDeadlines {
+                handshake: Instant::now() + Duration::from_millis(20),
+                frame: Duration::from_secs(10),
+            },
             &signals,
             true,
             true,
             &mut last_progress,
-            Duration::from_secs(10),
         );
         // SAFETY: the test owns both pipe ends.
         unsafe {

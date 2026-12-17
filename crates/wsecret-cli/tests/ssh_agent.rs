@@ -412,10 +412,10 @@ fn ssh_agent_adds_signs_and_removes_without_plaintext_key_files() {
         let client = SshAgentClient::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
-            if let Ok(identities) = client.identities() {
-                if identities.iter().any(|identity| identity.public == public) {
-                    break;
-                }
+            if let Ok(identities) = client.identities()
+                && identities.iter().any(|identity| identity.public == public)
+            {
+                break;
             }
             if std::time::Instant::now() > deadline {
                 panic!("Ed25519 identity did not appear in Windows ssh-agent");

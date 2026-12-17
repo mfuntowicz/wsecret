@@ -108,8 +108,7 @@ fn open_with(path: &Path, access: u32, dir: bool) -> io::Result<File> {
         unsafe {
             let _ = windows_sys::Win32::Foundation::CloseHandle(h);
         }
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             "reparse points are not accepted for store paths",
         ));
     }
@@ -380,10 +379,7 @@ pub fn current_user_sid() -> io::Result<Vec<u8>> {
     // success with the exact `needed` size).
     let sid = unsafe { *(buf.as_ptr() as *const TOKEN_USER) }.User.Sid as PSID;
     if sid.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "token has no user SID",
-        ));
+        return Err(io::Error::other("token has no user SID"));
     }
     // SAFETY: `sid` points into `buf` and is a valid SID.
     let len = unsafe { GetLengthSid(sid) } as usize;

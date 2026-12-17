@@ -106,8 +106,7 @@ fn u5_before_checkpoint_i_overwrite() {
             arm_seam(Point::BeforeWrite, fault_kind);
             let failure = store
                 .write_slot(512, &session, b"keep", b"KEEP-NEW\n")
-                .err()
-                .expect("must fail before (i)");
+                .expect_err("must fail before (i)");
             assert_failure(&failure, status, CommitState::NotCommitted, "before (i)");
             disarm();
         }
@@ -131,8 +130,7 @@ fn u5_between_i_and_ii_overwrite() {
             arm_seam(Point::MidWrite, fault_kind);
             let failure = store
                 .write_slot(512, &session, b"keep", b"KEEP-NEW\n")
-                .err()
-                .expect("must fail between (i) and (ii)");
+                .expect_err("must fail between (i) and (ii)");
             assert_failure(&failure, status, CommitState::Unknown, "(i)–(ii)");
             disarm();
         }
@@ -162,8 +160,7 @@ fn u5_between_ii_and_iii_overwrite() {
             arm_seam(Point::AfterWrite, fault_kind);
             let failure = store
                 .write_slot(512, &session, b"keep", b"KEEP-NEW\n")
-                .err()
-                .expect("must fail between (ii) and (iii)");
+                .expect_err("must fail between (ii) and (iii)");
             assert_failure(&failure, status, CommitState::Unknown, "(ii)–(iii)");
             disarm();
         }
@@ -242,8 +239,7 @@ fn u5_before_checkpoint_i_append() {
             arm_seam(Point::BeforeWrite, fault_kind);
             let failure = store
                 .append_or_reuse(None, &session, b"new", b"NEW\n")
-                .err()
-                .expect("must fail before (i)");
+                .expect_err("must fail before (i)");
             assert_failure(&failure, status, CommitState::NotCommitted, "before (i)");
             disarm();
         }
@@ -266,8 +262,7 @@ fn u5_between_i_and_ii_append() {
             arm_seam(Point::MidWrite, fault_kind);
             let failure = store
                 .append_or_reuse(None, &session, b"new", b"NEW\n")
-                .err()
-                .expect("must fail between (i) and (ii)");
+                .expect_err("must fail between (i) and (ii)");
             assert_failure(&failure, status, CommitState::Unknown, "(i)–(ii)");
             disarm();
         }
@@ -281,8 +276,7 @@ fn u5_between_i_and_ii_append() {
         arm_seam(Point::MidWrite, Fault::ShortWrite);
         let failure = store
             .append_or_reuse(None, &session, b"new", b"NEW\n")
-            .err()
-            .expect("short write must fail");
+            .expect_err("short write must fail");
         assert_failure(&failure, STATUS_IO, CommitState::Unknown, "short append");
         disarm();
     }
@@ -378,8 +372,8 @@ fn c16b_create_failure_rows_use_the_same_table() {
     {
         arm_seam(Point::BeforeWrite, Fault::Io);
         let failure = Store::create(&path, OPS_LIMIT_MIN)
-            .err()
-            .expect("must fail");
+            .map(|_| ())
+            .expect_err("must fail");
         assert_failure(
             &failure,
             STATUS_IO,
@@ -397,8 +391,8 @@ fn c16b_create_failure_rows_use_the_same_table() {
     {
         arm_seam(Point::MidWrite, Fault::ShortWrite);
         let failure = Store::create(&path, OPS_LIMIT_MIN)
-            .err()
-            .expect("must fail");
+            .map(|_| ())
+            .expect_err("must fail");
         assert_failure(&failure, STATUS_IO, CommitState::Unknown, "init (i)–(ii)");
         disarm();
     }
@@ -413,8 +407,8 @@ fn c16b_create_failure_rows_use_the_same_table() {
     {
         arm_seam(Point::AfterWrite, Fault::Io);
         let failure = Store::create(&path, OPS_LIMIT_MIN)
-            .err()
-            .expect("must fail");
+            .map(|_| ())
+            .expect_err("must fail");
         assert_failure(&failure, STATUS_IO, CommitState::Unknown, "init (ii)–(iii)");
         disarm();
     }

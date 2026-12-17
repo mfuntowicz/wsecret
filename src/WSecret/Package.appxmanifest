@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   MSIX package identity (contract with docs/build.md and scripts/build.ps1):
-  Identity Name=com.wsecret.QuickAccess, Publisher=CN=WSecret, Version=0.2.1.1,
+  Identity Name=com.wsecret.QuickAccess, Publisher=CN=WSecret, Version=0.2.1.2,
   Application Id=WSecret, AUMID = <PackageFamilyName>!WSecret.
   Any signing certificate must use the exact subject CN=WSecret.
 -->
@@ -12,7 +12,7 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap desktop rescap">
 
-  <Identity Name="com.wsecret.QuickAccess" Publisher="CN=WSecret" Version="0.2.1.1" />
+  <Identity Name="com.wsecret.QuickAccess" Publisher="CN=WSecret" Version="0.2.1.2" />
 
   <Properties>
     <DisplayName>WSecret</DisplayName>

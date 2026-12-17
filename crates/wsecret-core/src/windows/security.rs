@@ -39,6 +39,8 @@ use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, SYNCHRONIZE, WRITE_D
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateEventW, CreateMutexExW, CreateThread, ExitProcess, GetCurrentProcess,
     GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetProcessIdOfThread, INFINITE,
@@ -591,6 +593,10 @@ const THREAD_OWNER_ALLOW: u32 = SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION;
 pub const WATCHDOG_DEATH_EXIT_CODE: u32 = 0xe000_0001;
 const WATCHDOG_POLL_MS: u64 = 250;
 const HEARTBEAT_MS: u64 = 50;
+/// A wall-clock jump this much larger than the unbiased interrupt-time jump
+/// is a system suspend/resume, not a hung heartbeat. The monitor must not
+/// kill the broker merely because the machine slept.
+const WATCHDOG_SUSPEND_GAP_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ObjectKind {
@@ -1451,7 +1457,7 @@ where
     if handle.is_null() {
         // SAFETY: no thread exists to own the job allocation.
         unsafe {
-            drop(Box::from_raw(raw_parameter as *mut ThreadJob));
+            drop(Box::from_raw(raw_parameter));
         }
         return Err(Error::MemoryProtection);
     }
@@ -1476,7 +1482,7 @@ where
         state().threads.remove(&tid);
         // SAFETY: the trampoline never took ownership while suspended.
         unsafe {
-            drop(Box::from_raw(raw_parameter as *mut ThreadJob));
+            drop(Box::from_raw(raw_parameter));
         }
         return Err(Error::MemoryProtection);
     }
@@ -1571,7 +1577,7 @@ fn watchdog_loop(generation: u64, heartbeat: Arc<Heartbeat>) {
 
         // Five 50 ms heartbeat ticks make one 250 ms admission poll. Detection
         // is bounded by that poll; erasure additionally waits for real work.
-        if active_work && tick % 5 == 0 && ensure_all_registered().is_err() {
+        if active_work && tick.is_multiple_of(5) && ensure_all_registered().is_err() {
             state().poisoned = true;
         }
 
@@ -1592,7 +1598,33 @@ fn watchdog_loop(generation: u64, heartbeat: Arc<Heartbeat>) {
     }
 }
 
+/// Wall-clock milliseconds since boot, including system sleep.
+fn wall_clock_ms() -> u64 {
+    // SAFETY: no arguments, no state.
+    unsafe { GetTickCount64() }
+}
+
+/// Unbiased interrupt-time milliseconds, excluding system sleep. `None` means
+/// the API failed; the monitor then fails closed on a timeout.
+fn unbiased_clock_ms() -> Option<u64> {
+    let mut time = 0u64;
+    // SAFETY: valid out-pointer; the return value is checked.
+    if unsafe { QueryUnbiasedInterruptTime(&mut time) } == 0 {
+        return None;
+    }
+    Some(time / 10_000)
+}
+
+/// True when the wall clock advanced materially more than the unbiased
+/// interrupt clock: the machine was suspended, so a missed heartbeat is not
+/// evidence of a hung watchdog.
+fn is_suspend_gap(wall_delta_ms: u64, unbiased_delta_ms: u64) -> bool {
+    wall_delta_ms.saturating_sub(unbiased_delta_ms) > WATCHDOG_SUSPEND_GAP_MS
+}
+
 fn monitor_loop(generation: u64, heartbeat: Arc<Heartbeat>) {
+    let mut last_wall = wall_clock_ms();
+    let mut last_unbiased = unbiased_clock_ms();
     loop {
         if !running_generation(generation) {
             return;
@@ -1601,12 +1633,24 @@ fn monitor_loop(generation: u64, heartbeat: Arc<Heartbeat>) {
         // watchdog-death bound. The monitor never touches session state.
         let wait = unsafe { WaitForSingleObject(heartbeat.0, WATCHDOG_POLL_MS as u32) };
         if wait == WAIT_OBJECT_0 {
+            last_wall = wall_clock_ms();
+            last_unbiased = unbiased_clock_ms();
             continue;
         }
         if !running_generation(generation) {
             return;
         }
         if wait == WAIT_TIMEOUT {
+            let wall = wall_clock_ms();
+            let unbiased = unbiased_clock_ms();
+            if let (Some(previous), Some(now)) = (last_unbiased, unbiased)
+                && is_suspend_gap(wall.saturating_sub(last_wall), now.saturating_sub(previous))
+            {
+                // The machine slept; reset the baseline and keep watching.
+                last_wall = wall;
+                last_unbiased = Some(now);
+                continue;
+            }
             // SAFETY: immediate process-wide containment; no Rust destructors
             // or session locks are needed by this independent monitor.
             unsafe { ExitProcess(WATCHDOG_DEATH_EXIT_CODE) }
@@ -2050,6 +2094,14 @@ pub(crate) fn verify_birth_objects(process: HANDLE, thread: HANDLE) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspend_gap_requires_wall_clock_to_exceed_unbiased_clock() {
+        assert!(!is_suspend_gap(250, 250));
+        assert!(!is_suspend_gap(1_000, 250), "threshold is strict");
+        assert!(is_suspend_gap(10_000, 250));
+        assert!(!is_suspend_gap(250, 10_000), "clock skew is not sleep");
+    }
 
     #[test]
     fn a_snapshot_without_thread_entries_cannot_admit_a_session() {

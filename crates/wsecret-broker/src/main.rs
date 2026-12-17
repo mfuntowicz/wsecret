@@ -4,10 +4,13 @@
 //! shell is metadata-only: it spawns this broker with exactly two inherited
 //! anonymous-pipe handles (private channel, no named endpoint), receives raw
 //! name bytes / slots / countdowns / statuses, and NEVER a secret value or a
-//! TOTP code. Secret input arrives only from a broker-launched native masked
-//! prompt process ([`native_input`]) and leaves only through the broker's
-//! secure clipboard ([`clipboard`]) or native WebAuthn PRF (Hello,
-//! [`hello`]).
+//! TOTP code — except the two user-accepted weakenings stated in
+//! [`protocol`]'s security policy: unlock mode 2 carries the in-window
+//! passphrase on the channel, and [`Opcode::GetUrl`] returns one record's
+//! `url` value for the UI's own favicon fetch. Secret input arrives only
+//! from a broker-launched native masked prompt process ([`native_input`]) or
+//! the mode-2 in-window entry, and leaves only through the broker's secure
+//! clipboard ([`clipboard`]) or native WebAuthn PRF (Hello, [`hello`]).
 //!
 //! Startup order (binding):
 //!
@@ -35,10 +38,12 @@
 //! key (inside `wsecret_core::Session`, the library's own locked/zeroizing
 //! owner) and — the Hello enrollment capability — the master PASSPHRASE
 //! (`SecretBytes`, wiped on lock/teardown/drop). This passphrase-equivalent
-//! material is broker-owned and never crosses the channel, the console
-//! output, or the clipboard except through the documented channels; this is
-//! the design Main ruled acceptable in place of any raw partition-key
-//! export. See [`hello`] for what the sidecar seals and why.
+//! material is broker-owned: it enters only through the broker's masked
+//! console prompt or the accepted mode-2 in-window entry (see [`protocol`]),
+//! and it never leaves via the channel, the console output, or the clipboard
+//! except through the documented channels; this is the design Main ruled
+//! acceptable in place of any raw partition-key export. See [`hello`] for
+//! what the sidecar seals and why.
 
 mod clipboard;
 mod hello;
@@ -56,7 +61,7 @@ use wsecret_core::pass::{deterministic_pass, normalize_password};
 use wsecret_core::quick::{self, CodeKind, CodeTarget, NavRef, NavRow};
 use wsecret_core::session::{initialize_native_memory, sessions_same_key, SecretBytes, Session};
 use wsecret_core::store::{Limits, ScanMeta, ScanOutcome, Store};
-use wsecret_core::totp::{totp, totp32, totp_for, TotpCode};
+use wsecret_core::totp::{normalize_totp_seed, totp, totp32, totp_for, TotpCode};
 use wsecret_core::windows::security;
 
 use crate::clipboard::SecureClipboard;
@@ -311,10 +316,7 @@ impl Broker {
                 RecvOutcome::Closed => break,
                 RecvOutcome::Timeout => continue,
                 RecvOutcome::Event(event) => match event {
-                    ReaderEvent::VersionMismatch {
-                        request_id,
-                        version: _,
-                    } => {
+                    ReaderEvent::VersionMismatch { request_id } => {
                         // Contract: aux = the broker's MAX supported version.
                         let _ = self.writer.respond_error(
                             request_id,
@@ -326,7 +328,7 @@ impl Broker {
                         exit_code = EXIT_HANDSHAKE;
                         break;
                     }
-                    ReaderEvent::CancelAck { request_id, .. } => {
+                    ReaderEvent::CancelAck { request_id } => {
                         let _ = self.writer.respond_error(
                             request_id,
                             self.generation,
@@ -452,7 +454,11 @@ impl Broker {
             Request::Cancel { .. } | Request::Shutdown => {
                 Ok(BodyWriter::new(WireStatus::Ok, 0).into_bytes())
             }
-            Request::Unlock { mode } => self.op_unlock(mode, request_id, deadline),
+            Request::Unlock {
+                mode,
+                passphrase,
+                confirm,
+            } => self.op_unlock(mode, passphrase, confirm, request_id, deadline),
             Request::Lock { clear_clipboard } => self.op_lock(clear_clipboard != 0),
             Request::List {
                 offset,
@@ -460,6 +466,7 @@ impl Broker {
                 needle,
             } => self.op_list(offset, count, &needle),
             Request::Meta { name } => self.op_meta(&name),
+            Request::GetUrl { name } => self.op_get_url(&name),
             Request::Copy {
                 name,
                 mode,
@@ -530,15 +537,28 @@ impl Broker {
         }
     }
 
-    /// `Unlock` (mode 0: broker-native masked prompt; mode 1: Hello PRF).
+    /// `Unlock` (mode 0: broker-native masked prompt; mode 1: Hello PRF;
+    /// mode 2: caller-supplied in-window passphrase + optional retype).
     fn op_unlock(
         &mut self,
         mode: u8,
+        passphrase: Vec<u8>,
+        confirm: Vec<u8>,
         request_id: u32,
         deadline: Instant,
     ) -> Result<Vec<u8>, OpError> {
+        // The mode-2 material crossed the channel (the accepted UI-side
+        // weakening); the broker's copy is wiped on EVERY path below.
+        let mut passphrase = WipeVec(passphrase);
+        let mut confirm = WipeVec(confirm);
         self.lifecycle = Lifecycle::Unlocking;
-        let outcome = self.do_unlock(mode, request_id, deadline);
+        let outcome = self.do_unlock(
+            mode,
+            passphrase.as_mut_slice(),
+            confirm.as_mut_slice(),
+            request_id,
+            deadline,
+        );
         // Every unlock ATTEMPT bumps the generation (success or failure), so
         // requests pinned to an older epoch can never land on a new one.
         self.generation += 1;
@@ -559,6 +579,8 @@ impl Broker {
     fn do_unlock(
         &mut self,
         mode: u8,
+        passphrase: &mut [u8],
+        confirm: &mut [u8],
         request_id: u32,
         deadline: Instant,
     ) -> Result<(), OpError> {
@@ -578,32 +600,50 @@ impl Broker {
         // Establish the private prompt channel while locked, including for
         // Hello unlocks whose first typed input may be a later Set/Update.
         self.ensure_console()?;
-        let mut pass = match mode {
-            0 => self.prompt(PROMPT_PASSPHRASE, deadline, request_id, true)?,
+        // Modes 0/1 own a fresh buffer; mode 2 borrows the caller's wire
+        // buffer (wiped by its owner on EVERY path) so the in-window
+        // passphrase is never copied. Every path below erases `pass`.
+        let mut owned: Vec<u8>;
+        let pass: &mut [u8] = match mode {
+            0 => {
+                owned = self.prompt(PROMPT_PASSPHRASE, deadline, request_id, true)?;
+                &mut owned
+            }
             1 => {
                 security::register_discovered_threads()
                     .map_err(|_| (WireStatus::MemoryProtection, 0, false))?;
-                hello::unlock(&self.store_path, &store_master, deadline)
-                    .map_err(|s| (s, 0, false))?
+                owned = hello::unlock(&self.store_path, &store_master, deadline)
+                    .map_err(|s| (s, 0, false))?;
+                &mut owned
             }
+            // Mode 2: the caller supplied the passphrase in-window (the
+            // accepted UI-side weakening); no native prompt runs.
+            2 => passphrase,
             _ => return Err((WireStatus::InvalidArgument, 0, false)),
         };
         // WebAuthn may create broker-process worker threads during the PRF
         // ceremony. Register and harden them before admitting the recovered
         // passphrase or derived session key to protected memory.
         if security::register_discovered_threads().is_err() {
-            memzero(&mut pass);
+            memzero(pass);
             return Err((WireStatus::MemoryProtection, 0, false));
         }
         if pass.is_empty() {
             return Err((WireStatus::Cancelled, 0, false));
         }
         // Hello enrollment capability: retained broker-owned for this epoch.
-        let hello_material =
-            SecretBytes::from_slice(&pass).map_err(|e| (WireStatus::from_error(&e), 0, false))?;
+        let hello_material = match SecretBytes::from_slice(pass) {
+            Ok(material) => material,
+            Err(e) => {
+                memzero(pass);
+                return Err((WireStatus::from_error(&e), 0, false));
+            }
+        };
+        // `Session::unlock` erases `pass` on every return path; the explicit
+        // wipe keeps the mode-0/2 buffer erasure visible here too.
         let session =
-            Session::unlock(&header, &mut pass).map_err(|e| (WireStatus::from_error(&e), 0, false))?;
-        memzero(&mut pass);
+            Session::unlock(&header, pass).map_err(|e| (WireStatus::from_error(&e), 0, false))?;
+        memzero(pass);
 
         // Upstream `pass_ok`: any decryptable record avoids the new-partition
         // retype. Stop at the first match; no value is materialized.
@@ -617,8 +657,29 @@ impl Broker {
 
         // Upstream `s_get_secret` empty-partition confirmation (the CLI runs
         // it per command; the broker runs it once per unlock — the epoch
-        // analog). Hello unlocks skip it: UV already confirmed the human.
-        if mode == 0 && !decryptable {
+        // analog). Mode 0 re-prompts natively; mode 2 consumes the caller's
+        // `confirm` buffer: absent on an empty partition is
+        // [`WireStatus::ConfirmationRequired`] (the UI shows its confirm box
+        // and resends), and a present retype MUST derive the SAME session
+        // key ([`WireStatus::PassphraseMismatch`] otherwise). Hello unlocks
+        // skip it: UV already confirmed the human.
+        if mode == 2 {
+            if confirm.is_empty() {
+                if !decryptable {
+                    return Err((WireStatus::ConfirmationRequired, 0, false));
+                }
+            } else {
+                // `Session::unlock` erases `confirm` on every return path.
+                let check = Session::unlock(&header, confirm)
+                    .map_err(|e| (WireStatus::from_error(&e), 0, false))?;
+                memzero(confirm);
+                let same = sessions_same_key(&session, &check)
+                    .map_err(|e| (WireStatus::from_error(&e), 0, false))?;
+                if !same {
+                    return Err((WireStatus::PassphraseMismatch, 0, false));
+                }
+            }
+        } else if mode == 0 && !decryptable {
             let mut again = self.prompt(PROMPT_CONFIRM, deadline, request_id, true)?;
             if again.is_empty() {
                 return Err((WireStatus::Cancelled, 0, false));
@@ -742,6 +803,34 @@ impl Broker {
         w.u32(value.len() as u32);
         w.u32(if code.is_some() { code_remaining(now) } else { 0 });
         w.blob(name);
+        Ok(w.into_bytes())
+    }
+
+    /// `GetUrl`: the deliberate value-to-UI exception (favicon fetch; the
+    /// user-accepted weakening in [`protocol`]'s security policy). Only a
+    /// name whose final `/`-separated component is exactly `url` may be
+    /// fetched ([`protocol::is_url_leaf_name`]); a rule violation answers
+    /// [`WireStatus::InvalidArgument`], an absent record
+    /// [`WireStatus::NotFound`]. The response body is `blob(value)`: the raw
+    /// stored bytes, so the UI can fetch and cache the icon itself.
+    fn op_get_url(&mut self, name: &[u8]) -> Result<Vec<u8>, OpError> {
+        if !protocol::is_url_leaf_name(name) {
+            return Err((WireStatus::InvalidArgument, 0, false));
+        }
+        let unlocked = self
+            .unlocked
+            .as_mut()
+            .ok_or((WireStatus::WrongState, 0, false))?;
+        let value = match unlocked
+            .store
+            .find(&unlocked.session, name, false)
+            .map_err(core_err)?
+        {
+            ScanOutcome::Found { value, .. } => value,
+            ScanOutcome::NotFound { .. } => return Err((WireStatus::NotFound, 0, false)),
+        };
+        let mut w = BodyWriter::new(WireStatus::Ok, 0);
+        w.blob(value.as_slice());
         Ok(w.into_bytes())
     }
 
@@ -985,11 +1074,11 @@ impl Broker {
             .find_meta(&unlocked.session, name, true)
             .map_err(|e| (map_exists(&e), 0, false))?
         {
-            ScanMeta::Found { .. } => return Err((WireStatus::AlreadyExists, 0, false)),
+            ScanMeta::Found { .. } => Err((WireStatus::AlreadyExists, 0, false)),
             ScanMeta::NotFound { tombstone, .. } => {
                 // The writer mutex stays held across the prompt (the CLI
                 // holds it the same way), so the tombstone cannot move.
-                let raw = prompt_line(
+                let mut raw = prompt_line(
                     self.console.as_ref().expect("ensured"),
                     &self.signals,
                     PROMPT_SECRET,
@@ -997,11 +1086,11 @@ impl Broker {
                     request_id,
                     false,
                 )?;
+                normalize_totp_seed(name, &mut raw);
                 if raw.is_empty() {
                     // Upstream `s_do`: empty input with nothing to keep.
                     return write_body(0, 0, commit_state_aux(CommitState::NotCommitted), 0);
                 }
-                let mut raw = raw;
                 let outcome = guard.append_or_reuse(tombstone, &unlocked.session, name, &raw);
                 let (warn_bits, aux) = commit_result(outcome)?;
                 memzero(&mut raw);
@@ -1064,7 +1153,7 @@ impl Broker {
         let mut no_write = false;
         match mode {
             0 => {
-                let raw = prompt_line(
+                let mut raw = prompt_line(
                     self.console.as_ref().expect("ensured"),
                     &self.signals,
                     PROMPT_SECRET,
@@ -1072,6 +1161,7 @@ impl Broker {
                     request_id,
                     false,
                 )?;
+                normalize_totp_seed(target, &mut raw);
                 if raw.is_empty() {
                     match (renaming, old_value) {
                         // `update KEY NEWKEY` + empty input: rename, keep
@@ -1209,6 +1299,25 @@ impl Broker {
 }
 
 // ---- free helpers ---------------------------------------------------------
+
+/// Zeroizing owner for wire-carried secret buffers (the mode-2
+/// passphrase/confirm): [`memzero`] on EVERY drop path — success, error,
+/// unwind — so the broker's heap copy never outlives request handling (the
+/// accepted UI-side weakening is documented in [`protocol`]'s security
+/// policy).
+struct WipeVec(Vec<u8>);
+
+impl WipeVec {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+impl Drop for WipeVec {
+    fn drop(&mut self) {
+        memzero(&mut self.0);
+    }
+}
 
 /// One broker-native masked prompt (free function so write ops can prompt
 /// while the writer guard borrows `self.unlocked`). `passphrase = true`

@@ -310,8 +310,7 @@ fn e3_external_replacement_conflicts_without_overwriting() {
 
     let failure = store
         .write_slot(slot, &session, b"keep", b"new value\n")
-        .err()
-        .expect("replacement must conflict");
+        .expect_err("replacement must conflict");
     assert!(
         matches!(failure.error, Error::Conflict),
         "must be Conflict: {:?}",
@@ -330,7 +329,7 @@ fn e3_external_replacement_conflicts_without_overwriting() {
     // The writer is invalidated: every further mutation conflicts too.
     let again = store.write_slot(slot, &session, b"keep", b"new value\n");
     assert!(matches!(
-        again.err().expect("invalidated").error,
+        again.expect_err("invalidated").error,
         Error::Conflict
     ));
 
@@ -370,8 +369,7 @@ fn e3_rename_swap_conflicts() {
 
     let failure = store
         .write_slot(slot, &session, b"keep", b"new value\n")
-        .err()
-        .expect("swap must conflict");
+        .expect_err("swap must conflict");
     assert!(matches!(failure.error, Error::Conflict));
     assert_eq!(failure.status() as u32, STATUS_CONFLICT);
     assert_eq!(failure.state, CommitState::NotCommitted);
@@ -402,8 +400,7 @@ fn e3_in_place_header_rewrite_conflicts() {
 
     let failure = store
         .write_slot(slot, &session, b"keep", b"new value\n")
-        .err()
-        .expect("header rewrite must conflict");
+        .expect_err("header rewrite must conflict");
     assert!(matches!(failure.error, Error::Conflict));
     assert_eq!(failure.status() as u32, STATUS_CONFLICT);
     assert_eq!(failure.state, CommitState::NotCommitted);
@@ -530,8 +527,8 @@ fn wide_name(name: &str) -> Vec<u16> {
     name.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Checks explicit ACEs on the kernel object, not the implicit READ_CONTROL
-/// and WRITE_DAC rights Windows gives the object's owner.
+/// Checks explicit ACEs on the kernel object, not the implicit WRITE_DAC
+/// right Windows gives the object's owner.
 fn assert_exact_user_system_dacl(name: &str) {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
@@ -605,7 +602,7 @@ fn assert_exact_user_system_dacl(name: &str) {
                 unsafe { ((*ace).Mask, std::ptr::addr_of_mut!((*ace).SidStart).cast()) };
             assert_eq!(
                 mask,
-                SYNCHRONIZE | MUTEX_MODIFY_STATE,
+                SYNCHRONIZE | MUTEX_MODIFY_STATE | READ_CONTROL,
                 "{name}: unexpected ACE mask"
             );
             let len = unsafe { GetLengthSid(sid) } as usize;

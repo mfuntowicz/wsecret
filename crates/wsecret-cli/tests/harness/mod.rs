@@ -218,13 +218,7 @@ pub fn blocks(path: &Path) -> Vec<[u8; 512]> {
         "store length must be block-aligned: {}",
         raw.len()
     );
-    raw.chunks_exact(512)
-        .map(|c| {
-            let mut b = [0u8; 512];
-            b.copy_from_slice(c);
-            b
-        })
-        .collect()
+    raw.as_chunks::<512>().0.to_vec()
 }
 
 /// Byte offset of the first record with this exact name (P_B passphrases
@@ -576,7 +570,7 @@ pub fn open_console_device(name: &str) -> HANDLE {
         .chain(std::iter::once(0))
         .collect();
     // SAFETY: `w` is a NUL-terminated device name; the result is checked.
-    let h = unsafe {
+    unsafe {
         CreateFileW(
             w.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
@@ -586,8 +580,7 @@ pub fn open_console_device(name: &str) -> HANDLE {
             FILE_ATTRIBUTE_NORMAL,
             std::ptr::null_mut(),
         )
-    };
-    h
+    }
 }
 
 /// The run's console rows after a [`ConsoleSession::reset`] fill: the

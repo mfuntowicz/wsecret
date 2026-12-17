@@ -134,10 +134,10 @@ winapp pack src/WSecret/WSecret.csproj -c Release --arch arm64 `
   -p "WSecretBrokerExe=$PWD/target/aarch64-pc-windows-msvc/release/wsecret-broker.exe"
 ```
 
-The development-signed **0.2.1.1** packages pass `signtool verify /pa`. The installed x64
-package (`com.wsecret.QuickAccess_j9amz7x94kate`) passed the search-palette scenarios in
+The development-signed **0.2.1.2** x64 package passes `signtool verify /pa` and was
+installed for the lock-screen/grouped-list smoke test. ARM64 was not rebuilt for that UI
+change. The earlier 0.2.1.1 search-palette evidence remains in
 [the release evidence](../evidence/quick-access-20261120.md#logo-and-copy-stability-release-0211).
-ARM64 was cross-built and signature-checked, not executed.
 
 ## 5. Install and run
 

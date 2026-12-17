@@ -194,7 +194,7 @@ impl UiState {
 }
 
 thread_local! {
-    static UI: RefCell<UiState> = RefCell::new(UiState::new());
+    static UI: RefCell<UiState> = const { RefCell::new(UiState::new()) };
 }
 
 /// One exclusively borrowed result pipe per request, including its abort
@@ -1031,54 +1031,62 @@ fn build_prompt_window(module: HINSTANCE) -> io::Result<HWND> {
         let label = create_child(
             module,
             hwnd,
-            w!("STATIC"),
-            w!(""),
-            ID_LABEL,
-            WS_CHILD | SS_LEFT,
-            0,
-            14,
-            12,
-            428,
-            42,
+            &ChildSpec {
+                class: w!("STATIC"),
+                text: w!(""),
+                id: ID_LABEL,
+                style: WS_CHILD | SS_LEFT,
+                ex_style: 0,
+                x: 14,
+                y: 12,
+                width: 428,
+                height: 42,
+            },
         )?;
         let edit = create_child(
             module,
             hwnd,
-            w!("EDIT"),
-            w!(""),
-            ID_EDIT,
-            WS_CHILD | WS_TABSTOP | (ES_PASSWORD as u32),
-            WS_EX_CLIENTEDGE,
-            14,
-            62,
-            428,
-            24,
+            &ChildSpec {
+                class: w!("EDIT"),
+                text: w!(""),
+                id: ID_EDIT,
+                style: WS_CHILD | WS_TABSTOP | (ES_PASSWORD as u32),
+                ex_style: WS_EX_CLIENTEDGE,
+                x: 14,
+                y: 62,
+                width: 428,
+                height: 24,
+            },
         )?;
         let ok = create_child(
             module,
             hwnd,
-            w!("BUTTON"),
-            w!("&OK"),
-            IDOK as u32,
-            WS_CHILD | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
-            0,
-            250,
-            98,
-            92,
-            26,
+            &ChildSpec {
+                class: w!("BUTTON"),
+                text: w!("&OK"),
+                id: IDOK as u32,
+                style: WS_CHILD | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
+                ex_style: 0,
+                x: 250,
+                y: 98,
+                width: 92,
+                height: 26,
+            },
         )?;
         let cancel = create_child(
             module,
             hwnd,
-            w!("BUTTON"),
-            w!("&Cancel"),
-            IDCANCEL as u32,
-            WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
-            0,
-            350,
-            98,
-            92,
-            26,
+            &ChildSpec {
+                class: w!("BUTTON"),
+                text: w!("&Cancel"),
+                id: IDCANCEL as u32,
+                style: WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
+                ex_style: 0,
+                x: 350,
+                y: 98,
+                width: 92,
+                height: 26,
+            },
         )?;
         // SAFETY: stock object request; `WM_SETFONT` goes to our children.
         let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
@@ -1107,10 +1115,8 @@ fn build_prompt_window(module: HINSTANCE) -> io::Result<HWND> {
     }
 }
 
-/// Creates one child control of the prompt window.
-fn create_child(
-    module: HINSTANCE,
-    parent: HWND,
+/// Static description of one prompt child control.
+struct ChildSpec {
     class: *const u16,
     text: *const u16,
     id: u32,
@@ -1120,21 +1126,24 @@ fn create_child(
     y: i32,
     width: i32,
     height: i32,
-) -> io::Result<HWND> {
+}
+
+/// Creates one child control of the prompt window.
+fn create_child(module: HINSTANCE, parent: HWND, spec: &ChildSpec) -> io::Result<HWND> {
     // SAFETY: wide-literal class/text; `parent` is our own window and the
     // child id travels in `hMenu` as for dialog controls.
     let hwnd = unsafe {
         CreateWindowExW(
-            ex_style,
-            class,
-            text,
-            style | WS_VISIBLE,
-            x,
-            y,
-            width,
-            height,
+            spec.ex_style,
+            spec.class,
+            spec.text,
+            spec.style | WS_VISIBLE,
+            spec.x,
+            spec.y,
+            spec.width,
+            spec.height,
             parent,
-            id as HMENU,
+            spec.id as HMENU,
             module,
             ptr::null(),
         )

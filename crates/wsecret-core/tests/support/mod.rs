@@ -262,9 +262,15 @@ pub fn hex(bytes: &[u8]) -> String {
 /// writer still holds a handle — this guard models that surviving writer.
 pub struct MutexKeepAlive(windows_sys::Win32::Foundation::HANDLE);
 
-/// Keeps the store's writer-mutex kernel object alive across a kill.
-pub fn keep_mutex_alive(store: &Path) -> MutexKeepAlive {
+/// Opens the store's production-created writer mutex so its kernel object
+/// survives a kill. The caller must ensure another process currently holds
+/// the mutex (for example a `hold` probe); opening it does not create a
+/// default-DACL object that the writer would correctly reject.
+pub fn open_mutex_alive(store: &Path) -> MutexKeepAlive {
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+
     let file = std::fs::File::open(store).expect("open store for canonical path");
     let canonical = wsecret_core::windows::file::final_path(&file).expect("canonical final path");
     let name = wsecret_core::windows::security::writer_mutex_name(&canonical);
@@ -272,11 +278,9 @@ pub fn keep_mutex_alive(store: &Path) -> MutexKeepAlive {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: null security attributes + a valid name; the handle is checked.
-    let handle = unsafe {
-        windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide.as_ptr())
-    };
-    assert!(!handle.is_null(), "CreateMutexW for the keep-alive failed");
+    // SAFETY: valid NUL-terminated name; the handle is checked.
+    let handle = unsafe { OpenMutexW(READ_CONTROL, 0, wide.as_ptr()) };
+    assert!(!handle.is_null(), "OpenMutexW for the keep-alive failed");
     MutexKeepAlive(handle)
 }
 

@@ -1187,10 +1187,10 @@ fn run_parent(filter: Option<&str>) -> Result<(), String> {
     let mut ran = 0usize;
     let mut failures: Vec<String> = Vec::new();
     for (name, _) in CASES {
-        if let Some(filter) = filter {
-            if !name.contains(filter) {
-                continue;
-            }
+        if let Some(filter) = filter
+            && !name.contains(filter)
+        {
+            continue;
         }
         ran += 1;
         match run_role(name) {

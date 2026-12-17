@@ -44,7 +44,6 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
             <!-- Application mark + lowercase wordmark. -->
@@ -55,7 +54,7 @@
             <!-- Drag region (interactive controls stay outside it). -->
             <Grid x:Name="DragRegion" Grid.Column="2" Background="Transparent" />
 
-            <!-- Subdued settings / overflow (hide-to-tray is the window close / Escape). -->
+            <!-- Subdued settings (hide-to-tray is the window close / Escape). -->
             <Button Grid.Column="3" x:Name="SettingsButton" Style="{StaticResource SubduedButtonStyle}"
                     AutomationProperties.Name="Settings">
                 <FontIcon Glyph="&#xE713;" FontSize="14" />
@@ -98,23 +97,9 @@
                 </Button.Flyout>
             </Button>
 
-            <Button Grid.Column="4" Style="{StaticResource SubduedButtonStyle}"
-                    AutomationProperties.Name="More actions">
-                <FontIcon Glyph="&#xE712;" FontSize="14" />
-                <Button.Flyout>
-                    <MenuFlyout>
-                        <MenuFlyoutItem Text="Open item details" IsEnabled="{x:Bind VM.IsUnlocked, Mode=OneWay}" Click="OpenItem_Click" />
-                        <MenuFlyoutItem Text="Codes" IsEnabled="{x:Bind VM.IsUnlocked, Mode=OneWay}" Click="ShowCodes_Click" />
-                        <MenuFlyoutItem Text="Editor" IsEnabled="{x:Bind VM.IsUnlocked, Mode=OneWay}" Click="ShowEditor_Click" />
-                        <MenuFlyoutSeparator />
-                        <MenuFlyoutItem Text="{x:Bind VM.LockButtonLabel, Mode=OneWay}" Click="LockUnlock_Click" />
-                    </MenuFlyout>
-                </Button.Flyout>
-            </Button>
-
             <!-- Caption-control reservation: width tracks AppWindow.TitleBar.RightInset
                  (default 138 DIP = 3 x 46). Never interactive, never interactive content. -->
-            <Grid Grid.Column="5" x:Name="CaptionInset" Width="138" IsHitTestVisible="False" />
+            <Grid Grid.Column="4" x:Name="CaptionInset" Width="138" IsHitTestVisible="False" />
         </Grid>
 
         <!-- ============ Status banner ============ -->
@@ -160,24 +145,25 @@
                 </Grid>
 
                 <Grid Grid.Row="1">
-                    <ListView x:Name="ResultsList"
-                              ItemsSource="{x:Bind VM.Results, Mode=OneWay}"
+                    <ListView x:Name="GroupsList"
+                              ItemsSource="{x:Bind VM.Groups, Mode=OneWay}"
                               SelectionMode="Single"
-                              SelectionChanged="ResultsList_SelectionChanged"
+                              SelectionChanged="GroupsList_SelectionChanged"
                               IsItemClickEnabled="False"
                               IsDoubleTapEnabled="True"
                               DoubleTapped="Result_DoubleTapped"
-                              AutomationProperties.Name="Search results">
+                              AutomationProperties.Name="Secret groups">
                         <ListView.ItemContainerStyle>
                             <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                             </Style>
                         </ListView.ItemContainerStyle>
                         <ListView.ItemTemplate>
-                            <DataTemplate x:DataType="vm:EntryItem">
-                                <!-- Full lossy path lives on DisplayName: exposed via tooltip
+                            <DataTemplate x:DataType="vm:SecretGroup">
+                                <!-- Full group path lives on DisplayName: exposed via tooltip
                                      and the row's accessible name; the visible breadcrumb is
-                                     trimmed. -->
+                                     the vault. The logo overlays the fallback glyph: while Logo
+                                     is null the Image draws nothing and the PathIcon shows. -->
                                 <Grid Padding="8,8" MinHeight="60" ColumnSpacing="22"
                                       ToolTipService.ToolTip="{x:Bind DisplayName}"
                                       AutomationProperties.Name="{x:Bind DisplayName}">
@@ -185,13 +171,19 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <Viewbox Width="30" Height="30" VerticalAlignment="Center">
-                                        <PathIcon Data="{x:Bind CreateIcon()}" Style="{x:Bind IconStyle}" />
-                                    </Viewbox>
+                                    <Grid Width="30" Height="30" VerticalAlignment="Center">
+                                        <Viewbox>
+                                            <PathIcon Data="{x:Bind CreateFallbackIcon()}" Style="{x:Bind FallbackIconStyle}" />
+                                        </Viewbox>
+                                        <Image Source="{x:Bind Logo, Mode=OneWay}" Stretch="Uniform" />
+                                    </Grid>
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                         <TextBlock Text="{x:Bind Title}" FontSize="16" FontWeight="SemiBold"
                                                    TextTrimming="CharacterEllipsis" />
                                         <TextBlock Text="{x:Bind Breadcrumb}" FontSize="14"
+                                                   Foreground="{ThemeResource SubtleTextBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{x:Bind EntryCountText}" FontSize="12"
                                                    Foreground="{ThemeResource SubtleTextBrush}"
                                                    TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
@@ -242,26 +234,84 @@
                     <SelectorBarItem x:Name="EditorTab" Text="Editor" />
                 </SelectorBar>
 
-                <!-- Details (vertical scrolling keeps every action reachable at 500x370). -->
+                <!-- Details: the group header stays fixed; only the field list scrolls. -->
                 <Border x:Name="DetailsPanel" Grid.Row="2" Style="{StaticResource CardBorderStyle}">
-                    <ScrollViewer VerticalScrollBarVisibility="Auto">
-                        <StackPanel Spacing="12">
-                            <TextBlock Text="{x:Bind VM.SelectedDisplayName, Mode=OneWay}" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap" />
-                            <TextBlock Text="{x:Bind VM.SelectedMetaText, Mode=OneWay}" Foreground="{ThemeResource SubtleTextBrush}" TextWrapping="Wrap" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Content="Copy" Command="{x:Bind VM.CopyCommand}" AutomationProperties.Name="Copy the secret to the secure clipboard" />
-                                <!-- Secondary copy-code entry: same linked-code UX as the
-                                     footer (multi-target chooser, no VM.CopyCodeCommand). -->
-                                <Button x:Name="CopyCodeButton" Content="Copy code" Click="CodeAction_Click"
-                                        AutomationProperties.Name="Copy the current code to the secure clipboard" />
-                                <Button Content="Edit" Command="{x:Bind VM.EditCommand}" />
-                                <Button Content="Renew" Command="{x:Bind VM.RenewCommand}" />
-                                <Button Content="Tombstone" Command="{x:Bind VM.TombstoneCommand}" />
-                            </StackPanel>
-                            <TextBlock Text="Values and codes are never shown here; the broker copies them directly to the clipboard with an expiry."
-                                       Foreground="{ThemeResource SubtleTextBrush}" TextWrapping="Wrap" />
+                    <Grid RowSpacing="8">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <StackPanel Grid.Row="0" Spacing="4">
+                            <TextBlock Text="{x:Bind VM.SelectedGroupTitle, Mode=OneWay}" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap" />
+                            <TextBlock Text="{x:Bind VM.SelectedGroupMeta, Mode=OneWay}" Foreground="{ThemeResource SubtleTextBrush}" TextWrapping="Wrap" />
                         </StackPanel>
-                    </ScrollViewer>
+                            <!-- One row per field of the selected group; values/codes stay in
+                                 the broker — Copy targets pass the row item via Tag. -->
+                            <ListView Grid.Row="1" x:Name="GroupFieldsList"
+                                      ItemsSource="{x:Bind VM.SelectedGroupEntries, Mode=OneWay}"
+                                      SelectionMode="Single"
+                                      SelectionChanged="GroupFieldsList_SelectionChanged"
+                                      IsItemClickEnabled="False"
+                                      AutomationProperties.Name="Group fields">
+                                <ListView.ItemContainerStyle>
+                                    <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    </Style>
+                                </ListView.ItemContainerStyle>
+                                <ListView.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:EntryItem">
+                                        <Grid Padding="4,8" ColumnSpacing="12"
+                                              ToolTipService.ToolTip="{x:Bind DisplayName}"
+                                              AutomationProperties.Name="{x:Bind DisplayName}">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{x:Bind FieldKindLabel}" FontSize="12"
+                                                       MinWidth="64" VerticalAlignment="Center"
+                                                       Foreground="{ThemeResource SubtleTextBrush}"
+                                                       TextTrimming="CharacterEllipsis" />
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                                <TextBlock Text="{x:Bind FieldLabel}" FontWeight="SemiBold"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{x:Bind DisplayName}" FontSize="12"
+                                                           Foreground="{ThemeResource SubtleTextBrush}"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6"
+                                                        VerticalAlignment="Center">
+                                                <Button Content="Copy" Click="CopyField_Click" Tag="{x:Bind}"
+                                                        AutomationProperties.Name="Copy this field to the secure clipboard" />
+                                                <!-- x:Load requires x:Name; the buttons are created
+                                                     only for code / URL fields. -->
+                                                <Button x:Name="FieldCodeButton" Content="Code"
+                                                        Click="CopyFieldCode_Click" x:Load="{x:Bind IsCode}"
+                                                        AutomationProperties.Name="Copy the code to the secure clipboard" />
+                                                <Button x:Name="FieldUrlButton" Content="Open URL"
+                                                        Click="OpenUrl_Click" x:Load="{x:Bind IsUrl}"
+                                                        AutomationProperties.Name="Open this URL in the browser" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                            <StackPanel Grid.Row="2" Spacing="8">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button Content="Copy" Command="{x:Bind VM.CopyCommand}" AutomationProperties.Name="Copy the secret to the secure clipboard" />
+                                    <!-- Secondary copy-code entry: same linked-code UX as the
+                                         footer (multi-target chooser, no VM.CopyCodeCommand). -->
+                                    <Button x:Name="CopyCodeButton" Content="Copy code" Click="CodeAction_Click"
+                                            AutomationProperties.Name="Copy the current code to the secure clipboard" />
+                                    <Button Content="Edit" Command="{x:Bind VM.EditCommand}" />
+                                    <Button Content="Renew" Command="{x:Bind VM.RenewCommand}" />
+                                    <Button Content="Tombstone" Command="{x:Bind VM.TombstoneCommand}" />
+                                </StackPanel>
+                                <TextBlock Text="Values and codes are never shown here; the broker copies them directly to the clipboard with an expiry."
+                                           Foreground="{ThemeResource SubtleTextBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                    </Grid>
                 </Border>
 
                 <!-- Codes -->
@@ -319,18 +369,32 @@
 
             <!-- ============ Locked hero ============ -->
             <!-- Sibling of the pane container: it must stay visible while the
-                 panes are gated by VM.IsUnlocked. -->
+                 panes are gated by VM.IsUnlocked. Passphrase entry happens here
+                 (approved change): the passphrase transiently exists in UI
+                 process memory and crosses IPC to the broker on unlock; values,
+                 seeds and codes still never enter the UI. -->
             <Grid x:Name="LockedHero" Margin="16,8,16,0" Visibility="Visible">
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12" MaxWidth="420">
+                <StackPanel HorizontalAlignment="Stretch" VerticalAlignment="Center" Spacing="12" MaxWidth="420">
                     <Image Source="ms-appx:///Assets/AppIcon.png" Width="64" Height="64" HorizontalAlignment="Center" />
-                    <TextBlock Text="Vault locked" Style="{StaticResource TitleTextBlockStyle}" HorizontalAlignment="Center" />
-                    <TextBlock Text="Unlock to search, copy and manage secrets. Passphrases are entered in the broker's secure prompt — never in this window."
-                               TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource SubtleTextBrush}" />
-                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
-                        <Button Content="Unlock" Style="{StaticResource AccentButtonStyle}" Command="{x:Bind VM.UnlockCommand}" />
-                        <Button Content="Unlock with Hello" Command="{x:Bind VM.UnlockWithHelloCommand}" />
-                        <Button Content="Retry broker" Command="{x:Bind VM.RetryBrokerCommand}" />
-                    </StackPanel>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <PasswordBox x:Name="PassphraseBox"
+                                     PlaceholderText="Passphrase"
+                                     KeyDown="PassphraseBox_KeyDown"
+                                     HorizontalAlignment="Stretch" />
+                        <Button Grid.Column="1" x:Name="HelloButton" Content="Windows Hello"
+                                Command="{x:Bind VM.UnlockWithHelloCommand}" />
+                    </Grid>
+                    <PasswordBox x:Name="ConfirmPassphraseBox"
+                                 PlaceholderText="Confirm passphrase"
+                                 KeyDown="ConfirmPassphraseBox_KeyDown"
+                                 Visibility="Collapsed" />
+                    <TextBlock x:Name="LockedStatusText" Text="{x:Bind VM.StatusText, Mode=OneWay}"
+                               TextWrapping="Wrap" TextAlignment="Center"
+                               Foreground="{ThemeResource SubtleTextBrush}" />
                 </StackPanel>
             </Grid>
         </Grid>
@@ -374,7 +438,7 @@
                                    TextTrimming="CharacterEllipsis" />
                     </StackPanel>
                 </Button>
-                <Button Grid.Column="2" x:Name="OpenAction" Click="OpenItem_Click" Style="{StaticResource SubduedButtonStyle}"
+                <Button Grid.Column="2" x:Name="OpenAction" Click="OpenGroup_Click" Style="{StaticResource SubduedButtonStyle}"
                         AutomationProperties.Name="Open details for the selected item">
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Border Style="{StaticResource ShortcutKeyStyle}">
