@@ -8,13 +8,20 @@
 
     <!-- ExtendsContentIntoTitleBar is set in the constructor: the XBF generator has no
          schema for it on Window and fails WMC0612 (0x09C4 Property Not Found) if set here.
-         Window sizing lives in the constructor as well (580x400 DIP initial, 500x370 DIP
-         minimum enforced on AppWindow resize) for the same reason. -->
-    <Window.SystemBackdrop>
-        <MicaBackdrop />
-    </Window.SystemBackdrop>
+         The window controller sizes the shell to fit the monitor work area. -->
 
     <Grid x:Name="RootGrid" Background="{ThemeResource PaletteSurfaceBrush}">
+        <!-- Override the WinUI control templates at window scope, ahead of the
+             framework's own theme dictionaries. -->
+        <Grid.Resources>
+            <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="{ThemeResource InputSurfaceColor}" />
+            <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="{ThemeResource SelectedRowColor}" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorBrush" Color="{ThemeResource SelectionMarkerColor}" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPointerOverBrush" Color="{ThemeResource SelectionMarkerColor}" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPressedBrush" Color="{ThemeResource SelectionMarkerColor}" />
+            <SolidColorBrush x:Key="AccentLineBrush" Color="{ThemeResource AccentLineColor}" />
+            <StaticResource x:Key="SelectorBarItemPillFill" ResourceKey="AccentLineBrush" />
+        </Grid.Resources>
 
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -56,36 +63,71 @@
 
             <!-- Subdued settings (hide-to-tray is the window close / Escape). -->
             <Button Grid.Column="3" x:Name="SettingsButton" Style="{StaticResource SubduedButtonStyle}"
-                    AutomationProperties.Name="Settings">
-                <FontIcon Glyph="&#xE713;" FontSize="14" />
+                    AutomationProperties.Name="Settings"
+                    ToolTipService.ToolTip="Settings and global shortcut">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                    <Border Style="{StaticResource ShortcutKeyStyle}" VerticalAlignment="Center">
+                        <TextBlock Text="{x:Bind VM.HotkeyDisplayText, Mode=OneWay}" FontSize="12"
+                                   Foreground="{ThemeResource SubtleTextBrush}" />
+                    </Border>
+                    <FontIcon Glyph="&#xE713;" FontSize="15" VerticalAlignment="Center" />
+                </StackPanel>
                 <Button.Flyout>
                     <Flyout>
                         <StackPanel Width="340" Spacing="12">
 
-                            <TextBlock Text="Global hotkey" Style="{StaticResource SubtitleTextBlockStyle}" />
-                            <StackPanel Orientation="Horizontal" Spacing="12">
-                                <CheckBox x:Name="HotkeyCtrl" Content="Ctrl" />
-                                <CheckBox x:Name="HotkeyAlt" Content="Alt" />
-                                <CheckBox x:Name="HotkeyShift" Content="Shift" />
-                                <CheckBox x:Name="HotkeyWin" Content="Win" />
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="Windows Hello" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <TextBlock Text="{x:Bind VM.HelloStateText, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource SubtleTextBrush}" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button Content="Enroll Hello" Command="{x:Bind VM.EnrollHelloCommand}" />
+                                    <Button Content="Forget Hello" Command="{x:Bind VM.ForgetHelloCommand}" />
+                                    <Button Content="Refresh status" Command="{x:Bind VM.RefreshStatusCommand}" />
+                                </StackPanel>
+                                <Grid ColumnSpacing="8" Visibility="{x:Bind VM.HelloBusy, Mode=OneWay}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <ProgressRing Grid.Column="0" IsActive="{x:Bind VM.HelloBusy, Mode=OneWay}"
+                                                  Width="16" Height="16" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{x:Bind VM.HelloProgressText, Mode=OneWay}"
+                                               TextWrapping="Wrap" Foreground="{ThemeResource SubtleTextBrush}"
+                                               VerticalAlignment="Center" />
+                                </Grid>
+                                <TextBlock Text="{x:Bind VM.HelloResultText, Mode=OneWay}" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource StateBusyBrush}"
+                                           Visibility="{x:Bind VM.HasHelloResultText, Mode=OneWay}"
+                                           AutomationProperties.LiveSetting="Polite" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="Global shortcut" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <TextBlock Text="Requires Windows Hello every time, even when WSecret is unlocked."
+                                           TextWrapping="Wrap" Foreground="{ThemeResource SubtleTextBrush}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="20">
+                                <CheckBox x:Name="HotkeyCtrl" Content="Ctrl" MinWidth="0" />
+                                <CheckBox x:Name="HotkeyAlt" Content="Alt" MinWidth="0" />
+                                <CheckBox x:Name="HotkeyShift" Content="Shift" MinWidth="0" />
+                                <CheckBox x:Name="HotkeyWin" Content="Win" MinWidth="0" />
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <ComboBox x:Name="HotkeyKeyBox" MinWidth="90" AutomationProperties.Name="Hotkey key" />
-                                <Button Content="Apply hotkey" Click="ApplyHotkey_Click" />
+                                <Button x:Name="ApplyHotkeyButton" Content="Apply shortcut" Click="ApplyHotkey_Click" />
                             </StackPanel>
                             <TextBlock x:Name="HotkeyErrorText" Text="{x:Bind VM.HotkeyErrorText, Mode=OneWay}"
+                                       Visibility="{x:Bind VM.HasHotkeyError, Mode=OneWay}"
                                        Foreground="{ThemeResource StateBusyBrush}" TextWrapping="Wrap" />
 
                             <TextBlock Text="Startup" Style="{StaticResource SubtitleTextBlockStyle}" />
                             <ToggleSwitch x:Name="LaunchAtSignInSwitch" Header="Launch at sign-in" Toggled="LaunchAtSignIn_Toggled" />
                             <ToggleSwitch x:Name="ClearClipboardSwitch" Header="Clear broker clipboard on lock" IsOn="True" Toggled="ClearClipboard_Toggled" />
 
-                            <TextBlock Text="Windows Hello" Style="{StaticResource SubtitleTextBlockStyle}" />
-                            <TextBlock Text="{x:Bind VM.HelloStateText, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource SubtleTextBrush}" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Content="Enroll Hello" Command="{x:Bind VM.EnrollHelloCommand}" />
-                                <Button Content="Forget Hello" Command="{x:Bind VM.ForgetHelloCommand}" />
-                            </StackPanel>
+                            <TextBlock Text="Privacy" Style="{StaticResource SubtitleTextBlockStyle}" />
+                            <ToggleSwitch x:Name="FaviconSwitch" Header="Retrieve website favicons" IsOn="True" Toggled="Favicon_Toggled" />
+                            <TextBlock Text="When off, only path-based brand icons and the default icon are used."
+                                       TextWrapping="Wrap" Foreground="{ThemeResource SubtleTextBrush}" />
 
                             <TextBlock Text="Store" Style="{StaticResource SubtitleTextBlockStyle}" />
                             <TextBlock x:Name="StorePathText" TextWrapping="Wrap" Foreground="{ThemeResource SubtleTextBrush}" />
@@ -118,8 +160,8 @@
         <Grid Grid.Row="2">
             <Grid Visibility="{x:Bind VM.IsUnlocked, Mode=OneWay}">
 
-            <!-- Search: full-width leading-icon field + generous icon/title/breadcrumb rows. -->
-            <Grid x:Name="SearchPane" Margin="8,6,8,4" RowSpacing="16">
+            <!-- Search: full-width field and compact group rows. -->
+            <Grid x:Name="SearchPane" Margin="8,6,8,4" RowSpacing="8">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -156,37 +198,46 @@
                         <ListView.ItemContainerStyle>
                             <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="Margin" Value="0,2" />
                             </Style>
                         </ListView.ItemContainerStyle>
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="vm:SecretGroup">
-                                <!-- Full group path lives on DisplayName: exposed via tooltip
-                                     and the row's accessible name; the visible breadcrumb is
-                                     the vault. The logo overlays the fallback glyph: while Logo
-                                     is null the Image draws nothing and the PathIcon shows. -->
-                                <Grid Padding="8,8" MinHeight="60" ColumnSpacing="22"
+                                <!-- Cap the parent column so long vault names leave room for
+                                     the title. The full path remains available on hover. -->
+                                <Grid Padding="8,5,12,5" ColumnSpacing="14"
                                       ToolTipService.ToolTip="{x:Bind DisplayName}"
                                       AutomationProperties.Name="{x:Bind DisplayName}">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <Grid Width="30" Height="30" VerticalAlignment="Center">
-                                        <Viewbox>
+                                        <Viewbox Visibility="{x:Bind ShowFallbackIcon, Mode=OneWay}">
                                             <PathIcon Data="{x:Bind CreateFallbackIcon()}" Style="{x:Bind FallbackIconStyle}" />
                                         </Viewbox>
-                                        <Image Source="{x:Bind Logo, Mode=OneWay}" Stretch="Uniform" />
+                                        <FontIcon Glyph="{x:Bind BrandIconGlyph, Mode=OneWay}"
+                                                  FontFamily="{StaticResource BrandIconFontFamily}"
+                                                  FontSize="21"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center"
+                                                  Visibility="{x:Bind HasBrandIcon, Mode=OneWay}" />
+                                        <Border Background="{ThemeResource FaviconBackgroundBrush}" CornerRadius="7" Padding="3"
+                                                Visibility="{x:Bind HasLogo, Mode=OneWay}">
+                                            <Image Source="{x:Bind Logo, Mode=OneWay}" Stretch="Uniform" />
+                                        </Border>
                                     </Grid>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="{x:Bind Title}" FontSize="16" FontWeight="SemiBold"
                                                    TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Text="{x:Bind Breadcrumb}" FontSize="14"
-                                                   Foreground="{ThemeResource SubtleTextBrush}"
-                                                   TextTrimming="CharacterEllipsis" />
                                         <TextBlock Text="{x:Bind EntryCountText}" FontSize="12"
-                                                   Foreground="{ThemeResource SubtleTextBrush}"
-                                                   TextTrimming="CharacterEllipsis" />
+                                                   Foreground="{ThemeResource SubtleTextBrush}" />
                                     </StackPanel>
+                                    <TextBlock Grid.Column="2" Text="{x:Bind Breadcrumb}" FontSize="14"
+                                               MaxWidth="160" VerticalAlignment="Center" TextAlignment="Right"
+                                               Foreground="{ThemeResource SubtleTextBrush}"
+                                               TextTrimming="CharacterEllipsis" />
                                 </Grid>
                             </DataTemplate>
                         </ListView.ItemTemplate>
@@ -202,7 +253,7 @@
 
             <!-- Secondary tools: full-width, mutually exclusive with SearchPane
                  (controller switches them), reachable back to search. -->
-            <Grid x:Name="SecondaryPane" Margin="16,8,16,8" RowSpacing="8" Visibility="Collapsed">
+            <Grid x:Name="SecondaryPane" Margin="16,6,16,16" RowSpacing="8" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -236,16 +287,25 @@
 
                 <!-- Details: the group header stays fixed; only the field list scrolls. -->
                 <Border x:Name="DetailsPanel" Grid.Row="2" Style="{StaticResource CardBorderStyle}">
-                    <Grid RowSpacing="8">
+                    <Grid RowSpacing="12">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
-                        <StackPanel Grid.Row="0" Spacing="4">
-                            <TextBlock Text="{x:Bind VM.SelectedGroupTitle, Mode=OneWay}" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap" />
-                            <TextBlock Text="{x:Bind VM.SelectedGroupMeta, Mode=OneWay}" Foreground="{ThemeResource SubtleTextBrush}" TextWrapping="Wrap" />
-                        </StackPanel>
+                        <Grid Grid.Row="0" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="{x:Bind VM.SelectedGroupTitle, Mode=OneWay}"
+                                       Style="{StaticResource SubtitleTextBlockStyle}" TextTrimming="CharacterEllipsis"
+                                       ToolTipService.ToolTip="{x:Bind VM.SelectedGroupTitle, Mode=OneWay}" />
+                            <TextBlock Grid.Column="1" Text="{x:Bind VM.SelectedGroupMeta, Mode=OneWay}"
+                                       Foreground="{ThemeResource SubtleTextBrush}" VerticalAlignment="Center"
+                                       MaxWidth="220" TextTrimming="CharacterEllipsis"
+                                       ToolTipService.ToolTip="{x:Bind VM.SelectedGroupMeta, Mode=OneWay}" />
+                        </Grid>
                             <!-- One row per field of the selected group; values/codes stay in
                                  the broker — Copy targets pass the row item via Tag. -->
                             <ListView Grid.Row="1" x:Name="GroupFieldsList"
@@ -257,11 +317,12 @@
                                 <ListView.ItemContainerStyle>
                                     <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        <Setter Property="Margin" Value="0,2" />
                                     </Style>
                                 </ListView.ItemContainerStyle>
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="vm:EntryItem">
-                                        <Grid Padding="4,8" ColumnSpacing="12"
+                                        <Grid Padding="6,8" ColumnSpacing="14"
                                               ToolTipService.ToolTip="{x:Bind DisplayName}"
                                               AutomationProperties.Name="{x:Bind DisplayName}">
                                             <Grid.ColumnDefinitions>
@@ -269,18 +330,18 @@
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{x:Bind FieldKindLabel}" FontSize="12"
-                                                       MinWidth="64" VerticalAlignment="Center"
-                                                       Foreground="{ThemeResource SubtleTextBrush}"
-                                                       TextTrimming="CharacterEllipsis" />
-                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                            <FontIcon Glyph="{x:Bind FieldGlyph}" FontSize="17" Width="22"
+                                                      VerticalAlignment="Center" Foreground="{ThemeResource SubtleTextBrush}"
+                                                      AutomationProperties.Name="{x:Bind FieldKindLabel}"
+                                                      ToolTipService.ToolTip="{x:Bind FieldKindLabel}" />
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
                                                 <TextBlock Text="{x:Bind FieldLabel}" FontWeight="SemiBold"
                                                            TextTrimming="CharacterEllipsis" />
                                                 <TextBlock Text="{x:Bind DisplayName}" FontSize="12"
                                                            Foreground="{ThemeResource SubtleTextBrush}"
                                                            TextTrimming="CharacterEllipsis" />
                                             </StackPanel>
-                                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6"
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8"
                                                         VerticalAlignment="Center">
                                                 <Button Content="Copy" Click="CopyField_Click" Tag="{x:Bind}"
                                                         AutomationProperties.Name="Copy this field to the secure clipboard" />
@@ -297,8 +358,9 @@
                                     </DataTemplate>
                                 </ListView.ItemTemplate>
                             </ListView>
-                            <StackPanel Grid.Row="2" Spacing="8">
-                                <StackPanel Orientation="Horizontal" Spacing="8">
+                            <StackPanel Grid.Row="2" Spacing="10" BorderThickness="0,1,0,0"
+                                        BorderBrush="{ThemeResource CardBorderBrush}" Padding="0,12,0,0">
+                                <StackPanel Orientation="Horizontal" Spacing="10">
                                     <Button Content="Copy" Command="{x:Bind VM.CopyCommand}" AutomationProperties.Name="Copy the secret to the secure clipboard" />
                                     <!-- Secondary copy-code entry: same linked-code UX as the
                                          footer (multi-target chooser, no VM.CopyCodeCommand). -->
@@ -308,8 +370,8 @@
                                     <Button Content="Renew" Command="{x:Bind VM.RenewCommand}" />
                                     <Button Content="Tombstone" Command="{x:Bind VM.TombstoneCommand}" />
                                 </StackPanel>
-                                <TextBlock Text="Values and codes are never shown here; the broker copies them directly to the clipboard with an expiry."
-                                           Foreground="{ThemeResource SubtleTextBrush}" TextWrapping="Wrap" />
+                                <TextBlock Text="Values and codes stay hidden. Clipboard copies expire automatically."
+                                           FontSize="12" Foreground="{ThemeResource SubtleTextBrush}" TextWrapping="Wrap" />
                             </StackPanel>
                     </Grid>
                 </Border>
@@ -347,7 +409,7 @@
                     </ListView>
                 </Border>
 
-                <!-- Editor (vertical scrolling keeps every field usable at 500x370). -->
+                <!-- Keep all editor fields reachable at the minimum window size. -->
                 <Border x:Name="EditorPanel" Grid.Row="2" Style="{StaticResource CardBorderStyle}" Visibility="Collapsed">
                     <ScrollViewer VerticalScrollBarVisibility="Auto">
                         <StackPanel Spacing="12">
@@ -392,6 +454,11 @@
                                  PlaceholderText="Confirm passphrase"
                                  KeyDown="ConfirmPassphraseBox_KeyDown"
                                  Visibility="Collapsed" />
+                    <TextBlock x:Name="LockedHelloGuidanceText"
+                               Text="{x:Bind VM.HelloLockedGuidanceText, Mode=OneWay}"
+                               TextWrapping="Wrap" TextAlignment="Center"
+                               Foreground="{ThemeResource SubtleTextBrush}"
+                               Visibility="{x:Bind VM.HasHelloLockedGuidance, Mode=OneWay}" />
                     <TextBlock x:Name="LockedStatusText" Text="{x:Bind VM.StatusText, Mode=OneWay}"
                                TextWrapping="Wrap" TextAlignment="Center"
                                Foreground="{ThemeResource SubtleTextBrush}" />

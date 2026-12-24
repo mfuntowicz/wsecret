@@ -37,15 +37,23 @@ namespace WSecret;
 public sealed partial class MainWindow : Window, IShellActions
 {
     private const string HotkeySettingsKey = "Hotkey";
+    private const string FaviconSettingsKey = "FetchFavicons";
     private const string StartupTaskId = "WSecretStartup";
     private const double MinWidthDip = 500;
-    private const double MinHeightDip = 370;
+    private const double MinHeightDip = 460;
     private const int InitialWidthDip = 580;
-    private const int InitialHeightDip = 400;
+    private const int InitialHeightDip = 560;
     private const int MaxCodeEntries = 50;
+    private const string ChannelLostErrorTitle = "Broker channel lost";
 
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _brokerGate = new(1, 1);
+    private CancellationTokenSource? _enrollment;
+    private CancellationTokenSource? _unlocking;
+    // UI-thread revocation takes effect before waiting for a broker response.
+    private long _accessEpoch;
+    private bool _shortcutPending;
+    private bool _awaitingSelection;
     private readonly DispatcherTimer _codeTicker;
     private readonly DispatcherTimer _searchDebounce;
 
@@ -68,7 +76,9 @@ public sealed partial class MainWindow : Window, IShellActions
     private bool _exiting;
     private bool _syncingGroupSelection;
     private int _passphraseUnlockRunning;
-    private CancellationTokenSource? _logoCts;
+    private readonly DispatcherTimer _logoDebounce;
+    private (int First, int Last) _logoRange = (-1, -1);
+    private GroupLogoService? _logos;
 
     public MainWindow()
     {
@@ -88,6 +98,9 @@ public sealed partial class MainWindow : Window, IShellActions
         _codeTicker.Tick += CodeTicker_Tick;
         _searchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _searchDebounce.Tick += SearchDebounce_Tick;
+        _logoDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        _logoDebounce.Tick += LoadVisibleLogos;
+        GroupsList.LayoutUpdated += GroupsList_LayoutUpdated;
 
         VM.PropertyChanged += VM_PropertyChanged;
         RootGrid.PreviewKeyDown += Palette_PreviewKeyDown;
@@ -111,8 +124,9 @@ public sealed partial class MainWindow : Window, IShellActions
 
         IntPtr hwnd = WindowNative.GetWindowHandle(this);
         double scale = Native.GetDpiForWindow(hwnd) / 96.0;
-        SizeInt32 size = new((int)(InitialWidthDip * scale), (int)(InitialHeightDip * scale));
         RectInt32 work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        SizeInt32 size = new(Math.Min(work.Width, (int)(InitialWidthDip * scale)),
+            Math.Min(work.Height, (int)(InitialHeightDip * scale)));
         AppWindow.MoveAndResize(new RectInt32(work.X + (work.Width - size.Width) / 2,
             work.Y + (work.Height - size.Height) / 2, size.Width, size.Height));
         UpdateCaptionInset();
@@ -127,9 +141,9 @@ public sealed partial class MainWindow : Window, IShellActions
         _hotkeys = new HotkeyRegistration(_messages.Handle);
         try
         {
-            _tray = new TrayIcon(_messages, "WSecret Quick Access", () => VM.LaunchAtSignIn, () => VM.IsUnlocked);
+            _tray = new TrayIcon(_messages, "WSecret Quick Access", () => VM.LaunchAtSignIn, () => VM.IsUnlocked || VM.IsBusy);
             _tray.ShowRequested += () => DispatcherQueue.TryEnqueue(ShowShellSafe);
-            _tray.LockRequested += () => DispatcherQueue.TryEnqueue(() => { if (VM.IsUnlocked) _ = LockAsync(); });
+            _tray.LockRequested += () => DispatcherQueue.TryEnqueue(() => _ = LockAsync());
             _tray.ToggleStartupRequested += () => DispatcherQueue.TryEnqueue(() => _ = SetLaunchAtSignInAsync(!VM.LaunchAtSignIn));
             _tray.ExitRequested += () => DispatcherQueue.TryEnqueue(ExitApplication);
         }
@@ -149,10 +163,11 @@ public sealed partial class MainWindow : Window, IShellActions
         HotkeyShift.IsChecked = choice.Shift;
         HotkeyWin.IsChecked = choice.Win;
         HotkeyKeyBox.SelectedIndex = IndexOfKey(choice.VirtualKey);
-        RegisterHotkeyFromUi(reportSuccess: false);
-        VM.HotkeyDisplayText = "Hotkey: " + choice.DisplayText;
+        RegisterHotkeyFromUi(save: false);
 
         ClearClipboardSwitch.IsOn = VM.ClearClipboardOnLock;
+        VM.FetchFavicons = LoadFaviconSetting();
+        FaviconSwitch.IsOn = VM.FetchFavicons;
         _ = LoadStartupStateAsync();
 
         _syncingView = true;
@@ -189,7 +204,10 @@ public sealed partial class MainWindow : Window, IShellActions
         SizeInt32 size = sender.Size;
         if (size.Width < minWidth || size.Height < minHeight)
         {
-            sender.Resize(new SizeInt32(Math.Max(size.Width, minWidth), Math.Max(size.Height, minHeight)));
+            RectInt32 work = DisplayArea.GetFromWindowId(sender.Id, DisplayAreaFallback.Primary).WorkArea;
+            int width = Math.Max(size.Width, Math.Min(work.Width, minWidth));
+            int height = Math.Max(size.Height, Math.Min(work.Height, minHeight));
+            if (width != size.Width || height != size.Height) sender.Resize(new SizeInt32(width, height));
         }
     }
 
@@ -234,11 +252,11 @@ public sealed partial class MainWindow : Window, IShellActions
 
     private void ShowShellSafe() => App.ShowShell();
 
-    private void HideToTray()
+    private void HideToTray(bool afterCopy = false)
     {
-        Interlocked.Increment(ref _selectionEpoch);
-        _codeChooser?.Hide();
-        _codeTicker.Stop();
+        // Tray and redirected launches must not be a route back into a warm
+        // session. The just-published copy still needs its normal paste window.
+        _ = RevokeSessionAsync(forShortcut: false, clearClipboard: !afterCopy && VM.ClearClipboardOnLock);
         AppWindow.Hide();
     }
 
@@ -252,6 +270,7 @@ public sealed partial class MainWindow : Window, IShellActions
         _exiting = true;
         _codeTicker.Stop();
         _searchDebounce.Stop();
+        CancelLogoLoads();
         _lifetime.Cancel();
 
         BrokerClient? broker = _broker;
@@ -361,28 +380,37 @@ public sealed partial class MainWindow : Window, IShellActions
             VM.StatusText = "Broker started; refreshing state…";
 
             HelloInfo hello = await broker.HelloAsync(_lifetime.Token);
+            if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
+            {
+                return;
+            }
+            if (hello.Lifecycle != BrokerLifecycle.Locked)
+                throw new BrokerProtocolException("A new broker must start locked.");
             VM.ApplyBrokerState(hello.Lifecycle, hello.Hello, hello.Caps);
             VM.StatusText = "Broker connected.";
-            if (hello.Lifecycle == BrokerLifecycle.Unlocked)
-            {
-                await RefreshAsync();
-            }
         }
         catch (BrokerLaunchException ex)
         {
             VM.BrokerConnected = false;
-            VM.State = BrokerLifecycle.Locked;
+            ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
             VM.StatusText = "Broker unavailable.";
-            VM.ShowError("Broker unavailable", ex.Message);
+            VM.ShowBrokerError("Broker unavailable", ex.Message);
         }
-        catch (OperationCanceledException ex)
+        catch (BrokerRequestException ex)
+        {
+            VM.BrokerConnected = false;
+            ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
+            VM.StatusText = "Broker unavailable.";
+            VM.ShowBrokerError("Broker unavailable", ex.Message);
+        }
+        catch (OperationCanceledException)
         {
             if (!_lifetime.IsCancellationRequested)
             {
                 VM.BrokerConnected = false;
-                VM.State = BrokerLifecycle.Locked;
+                ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
                 VM.StatusText = "Broker unavailable.";
-                VM.ShowError("Broker unavailable", ex.Message);
+                VM.ShowBrokerError("Broker unavailable", "The broker did not start in time.");
             }
         }
         catch (IOException ex)
@@ -392,30 +420,41 @@ public sealed partial class MainWindow : Window, IShellActions
         catch (Exception ex)
         {
             VM.BrokerConnected = false;
-            VM.State = BrokerLifecycle.Locked;
+            ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
             VM.StatusText = "Broker unavailable.";
-            VM.ShowError("Broker unavailable", ex.GetType().Name + ": " + ex.Message);
+            VM.ShowBrokerError("Broker unavailable", ex.GetType().Name + ": " + ex.Message);
         }
     }
 
-    private async Task RefreshLifecycleAsync(BrokerClient broker)
+    private bool IsCurrentAccess(long epoch) => !_exiting && epoch == _accessEpoch;
+
+    // An unsolicited "Unlocked" status is never authority to display a vault.
+    // Only the acknowledged unlock of this epoch may request that transition.
+    private async Task<bool> RefreshLifecycleAsync(BrokerClient broker, long epoch, BrokerLifecycle expected)
     {
-        if (!ReferenceEquals(_broker, broker))
-        {
-            return;
-        }
+        if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return false;
         try
         {
             PingInfo ping = await broker.PingAsync(_lifetime.Token);
-            if (ReferenceEquals(_broker, broker))
-            {
-                ApplyLifecycle(ping.Lifecycle, ping.Hello, null);
-            }
+            if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return false;
+            if (ping.Lifecycle != expected || ping.Generation != broker.Generation)
+                throw new BrokerProtocolException("Unexpected broker state after authentication.");
+            ApplyLifecycle(ping.Lifecycle, ping.Hello, null);
+            return true;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or BrokerRequestException or BrokerProtocolException)
         {
-            // Lifecycle display stays as-is; the operation's own error path reports.
+            await DiscardSessionAsync(broker, ex);
+            return false;
         }
+    }
+
+    private async Task DiscardSessionAsync(BrokerClient broker, Exception error)
+    {
+        if (!ReferenceEquals(broker, _broker)) return;
+        await HandleChannelLostAsync(error, broker);
+        _broker = null;
+        await broker.DisposeAsync();
     }
 
     private void ApplyLifecycle(BrokerLifecycle lifecycle, HelloState hello, BrokerCaps? caps)
@@ -428,8 +467,9 @@ public sealed partial class MainWindow : Window, IShellActions
         }
 
         VM.ApplyBrokerState(lifecycle, hello, caps);
-        if (lifecycle == BrokerLifecycle.Locked)
+        if (lifecycle is BrokerLifecycle.Locking or BrokerLifecycle.Locked)
         {
+            _awaitingSelection = false;
             VM.ResetForLock();
             CancelLogoLoads();
             _nameIndex = null;
@@ -447,13 +487,30 @@ public sealed partial class MainWindow : Window, IShellActions
             return; // A superseded broker must not disconnect its replacement.
         }
 
+        // A healthy broker error (or a timeout that closed the channel) is
+        // more useful than the generic disconnected banner; keep it and append
+        // the reconnect note instead of overwriting it.
+        bool preserveSpecific = VM.ErrorOpen && VM.ErrorIsBroker && VM.ErrorTitle != ChannelLostErrorTitle;
         VM.BrokerConnected = false;
         ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
         ResetPassphraseUi();
         VM.StatusText = "Broker disconnected. Unlocking starts a new broker session.";
-        VM.ShowError(
-            "Broker channel lost",
-            "The broker connection closed. Unlocking starts a new broker session.");
+        if (preserveSpecific)
+        {
+            if (!VM.ErrorText.Contains("unlocking starts a new broker session.", StringComparison.OrdinalIgnoreCase))
+            {
+                VM.ShowBrokerError(
+                    VM.ErrorTitle,
+                    VM.ErrorText + " The broker channel closed; unlocking starts a new broker session.",
+                    VM.ErrorIsWarning);
+            }
+        }
+        else
+        {
+            VM.ShowBrokerError(
+                ChannelLostErrorTitle,
+                "The broker connection closed. Unlocking starts a new broker session.");
+        }
         await Task.CompletedTask;
     }
 
@@ -478,10 +535,12 @@ public sealed partial class MainWindow : Window, IShellActions
 
     public async Task UnlockAsync(bool withHello)
     {
+        if (!VM.IsLocked || _shortcutPending) return;
+        long epoch = _accessEpoch;
         await _brokerGate.WaitAsync(_lifetime.Token);
         try
         {
-            await UnlockCoreAsync(withHello);
+            await UnlockCoreAsync(epoch, withHello);
         }
         finally
         {
@@ -489,52 +548,85 @@ public sealed partial class MainWindow : Window, IShellActions
         }
     }
 
-    private async Task UnlockCoreAsync(bool withHello)
+    private bool IsCurrentBroker(BrokerClient broker) => ReferenceEquals(_broker, broker) && VM.BrokerConnected;
+
+    // All three unlock modes share the lifecycle, including recovery after a
+    // cancelled prompt. Only the in-window mode can request confirmation.
+    private async Task UnlockCoreAsync(long epoch, bool withHello, byte[]? passphrase = null, byte[]? confirm = null)
     {
+        if (!IsCurrentAccess(epoch) || !VM.IsLocked) return;
         BrokerClient? broker = await EnsureBrokerCoreAsync();
-        if (broker is null)
+        if (broker is null || !IsCurrentAccess(epoch) || !VM.IsLocked) return;
+
+        // A newly started broker may not have the binding the button was
+        // enabled for. Never prompt for a missing or damaged credential.
+        if (withHello && (!VM.HelloAvailable || VM.Hello != HelloState.Enrolled))
         {
-            return; // EnsureBrokerCoreAsync reported the failure.
+            VM.StatusText = _shortcutPending ? "The global shortcut requires Windows Hello." : VM.HelloStateText;
+            return;
         }
 
         VM.ClearError();
+        VM.NeedsPassphraseConfirmation = false;
         VM.State = BrokerLifecycle.Unlocking;
-        VM.StatusText = withHello
-            ? "Waiting for Windows Hello verification…"
-            : "Waiting for the broker's secure masked prompt…";
+        VM.StatusText = withHello ? "Waiting for Windows Hello verification…"
+            : passphrase is null ? "Waiting for the broker's secure masked prompt…" : "Unlocking…";
         try
         {
-            await broker.UnlockAsync(withHello ? UnlockMode.HelloPrf : UnlockMode.BrokerPrompt, _lifetime.Token);
-            if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
-            {
-                return;
-            }
-            await RefreshLifecycleAsync(broker);
+            _unlocking = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            uint next = unchecked(broker.Generation + 1);
+            uint generation = passphrase is not null
+                ? await broker.UnlockWithPassphraseAsync(passphrase, confirm, _unlocking.Token)
+                : await broker.UnlockAsync(withHello ? UnlockMode.HelloPrf : UnlockMode.BrokerPrompt, _unlocking.Token);
+            if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+            if (generation != next || broker.Generation != next)
+                throw new BrokerProtocolException("Unexpected unlock generation.");
+
+            // Do not arm Enter with the first password when Hello returns.
+            _awaitingSelection = _shortcutPending;
+            if (!await RefreshLifecycleAsync(broker, epoch, BrokerLifecycle.Unlocked)
+                || !IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+            _shortcutPending = false;
+            ResetPassphraseUi();
             VM.StatusText = "Unlocked.";
             await RefreshAsync();
         }
-        catch (OperationCanceledException)
+        catch (BrokerRequestException ex) when (passphrase is not null && ex.Status == BrokerStatus.ConfirmationRequired)
         {
-            if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
+            if (await RefreshLifecycleAsync(broker, epoch, BrokerLifecycle.Locked) && IsCurrentAccess(epoch))
             {
-                return;
+                VM.NeedsPassphraseConfirmation = true;
+                VM.StatusText = "Type the passphrase again to confirm.";
             }
-            await RefreshLifecycleAsync(broker);
-            VM.StatusText = "Unlock cancelled.";
         }
-        catch (BrokerRequestException ex)
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or BrokerProtocolException)
         {
-            if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
-            {
-                return;
-            }
-            await RefreshLifecycleAsync(broker);
-            VM.ShowError("Unlock failed", ex.Message);
+            // Cancelled lifecycle I/O closes the channel. Never try to recover
+            // an uncertain success with a status refresh.
+            await DiscardSessionAsync(broker, ex);
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is BrokerRequestException or ArgumentException)
         {
-            await HandleChannelLostAsync(ex, broker);
+            if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+            ReportBrokerFailure(withHello ? "Windows Hello unlock" : "Unlock", ex);
+            await RefreshLifecycleAsync(broker, epoch, BrokerLifecycle.Locked);
         }
+        finally
+        {
+            _unlocking?.Dispose();
+            _unlocking = null;
+        }
+    }
+
+    private void ReportBrokerFailure(string action, Exception ex, bool inSettings = false)
+    {
+        bool cancelled = ex is BrokerRequestException { Status: BrokerStatus.Cancelled };
+        bool timeout = ex is OperationCanceledException or BrokerRequestException { Status: BrokerStatus.Timeout };
+        string title = $"{action} {(cancelled ? "cancelled" : timeout ? "timed out" : "failed")}";
+        string message = timeout ? "The broker did not respond in time. Check the status before trying again." : ex.Message;
+        VM.StatusText = title + ".";
+        if (inSettings) VM.HelloResultText = cancelled ? VM.StatusText : message;
+        VM.ShowBrokerError(title, message, warning: cancelled);
     }
 
     /// <summary>
@@ -547,11 +639,12 @@ public sealed partial class MainWindow : Window, IShellActions
     /// </summary>
     private async Task UnlockWithPassphraseAsync(bool withConfirmation)
     {
-        if (Interlocked.Exchange(ref _passphraseUnlockRunning, 1) != 0)
+        if (_shortcutPending || !VM.IsLocked || Interlocked.Exchange(ref _passphraseUnlockRunning, 1) != 0)
         {
             return;
         }
 
+        long epoch = _accessEpoch;
         byte[]? passphrase = null;
         byte[]? confirm = null;
         bool keepPassphraseBox = false;
@@ -584,64 +677,8 @@ public sealed partial class MainWindow : Window, IShellActions
 
             try
             {
-                BrokerClient? broker = await EnsureBrokerCoreAsync();
-                if (broker is null)
-                {
-                    return; // EnsureBrokerCoreAsync reported the failure.
-                }
-
-                VM.ClearError();
-                VM.State = BrokerLifecycle.Unlocking;
-                VM.StatusText = "Unlocking…";
-                try
-                {
-                    await broker.UnlockWithPassphraseAsync(passphrase, confirm, _lifetime.Token);
-                    if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
-                    {
-                        return;
-                    }
-                    VM.NeedsPassphraseConfirmation = false;
-                    await RefreshLifecycleAsync(broker);
-                    VM.StatusText = "Unlocked.";
-                    await RefreshAsync();
-                }
-                catch (BrokerRequestException ex) when (ex.Status == BrokerStatus.ConfirmationRequired)
-                {
-                    // No record decrypted and no confirmation was sent: reveal
-                    // the confirmation box, keep the first box for the retype.
-                    // The flag is set AFTER the lifecycle refresh because
-                    // ResetForLock (applied there) resets it.
-                    keepPassphraseBox = true;
-                    await RefreshLifecycleAsync(broker);
-                    VM.NeedsPassphraseConfirmation = true;
-                    VM.StatusText = "Type the passphrase again to confirm.";
-                }
-                catch (OperationCanceledException)
-                {
-                    VM.NeedsPassphraseConfirmation = false;
-                    if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
-                    {
-                        return;
-                    }
-                    await RefreshLifecycleAsync(broker);
-                    VM.StatusText = "Unlock cancelled.";
-                }
-                catch (BrokerRequestException ex)
-                {
-                    VM.NeedsPassphraseConfirmation = false;
-                    if (!ReferenceEquals(_broker, broker) || !VM.BrokerConnected)
-                    {
-                        return;
-                    }
-                    await RefreshLifecycleAsync(broker);
-                    VM.StatusText = "Unlock failed.";
-                    VM.ShowError("Unlock failed", ex.Message);
-                }
-                catch (IOException ex)
-                {
-                    VM.NeedsPassphraseConfirmation = false;
-                    await HandleChannelLostAsync(ex, broker);
-                }
+                await UnlockCoreAsync(epoch, withHello: false, passphrase, confirm);
+                keepPassphraseBox = VM.NeedsPassphraseConfirmation;
             }
             finally
             {
@@ -675,53 +712,75 @@ public sealed partial class MainWindow : Window, IShellActions
         ConfirmPassphraseBox.Password = string.Empty;
     }
 
-    public async Task LockAsync()
+    public Task LockAsync() => RevokeSessionAsync(forShortcut: false, clearClipboard: VM.ClearClipboardOnLock);
+
+    private async Task RevokeSessionAsync(bool forShortcut, bool clearClipboard)
     {
-        await _brokerGate.WaitAsync(_lifetime.Token);
+        // WM_HOTKEY runs on the UI thread. Revoke synchronously, before
+        // foregrounding the window or yielding to queued input (notably Enter).
+        long epoch = ++_accessEpoch;
+        _shortcutPending = forShortcut;
+        bool interruptedEnrollment = _enrollment is not null;
+        bool needsLock = !VM.IsLocked;
+        if (needsLock || forShortcut)
+        {
+            ApplyLifecycle(BrokerLifecycle.Locking, VM.Hello, null);
+            VM.StatusText = "Locking…";
+        }
+        ResetPassphraseUi();
+        SettingsButton.Flyout?.Hide();
+        _enrollment?.Cancel();
+        _ = _unlocking?.CancelAsync();
+        if (forShortcut)
+        {
+            VM.ClearError();
+            ShowFromAnywhere();
+        }
+        else if (!needsLock) return;
+
+        await _brokerGate.WaitAsync();
         try
         {
-            await LockCoreAsync();
+            if (!IsCurrentAccess(epoch)) return;
+            BrokerClient? broker = forShortcut ? await EnsureBrokerCoreAsync() : _broker;
+            if (!IsCurrentAccess(epoch) || broker is null || !IsCurrentBroker(broker)) return;
+            try
+            {
+                // Lock is idempotent, including on an already locked broker.
+                // Its acknowledgement must precede any new PRF assertion.
+                uint next = unchecked(broker.Generation + 1);
+                uint generation = await broker.LockAsync(clearClipboard, _lifetime.Token);
+                if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+                if (generation != next || broker.Generation != next)
+                    throw new BrokerProtocolException("Unexpected lock generation.");
+            }
+            catch (Exception ex) when (ex is IOException or BrokerRequestException or OperationCanceledException or BrokerProtocolException)
+            {
+                await DiscardSessionAsync(broker, ex);
+                return;
+            }
+
+            // An enrollment cancellation may have raced the binding replace.
+            if (forShortcut || interruptedEnrollment)
+            {
+                if (!await RefreshLifecycleAsync(broker, epoch, BrokerLifecycle.Locked)
+                    || !IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+            }
+            else
+            {
+                ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
+            }
+            VM.StatusText = "Locked.";
+            if (forShortcut) await UnlockCoreAsync(epoch, withHello: true);
         }
         finally
         {
             _brokerGate.Release();
-        }
-    }
-
-    private async Task LockCoreAsync()
-    {
-        BrokerClient? broker = _broker;
-        if (broker is null)
-        {
-            return;
-        }
-
-        VM.State = BrokerLifecycle.Locking;
-        Interlocked.Increment(ref _listEpoch);
-        Interlocked.Increment(ref _selectionEpoch);
-        try
-        {
-            await broker.LockAsync(VM.ClearClipboardOnLock, _lifetime.Token);
-            if (!ReferenceEquals(_broker, broker))
+            if (IsCurrentAccess(epoch) && _shortcutPending)
             {
-                return;
+                _shortcutPending = false;
+                ApplyStateChrome();
             }
-            ApplyLifecycle(BrokerLifecycle.Locked, VM.Hello, null);
-            ResetPassphraseUi();
-            VM.StatusText = "Locked.";
-        }
-        catch (OperationCanceledException)
-        {
-            await RefreshLifecycleAsync(broker);
-        }
-        catch (BrokerRequestException ex)
-        {
-            await RefreshLifecycleAsync(broker);
-            VM.ShowError("Lock failed", ex.Message);
-        }
-        catch (IOException ex)
-        {
-            await HandleChannelLostAsync(ex, broker);
         }
     }
 
@@ -749,6 +808,7 @@ public sealed partial class MainWindow : Window, IShellActions
                 // No name can contain a needle longer than 255 bytes.
                 VM.Results.Clear();
                 _resultsQuery = VM.SearchText;
+                ResetLogoViewport();
                 VM.SetGroups(Array.Empty<SecretGroup>());
                 SelectGroup(null, null, 0);
                 VM.Codes.Clear();
@@ -767,6 +827,7 @@ public sealed partial class MainWindow : Window, IShellActions
             {
                 var page = await broker.ListAllAsync(needle, token);
                 if (listEpoch != Interlocked.Read(ref _listEpoch) || !VM.IsUnlocked) return;
+                CancelLogoLoads();
                 total = page.Total;
                 entries = page.Entries.ConvertAll(static info => new EntryItem(info));
                 // On a truncated page, the next query still searches the whole store.
@@ -788,12 +849,15 @@ public sealed partial class MainWindow : Window, IShellActions
 
             _resultsQuery = VM.SearchText;
             List<SecretGroup> groups = GroupBuilder.Build(entries);
+            ResetLogoViewport();
             _syncingGroupSelection = true;
             VM.SetGroups(groups);
             _syncingGroupSelection = false;
             SecretGroup? restore = previousKey is null ? null : groups.Find(g => g.GroupKey == previousKey);
-            SelectGroup(restore ?? groups.FirstOrDefault(), restore is null ? null : previousFieldPath, previousSlot);
-            VM.StatusText = $"Refreshed {entries.Count} entries in {groups.Count} groups.";
+            SelectGroup(restore ?? (_awaitingSelection ? null : groups.FirstOrDefault()),
+                restore is null ? null : previousFieldPath, previousSlot);
+            // A search result count is stale by the time the user opens Details.
+            VM.StatusText = _showingTools ? $"Refreshed {VM.EntryCountText}." : string.Empty;
             if (_showingTools && VM.ActiveView == ShellView.Codes)
                 await RefreshCodesAsync(broker, listEpoch, token);
         }
@@ -804,7 +868,7 @@ public sealed partial class MainWindow : Window, IShellActions
         {
             if (listEpoch == Interlocked.Read(ref _listEpoch))
             {
-                VM.ShowError("Refresh failed", ex.Message, warning: true);
+                VM.ShowBrokerError("Refresh failed", ex.Message, warning: true);
             }
         }
         catch (IOException ex)
@@ -915,7 +979,7 @@ public sealed partial class MainWindow : Window, IShellActions
             chooser.Closed += (_, _) => { if (_codeChooser == chooser) _codeChooser = null; };
             chooser.ShowAt(_showingTools ? CopyCodeButton : CodeAction);
         }
-        catch (BrokerRequestException ex) { VM.ShowError("Code unavailable", ex.Message, warning: true); }
+        catch (BrokerRequestException ex) { VM.ShowBrokerError("Code unavailable", ex.Message, warning: true); }
         catch (IOException ex) { await HandleChannelLostAsync(ex, broker); }
         catch (OperationCanceledException) { }
     }
@@ -941,13 +1005,13 @@ public sealed partial class MainWindow : Window, IShellActions
                 if (dismiss)
                 {
                     await Task.Delay(350);
-                    if (VM.IsUnlocked && !_showingTools && epoch == _selectionEpoch) HideToTray();
+                    if (VM.IsUnlocked && !_showingTools && epoch == _selectionEpoch) HideToTray(afterCopy: true);
                 }
             }
         }
         catch (BrokerRequestException ex)
         {
-            VM.ShowError("Copy failed", ex.Message, warning: true);
+            VM.ShowBrokerError("Copy failed", ex.Message, warning: true);
         }
         catch (IOException ex)
         {
@@ -971,11 +1035,10 @@ public sealed partial class MainWindow : Window, IShellActions
     /// Selects a group and its field. Field restoration is by exact
     /// (FieldPath, Slot) — rows are (raw name, slot) identity and raw names may
     /// repeat — falling back to the first row in sort order, then the password
-    /// field, then the first field. Selection changes cancel pending logo loads.
+    /// field, then the first field.
     /// </summary>
     private void SelectGroup(SecretGroup? group, string? fieldPath, ulong fieldSlot)
     {
-        CancelLogoLoads();
         EntryItem? field = null;
         _syncingGroupSelection = true;
         try
@@ -988,6 +1051,7 @@ public sealed partial class MainWindow : Window, IShellActions
             VM.SelectedGroup = group;
             if (group is not null)
             {
+                _awaitingSelection = false;
                 if (fieldPath is not null)
                 {
                     List<EntryItem> matches = group.Entries.Where(item => item.FieldPath == fieldPath).ToList();
@@ -1010,10 +1074,6 @@ public sealed partial class MainWindow : Window, IShellActions
         }
 
         OnSelectionChanged(field);
-        if (group is { UrlEntry: not null })
-        {
-            StartGroupLogoLoad(group);
-        }
     }
 
     private void GroupsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1080,7 +1140,7 @@ public sealed partial class MainWindow : Window, IShellActions
                 return;
             }
 
-            VM.ShowError("Open link", "The stored link is not a valid web address.", warning: true);
+            VM.ShowBrokerError("Open link", "The stored link is not a valid web address.", warning: true);
         }
         catch (OperationCanceledException)
         {
@@ -1091,7 +1151,7 @@ public sealed partial class MainWindow : Window, IShellActions
         }
         catch (Exception)
         {
-            VM.ShowError("Open link", "The stored link could not be opened.", warning: true);
+            VM.ShowBrokerError("Open link", "The stored link could not be opened.", warning: true);
         }
     }
 
@@ -1145,46 +1205,47 @@ public sealed partial class MainWindow : Window, IShellActions
 
     // ---- group logo (accepted weakening: one stored url value enters the UI)
 
-    private void StartGroupLogoLoad(SecretGroup group)
+    // WinUI realizes offscreen containers too. Only request URLs for rows
+    // actually in view, after scrolling or typing settles.
+    private void GroupsList_LayoutUpdated(object? sender, object e) => UpdateLogoViewport();
+
+    private void UpdateLogoViewport()
     {
-        _logoCts ??= CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        _ = LoadGroupLogoAsync(group, _logoCts.Token);
+        if (!VM.FetchFavicons || !VM.IsUnlocked || _showingTools || VM.Groups.Count == 0
+            || !AppWindow.IsVisible || GroupsList.ItemsPanelRoot is not ItemsStackPanel panel)
+            return;
+
+        int first = panel.FirstVisibleIndex;
+        int last = Math.Min(panel.LastVisibleIndex, VM.Groups.Count - 1);
+        if (first < 0 || last < first || _logoRange == (first, last)) return;
+        _logoRange = (first, last);
+        _logoDebounce.Stop();
+        _logoDebounce.Start();
     }
 
-    /// <summary>
-    /// Loads the selected group's favicon from its stored url value. Failures
-    /// are ignored; the URL is never logged.
-    /// </summary>
-    private async Task LoadGroupLogoAsync(SecretGroup group, CancellationToken token)
+    private void LoadVisibleLogos(object? sender, object e)
     {
-        try
-        {
-            if (group.UrlEntry is not { } urlEntry || _broker is not { } broker || !VM.IsUnlocked)
-            {
-                return;
-            }
+        _logoDebounce.Stop();
+        if (!VM.FetchFavicons || !VM.IsUnlocked || _showingTools || !AppWindow.IsVisible
+            || _resultsQuery != VM.SearchText || _broker is not { } broker) return;
 
-            byte[] rawUrl = await broker.GetUrlAsync(urlEntry.RawName, token);
-            string url = NameCodec.ToDisplayString(rawUrl);
-            ImageSource? logo = await GroupLogoService.LoadAsync(url, token);
-            if (token.IsCancellationRequested || !ReferenceEquals(VM.SelectedGroup, group))
-            {
-                return;
-            }
+        int last = Math.Min(_logoRange.Last, VM.Groups.Count - 1);
+        if (_logoRange.First < 0 || _logoRange.First > last) return;
+        _logos ??= new GroupLogoService(broker, _nameIndex, _lifetime.Token);
+        _logos.PopulateVisible(VM.Groups, _logoRange.First, last);
+    }
 
-            group.Logo = logo;
-        }
-        catch (Exception)
-        {
-            // Logo is decoration: any failure is ignored; never log the URL.
-        }
+    private void ResetLogoViewport()
+    {
+        _logoDebounce.Stop();
+        _logoRange = (-1, -1);
     }
 
     private void CancelLogoLoads()
     {
-        _logoCts?.Cancel();
-        _logoCts?.Dispose();
-        _logoCts = null;
+        ResetLogoViewport();
+        _logos?.Dispose();
+        _logos = null;
     }
 
     private async Task LoadDetailsAsync(EntryItem? entry)
@@ -1422,13 +1483,13 @@ public sealed partial class MainWindow : Window, IShellActions
         {
             if (ex.Status is BrokerStatus.Conflict)
             {
-                VM.ShowError(operation + " conflict", ex.Message + " Refresh and try again.");
+                VM.ShowBrokerError(operation + " conflict", ex.Message + " Refresh and try again.");
                 Interlocked.Increment(ref _listEpoch);
                 await RefreshAsync();
             }
             else if (ex.Status is BrokerStatus.CommitUncertain)
             {
-                VM.ShowError(operation + " uncertain", ex.Message + " Refresh before retrying.");
+                VM.ShowBrokerError(operation + " uncertain", ex.Message + " Refresh before retrying.");
                 Interlocked.Increment(ref _listEpoch);
                 await RefreshAsync();
             }
@@ -1436,13 +1497,13 @@ public sealed partial class MainWindow : Window, IShellActions
             {
                 VM.EditorResultText = "Saved; secure clipboard copy failed.";
                 VM.StatusText = operation + ": " + VM.EditorResultText;
-                VM.ShowError(operation + " saved; copy failed", ex.Message, warning: true);
+                VM.ShowBrokerError(operation + " saved; copy failed", ex.Message, warning: true);
                 Interlocked.Increment(ref _listEpoch);
                 await RefreshAsync();
             }
             else
             {
-                VM.ShowError(operation + " failed", ex.Message, warning: true);
+                VM.ShowBrokerError(operation + " failed", ex.Message, warning: true);
             }
         }
         catch (IOException ex)
@@ -1482,51 +1543,83 @@ public sealed partial class MainWindow : Window, IShellActions
         return message;
     }
 
-    public async Task EnrollHelloAsync()
-    {
-        BrokerClient? broker = _broker;
-        if (broker is null)
-        {
-            return;
-        }
+    private enum HelloAction { Enroll, Forget, Refresh }
 
+    public Task EnrollHelloAsync() => RunHelloActionAsync(HelloAction.Enroll);
+    public Task ForgetHelloAsync() => RunHelloActionAsync(HelloAction.Forget);
+    public Task RefreshStatusAsync() => RunHelloActionAsync(HelloAction.Refresh);
+
+    private async Task RunHelloActionAsync(HelloAction action)
+    {
+        if (_shortcutPending || VM.IsBusy) return;
+        long epoch = _accessEpoch;
+        await _brokerGate.WaitAsync(_lifetime.Token);
         try
         {
-            HelloStateResult result = await broker.HelloEnrollAsync(_lifetime.Token);
-            VM.Hello = result.Hello;
-            VM.StatusText = VM.HelloStateText;
-        }
-        catch (BrokerRequestException ex)
-        {
-            VM.ShowError("Hello enrollment failed", ex.Message, warning: true);
-        }
-        catch (IOException ex)
-        {
-            await HandleChannelLostAsync(ex, broker);
-        }
-    }
+            if (!IsCurrentAccess(epoch) || _broker is not { } broker || !VM.BrokerConnected) return;
+            if (action == HelloAction.Enroll && (!VM.IsUnlocked || !VM.HelloAvailable)) return;
+            if (action == HelloAction.Forget && VM.Hello is not (HelloState.Enrolled or HelloState.BindingError)) return;
 
-    public async Task ForgetHelloAsync()
-    {
-        BrokerClient? broker = _broker;
-        if (broker is null)
-        {
-            return;
-        }
+            VM.ClearError();
+            VM.HelloResultText = string.Empty;
+            VM.HelloProgressText = action switch
+            {
+                HelloAction.Enroll => "Follow the Windows Hello prompts to create and verify your passkey…",
+                HelloAction.Forget => "Removing the Windows Hello binding…",
+                _ => "Checking Windows Hello…",
+            };
+            try
+            {
+                if (action == HelloAction.Refresh)
+                {
+                    HelloInfo info = await broker.HelloAsync(_lifetime.Token);
+                    if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+                    if (info.Lifecycle != VM.State || info.Generation != broker.Generation)
+                    {
+                        await DiscardSessionAsync(broker, new BrokerProtocolException("Unexpected broker state."));
+                        return;
+                    }
+                    ApplyLifecycle(info.Lifecycle, info.Hello, info.Caps);
+                    VM.StatusText = VM.HelloStateText;
+                    return;
+                }
 
-        try
-        {
-            HelloStateResult result = await broker.HelloForgetAsync(_lifetime.Token);
-            VM.Hello = result.Hello;
-            VM.StatusText = VM.HelloStateText;
+                HelloStateResult result;
+                if (action == HelloAction.Enroll)
+                {
+                    _enrollment = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                    result = await broker.HelloEnrollAsync(_enrollment.Token);
+                }
+                else
+                {
+                    result = await broker.HelloForgetAsync(_lifetime.Token);
+                }
+                if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+                VM.Hello = result.Hello;
+                VM.StatusText = VM.HelloStateText;
+                if (VM.IsUnlocked) ShowFeedback(VM.HelloStateText);
+            }
+            catch (IOException ex)
+            {
+                await HandleChannelLostAsync(ex, broker);
+            }
+            catch (Exception ex) when (ex is BrokerRequestException or OperationCanceledException or BrokerProtocolException)
+            {
+                if (!IsCurrentAccess(epoch) || !IsCurrentBroker(broker)) return;
+                ReportBrokerFailure("Windows Hello", ex, inSettings: true);
+                if (action != HelloAction.Refresh)
+                {
+                    string detail = VM.HelloResultText;
+                    if (await RefreshLifecycleAsync(broker, epoch, VM.State)) VM.HelloResultText = detail;
+                }
+            }
         }
-        catch (BrokerRequestException ex)
+        finally
         {
-            VM.ShowError("Hello forget failed", ex.Message, warning: true);
-        }
-        catch (IOException ex)
-        {
-            await HandleChannelLostAsync(ex, broker);
+            _enrollment?.Dispose();
+            _enrollment = null;
+            VM.HelloProgressText = string.Empty;
+            _brokerGate.Release();
         }
     }
 
@@ -1535,6 +1628,7 @@ public sealed partial class MainWindow : Window, IShellActions
     public void OnSearchTextChanged(string text)
     {
         if (!VM.IsUnlocked) return;
+        _awaitingSelection = false;
         _resultsQuery = null;
         SelectGroup(null, null, 0);
         UpdateResultActions();
@@ -1553,6 +1647,7 @@ public sealed partial class MainWindow : Window, IShellActions
         SettingsButton.Flyout?.Hide();
         _codeChooser?.Hide();
         _showingTools = true;
+        PaletteFeedback.Visibility = Visibility.Collapsed;
         _syncingView = true;
         VM.SetActiveView(view);
         ViewSelector.SelectedItem = view switch
@@ -1663,15 +1758,17 @@ public sealed partial class MainWindow : Window, IShellActions
             _codeChooser?.Hide();
             PaletteFeedback.Visibility = Visibility.Collapsed;
         }
+        SettingsButton.IsEnabled = VM.IsUnlocked || (VM.IsLocked && !_shortcutPending);
+        PassphraseBox.IsEnabled = ConfirmPassphraseBox.IsEnabled = VM.IsLocked && !_shortcutPending;
         LockedHero.Visibility = ToVisibility(!VM.IsUnlocked);
         ConfirmPassphraseBox.Visibility = ToVisibility(VM.NeedsPassphraseConfirmation);
         GroupsList.Visibility = ToVisibility(VM.IsUnlocked && !_showingTools);
         GroupFieldsList.Visibility = ToVisibility(VM.IsUnlocked && VM.SelectedGroup is not null);
         ApplyWorkspace();
         if (VM.IsUnlocked) DispatcherQueue.TryEnqueue(ShowSearch);
-        else if (VM.IsLocked) DispatcherQueue.TryEnqueue(FocusPassphrase);
+        else if (VM.IsLocked && !_shortcutPending) DispatcherQueue.TryEnqueue(FocusPassphrase);
         Title = VM.WindowTitle;
-        _tray?.SetTooltip("WSecret Quick Access — " + VM.StateLabel);
+        UpdateTrayTooltip();
     }
 
     private bool HasCurrentSelection => VM.IsUnlocked && _resultsQuery == SearchBox.Text && ResolveCopyTarget() is not null;
@@ -1697,6 +1794,8 @@ public sealed partial class MainWindow : Window, IShellActions
     private void ApplyWorkspace()
     {
         SearchPane.Visibility = ShortcutFooter.Visibility = ToVisibility(VM.IsUnlocked && !_showingTools);
+        if (VM.IsUnlocked && !_showingTools) UpdateLogoViewport();
+        else ResetLogoViewport();
         SecondaryPane.Visibility = ToVisibility(VM.IsUnlocked && _showingTools);
         if (VM.IsUnlocked && _showingTools && VM.ActiveView == ShellView.Codes)
             _codeTicker.Start();
@@ -1715,7 +1814,10 @@ public sealed partial class MainWindow : Window, IShellActions
 
     private void ShowFeedback(string message)
     {
-        VM.StatusText = PaletteFeedback.Text = message;
+        // The tools pane already has a live status line beside Back to search.
+        VM.StatusText = message;
+        if (_showingTools) return;
+        PaletteFeedback.Text = message;
         PaletteFeedback.Visibility = Visibility.Visible;
     }
 
@@ -1725,11 +1827,11 @@ public sealed partial class MainWindow : Window, IShellActions
 
     private void LockUnlock_Click(object sender, RoutedEventArgs e)
     {
-        if (VM.IsUnlocked)
+        if (VM.IsUnlocked || VM.IsBusy)
         {
             _ = LockAsync();
         }
-        else if (VM.IsLocked)
+        else
         {
             FocusPassphrase();
         }
@@ -1822,7 +1924,7 @@ public sealed partial class MainWindow : Window, IShellActions
         }
     }
 
-    private void ApplyHotkey_Click(object sender, RoutedEventArgs e) => RegisterHotkeyFromUi(reportSuccess: true);
+    private void ApplyHotkey_Click(object sender, RoutedEventArgs e) => RegisterHotkeyFromUi(save: true);
 
     private void LaunchAtSignIn_Toggled(object sender, RoutedEventArgs e)
     {
@@ -1840,6 +1942,32 @@ public sealed partial class MainWindow : Window, IShellActions
         }
     }
 
+    private void Favicon_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_initializing || sender is not ToggleSwitch toggle)
+        {
+            return;
+        }
+
+        VM.FetchFavicons = toggle.IsOn;
+        try
+        {
+            ApplicationData.Current.LocalSettings.Values[FaviconSettingsKey] = toggle.IsOn;
+        }
+        catch (Exception)
+        {
+            // The preference still applies for this session if persistence fails.
+        }
+
+        CancelLogoLoads();
+        foreach (SecretGroup group in VM.Groups)
+        {
+            group.Logo = null;
+        }
+
+        if (toggle.IsOn) UpdateLogoViewport();
+    }
+
     // ---- keyboard --------------------------------------------------------
 
     private static bool KeyDown(VirtualKey key) =>
@@ -1847,6 +1975,11 @@ public sealed partial class MainWindow : Window, IShellActions
 
     private void Palette_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key == VirtualKey.Enter && (_shortcutPending || VM.IsBusy))
+        {
+            e.Handled = true;
+            return;
+        }
         if (!VM.IsUnlocked || e.Handled || KeyDown(VirtualKey.Menu) || KeyDown(VirtualKey.Shift) ||
             KeyDown(VirtualKey.LeftWindows) || KeyDown(VirtualKey.RightWindows)) return;
         bool ctrl = KeyDown(VirtualKey.Control);
@@ -1900,11 +2033,11 @@ public sealed partial class MainWindow : Window, IShellActions
 
     private void ToggleLock_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (VM.IsUnlocked)
+        if (VM.IsUnlocked || VM.IsBusy)
         {
             _ = LockAsync();
         }
-        else if (VM.IsLocked)
+        else
         {
             FocusPassphrase();
         }
@@ -1950,12 +2083,25 @@ public sealed partial class MainWindow : Window, IShellActions
 
     private void OnHotkeyPressed(int hotkeyId)
     {
-        if (hotkeyId != HotkeyRegistration.HotkeyId)
+        if (_exiting || _shortcutPending || _hotkeys?.IsCurrent(hotkeyId) != true) return;
+        _ = RevokeSessionAsync(forShortcut: true, clearClipboard: VM.ClearClipboardOnLock);
+    }
+
+    private static bool LoadFaviconSetting()
+    {
+        try
         {
-            return;
+            if (ApplicationData.Current.LocalSettings.Values[FaviconSettingsKey] is bool enabled)
+            {
+                return enabled;
+            }
+        }
+        catch (Exception)
+        {
+            // Fall through to the default (enabled) preference.
         }
 
-        DispatcherQueue.TryEnqueue(ShowShellSafe);
+        return true;
     }
 
     private static HotkeyChoice LoadHotkeySetting()
@@ -1997,7 +2143,10 @@ public sealed partial class MainWindow : Window, IShellActions
         return -1;
     }
 
-    private void RegisterHotkeyFromUi(bool reportSuccess)
+    private void UpdateTrayTooltip() =>
+        _tray?.SetTooltip($"WSecret Quick Access — {VM.StateLabel} · {VM.HotkeyDisplayText}");
+
+    private void RegisterHotkeyFromUi(bool save)
     {
         var choice = new HotkeyChoice(
             HotkeyCtrl.IsChecked == true,
@@ -2006,35 +2155,30 @@ public sealed partial class MainWindow : Window, IShellActions
             HotkeyWin.IsChecked == true,
             SelectedKeyValue());
 
+        if (_hotkeys is null) return;
+
+        bool registered = _hotkeys.TryRegister(choice, out int win32Error);
+        VM.HotkeyDisplayText = _hotkeys.Current?.DisplayText ?? "No shortcut";
+        UpdateTrayTooltip();
+        const string errorTitle = "Global shortcut";
+        if (!registered)
+        {
+            string previous = _hotkeys.Current is null ? "" : $" {VM.HotkeyDisplayText} is still active.";
+            VM.HotkeyErrorText = $"Windows couldn’t register {choice.DisplayText} (error {win32Error}). Choose another shortcut.{previous}";
+            VM.ShowError(errorTitle, VM.HotkeyErrorText, warning: true);
+            return;
+        }
+
+        if (VM.ErrorOpen && VM.ErrorTitle == errorTitle) VM.ClearError();
+        VM.HotkeyErrorText = null;
+        if (!save) return;
         try
         {
             ApplicationData.Current.LocalSettings.Values[HotkeySettingsKey] = choice.Serialize();
         }
         catch (Exception)
         {
-            // Settings persistence is best effort; the registration below is not.
-        }
-
-        if (_hotkeys is null)
-        {
-            return;
-        }
-
-        if (_hotkeys.TryRegister(choice, out int win32Error))
-        {
-            VM.HotkeyDisplayText = "Hotkey: " + choice.DisplayText;
-            VM.HotkeyErrorText = null;
-            if (reportSuccess)
-            {
-                VM.StatusText = "Hotkey registered: " + choice.DisplayText;
-            }
-        }
-        else
-        {
-            // Visible failure: banner + settings flyout text, never silent.
-            VM.HotkeyDisplayText = "Hotkey: " + choice.DisplayText + " (not registered)";
-            VM.HotkeyErrorText = $"RegisterHotKey failed for {choice.DisplayText} (Win32 error {win32Error}). The combination may already be in use by another application.";
-            VM.ShowError("Global hotkey", VM.HotkeyErrorText, warning: true);
+            VM.HotkeyErrorText = $"{choice.DisplayText} is active for this session, but could not be saved.";
         }
     }
 

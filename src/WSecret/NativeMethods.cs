@@ -585,41 +585,65 @@ internal sealed class ShellMessageWindow : IDisposable
 internal sealed class HotkeyRegistration : IDisposable
 {
     internal const int HotkeyId = 0x57A1;
+    private const int AlternateHotkeyId = 0x57A2;
 
     private readonly IntPtr _hwnd;
     private bool _registered;
+    private int _currentId;
 
     internal HotkeyRegistration(IntPtr hwnd) => _hwnd = hwnd;
 
     internal HotkeyChoice? Current { get; private set; }
 
+    /// <summary>True when <paramref name="id"/> is the currently registered hotkey.</summary>
+    internal bool IsCurrent(int id) => _registered && _currentId == id;
+
     /// <summary>
-    /// Registers the hotkey, replacing any previous registration. On failure
-    /// the previous registration is gone and <paramref name="win32Error"/> is
-    /// set for visible reporting — never silently dropped.
+    /// Registers the hotkey, replacing any previous registration. The candidate
+    /// is registered under the alternate id first so a conflict leaves the
+    /// previous working shortcut untouched; <paramref name="win32Error"/> is
+    /// set for visible reporting — never silently dropped. Reapplying the
+    /// current choice succeeds without touching the registration.
     /// </summary>
     internal bool TryRegister(HotkeyChoice choice, out int win32Error)
     {
-        Unregister();
-        if (Native.RegisterHotKey(_hwnd, HotkeyId, choice.Modifiers, choice.VirtualKey))
+        if (_registered && Current == choice)
         {
-            _registered = true;
-            Current = choice;
             win32Error = 0;
             return true;
         }
 
-        win32Error = Marshal.GetLastPInvokeError();
-        Current = null;
-        return false;
+        int candidateId = _registered
+            ? (_currentId == HotkeyId ? AlternateHotkeyId : HotkeyId)
+            : HotkeyId;
+
+        if (!Native.RegisterHotKey(_hwnd, candidateId, choice.Modifiers, choice.VirtualKey))
+        {
+            win32Error = Marshal.GetLastPInvokeError();
+            return false;
+        }
+
+        int previousId = _currentId;
+        bool hadPrevious = _registered;
+        _registered = true;
+        _currentId = candidateId;
+        Current = choice;
+        if (hadPrevious)
+        {
+            Native.UnregisterHotKey(_hwnd, previousId);
+        }
+
+        win32Error = 0;
+        return true;
     }
 
     internal void Unregister()
     {
         if (_registered)
         {
-            Native.UnregisterHotKey(_hwnd, HotkeyId);
+            Native.UnregisterHotKey(_hwnd, _currentId);
             _registered = false;
+            _currentId = 0;
         }
 
         Current = null;

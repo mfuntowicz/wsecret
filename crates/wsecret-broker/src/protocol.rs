@@ -257,6 +257,8 @@ pub enum HelloState {
     Available = 1,
     /// Available and bound (Hello unlock possible).
     Enrolled = 2,
+    /// A binding exists but cannot be read or decoded; passphrase recovery remains available.
+    BindingError = 3,
 }
 
 impl HelloState {

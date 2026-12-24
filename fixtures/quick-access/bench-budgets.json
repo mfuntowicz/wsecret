@@ -5,7 +5,7 @@
     "build": "packaged Release build, no debugger",
     "machine": "named Windows 11 reference machine, AC power",
     "reporting": "percentiles (p50/p95/p99), min/max, sample count, hardware, build, and baseline for every row",
-    "separation": "keep cold launch, unlock/KDF, and warm summon as separate measurements; protective settings (key zeroization, VirtualLock, watchdog, KDF cost) stay enabled during all measurements",
+    "separation": "keep cold launch, unlock/KDF, warm summon, and Hello authentication as separate measurements; protective settings (key zeroization, VirtualLock, watchdog, KDF cost) stay enabled during all measurements",
     "samples_default": 100
   },
   "corpus": {
@@ -16,11 +16,19 @@
   "measurements": [
     {
       "id": "warm-summon",
-      "name": "Warm hotkey to search field accepting the first keystroke",
+      "name": "Warm hotkey to search field accepting the first keystroke after successful Hello unlock/index",
       "budget": { "p95_ms_max": 100 },
       "samples_min": 100,
       "harness": null,
-      "notes": "Verify a typed first character is present in the field, not merely that the window painted. Warm = app resident and previously summoned."
+      "notes": "Start timing only after a successful fresh Hello PRF unlock and names-only index build; record authentication separately in hello-auth. Verify a typed first character is present in the field, not merely that the window painted. Warm = app resident and previously summoned; every summon still requires fresh Hello unlock."
+    },
+    {
+      "id": "hello-auth",
+      "name": "Accepted summon to successful fresh Windows Hello PRF unlock (enrolled partition)",
+      "budget": "record (no fixed target)",
+      "type": "record",
+      "harness": null,
+      "notes": "Record separately from warm-summon; includes the broker Hello PRF assertion and unlock. No item is auto-selected after success. Do not fold authentication latency into the warm-summon keystroke budget."
     },
     {
       "id": "keystroke-results",
@@ -64,7 +72,7 @@
     },
     {
       "id": "lock-invalidate",
-      "name": "Lock request to complete session invalidation (IDs dead, index cleared, clipboard owned content cleared)",
+      "name": "Lock request to complete session invalidation (IDs dead, index cleared, clipboard owned content cleared per preference)",
       "budget": "record (no fixed target)",
       "type": "record",
       "harness": null

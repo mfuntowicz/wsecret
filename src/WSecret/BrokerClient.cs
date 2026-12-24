@@ -31,6 +31,34 @@ internal enum HelloState : byte
     UnsupportedFailDisabled = 0,
     AvailableNotEnrolled = 1,
     Enrolled = 2,
+
+    /// <summary>
+    /// A binding record exists but is unreadable or damaged. This is not a
+    /// bad credential or a mismatch: passphrase unlock still works and the
+    /// binding can be forgotten and re-enrolled.
+    /// </summary>
+    BindingError = 3,
+}
+
+/// <summary>
+/// Nonzero <c>aux</c> discriminators for Windows Hello failures. The wire
+/// status is unchanged (HelloFailed, HelloUnavailable, Io, MemoryProtection,
+/// Conflict, ...); generic Cancelled/Timeout carry aux 0. Only Hello
+/// operations use this range.
+/// </summary>
+internal enum HelloFailureKind : ushort
+{
+    CreatePasskey = 0x4801,
+    Assertion = 0x4802,
+    MissingPrfOutput = 0x4803,
+    MissingUserVerification = 0x4804,
+    WriteBinding = 0x4805,
+    VerifyBinding = 0x4806,
+    ReadBinding = 0x4807,
+    Unseal = 0x4808,
+    Forget = 0x4809,
+    ThreadProtection = 0x480A,
+    StoreChanged = 0x480B,
 }
 
 /// <summary>
@@ -75,8 +103,11 @@ internal enum BrokerStatus : ushort
     StaleGeneration = 0x102,
     Busy = 0x103,
     Timeout = 0x104,
+    /// <summary>Hello unavailable (fail-disabled). Hello operations carry a <see cref="HelloFailureKind"/> in aux.</summary>
     HelloUnavailable = 0x105,
+    /// <summary>No Hello binding record for this store.</summary>
     HelloNotEnrolled = 0x106,
+    /// <summary>Hello assertion/UV/unseal/enrollment failure. Hello operations carry a <see cref="HelloFailureKind"/> in aux.</summary>
     HelloFailed = 0x107,
     ClipboardError = 0x108,
 
@@ -595,6 +626,9 @@ internal sealed class BrokerClient : IAsyncDisposable
     private readonly SafeFileHandle _brokerProcessHandle;
     private readonly int _processId;
     private readonly object _writeLock = new();
+    // Keep at most three requests queued behind a modal operation. The
+    // broker's fourth queue slot remains available for its Cancel frame.
+    private readonly SemaphoreSlim _inFlight = new(4, 4);
     private readonly ConcurrentDictionary<uint, PendingRequest> _pending = new();
     private readonly Thread _readerThread;
     private readonly CancellationTokenSource _lifetime = new();
@@ -727,6 +761,18 @@ internal sealed class BrokerClient : IAsyncDisposable
 
     private static string DescribeLaunchFailure(SafeFileHandle processHandle, Exception ex)
     {
+        // A typed broker error is a healthy answer; do not overwrite it with
+        // the generic exit-code explanation.
+        if (ex is BrokerRequestException request)
+        {
+            return request.Message;
+        }
+
+        if (ex is OperationCanceledException)
+        {
+            return "The broker handshake timed out.";
+        }
+
         if (Native.GetExitCodeProcess(processHandle.DangerousGetHandle(), out int exitCode) && exitCode is >= 2 and <= 5)
         {
             string reason = exitCode switch
@@ -1186,21 +1232,43 @@ internal sealed class BrokerClient : IAsyncDisposable
 
     private async Task<byte[]> RequestAsync(ushort opcode, PayloadBuilder payload, CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
-
-        uint requestId = NextRequestId();
         uint generation = Generation;
+        await _inFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0 && opcode != BrokerWire.OpShutdown, this);
+            if (generation != Generation)
+                throw new BrokerRequestException(BrokerStatus.StaleGeneration, 0);
+            return await SendRequestAsync(opcode, payload, generation, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _inFlight.Release();
+        }
+    }
+
+    private async Task<byte[]> SendRequestAsync(ushort opcode, PayloadBuilder payload, uint generation, CancellationToken cancellationToken)
+    {
+        uint requestId = NextRequestId();
+        byte[] frame = BrokerWire.BuildRequest(opcode, requestId, generation, payload.AsSpan());
         var pending = new PendingRequest(requestId, opcode, generation);
         if (!_pending.TryAdd(requestId, pending))
         {
             throw new BrokerProtocolException("Request id collision.");
         }
 
-        byte[] frame = BrokerWire.BuildRequest(opcode, requestId, generation, payload.AsSpan());
-        lock (_writeLock)
+        try
         {
-            _toBroker.Write(frame, 0, frame.Length);
-            _toBroker.Flush();
+            lock (_writeLock)
+            {
+                _toBroker.Write(frame, 0, frame.Length);
+                _toBroker.Flush();
+            }
+        }
+        catch
+        {
+            _pending.TryRemove(requestId, out _);
+            throw;
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
@@ -1312,6 +1380,10 @@ internal sealed class BrokerClient : IAsyncDisposable
         bool currentEpoch = pending.Generation == generation && header.Generation == generation;
         if (!currentEpoch && !lifecycleAdvance)
         {
+            // Reject the payload, but don't leave its caller waiting for the
+            // entire prompt timeout if e.g. Lock overtook a metadata request.
+            if (pending.Generation != generation && _pending.TryRemove(header.RequestId, out var stale))
+                stale.Completion.TrySetException(new BrokerRequestException(BrokerStatus.StaleGeneration, 0));
             return;
         }
 
@@ -1366,7 +1438,34 @@ internal sealed class BrokerClient : IAsyncDisposable
         }
     }
 
-    internal static string Describe(BrokerStatus status, ushort aux) =>
+    internal static string Describe(BrokerStatus status, ushort aux)
+    {
+        // Other statuses (e.g. NoConsole) use aux for unrelated native codes.
+        if (status is BrokerStatus.HelloFailed or BrokerStatus.HelloUnavailable
+            or BrokerStatus.Io or BrokerStatus.MemoryProtection or BrokerStatus.Conflict)
+        {
+            string? detail = (HelloFailureKind)aux switch
+            {
+                HelloFailureKind.CreatePasskey => "Windows could not create the Hello passkey.",
+                HelloFailureKind.Assertion => "Windows could not verify the Hello passkey.",
+                HelloFailureKind.MissingPrfOutput => "Windows Hello did not return the required PRF key. Use your passphrase.",
+                HelloFailureKind.MissingUserVerification => "Windows Hello did not confirm your PIN or biometric.",
+                HelloFailureKind.WriteBinding => "Could not save Windows Hello for this store. Check folder permissions.",
+                HelloFailureKind.VerifyBinding => "Could not verify the saved Windows Hello binding. Check the store folder.",
+                HelloFailureKind.ReadBinding => "The Windows Hello binding could not be read or is damaged.",
+                HelloFailureKind.Unseal => "This passkey could not open the Windows Hello binding. Enroll again with your passphrase.",
+                HelloFailureKind.Forget => "Could not remove the Windows Hello binding. Check file permissions.",
+                HelloFailureKind.ThreadProtection => "The broker could not protect its memory after Windows Hello. Unlock again to reconnect.",
+                HelloFailureKind.StoreChanged => "The store changed during enrollment. Unlock it again before enrolling.",
+                _ => null,
+            };
+            if (detail is not null) return detail;
+        }
+
+        return DescribeStatus(status, aux);
+    }
+
+    private static string DescribeStatus(BrokerStatus status, ushort aux) =>
         status switch
         {
             BrokerStatus.Ok => "OK",

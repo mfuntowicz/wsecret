@@ -1,214 +1,188 @@
-using System.Security.Cryptography;
-using System.Text;
+using System.Net;
+using System.Runtime.InteropServices;
 
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 
+using Windows.Graphics.Imaging;
 using Windows.Storage;
-using Windows.Storage.Streams;
 
 namespace WSecret;
 
-// ---------------------------------------------------------------------------
-// UI-side group logo loader. SECURITY CONTRACT (accepted weakening, user
-// decision): this component deliberately receives the stored `url` VALUE from
-// the broker via GetUrl and contacts the network to fetch a site icon. Only
-// the URL's host component is ever used — scheme is restricted to http/https
-// and path, query, fragment and userinfo are discarded before any request —
-// and fetched bytes are validated as an image before use. Nothing else from
-// the store reaches the network; the URL is never logged or embedded in error
-// text, and every failure degrades to "no logo" rather than surfacing details.
-// ---------------------------------------------------------------------------
-
 /// <summary>
-/// Fetches and caches site icons for URL entries (one logo per group).
-/// Must be called from the UI thread; images are created on the calling
-/// dispatcher. Never throws: every failure (parse, network, decode, cache)
-/// resolves to <c>null</c>.
+/// UI-dispatcher state scoped to one unlocked index. Only GetUrl may expose a
+/// value for icons. Never log the address, even on network or decode failure.
 /// </summary>
-internal static class GroupLogoService
+internal sealed class GroupLogoService : IDisposable
 {
-    /// <summary>Upper bound on any fetched icon body; larger responses are rejected.</summary>
-    private const int MaxIconBytes = 256 * 1024;
-
-    /// <summary>Cache subfolder under <see cref="ApplicationData.LocalCacheFolder"/>.</summary>
-    private const string CacheFolderName = "group-logos";
-
-    /// <summary>Icon paths probed on the host, in order.</summary>
-    private static readonly string[] IconPaths = ["/favicon.ico", "/apple-touch-icon.png"];
-
-    private static readonly HttpClient Http = CreateHttpClient();
-
-    /// <summary>
-    /// Loads the site icon for <paramref name="url"/>, consulting the on-disk
-    /// cache before the network. Returns <c>null</c> when no valid icon exists.
-    /// </summary>
-    internal static async Task<ImageSource?> LoadAsync(string url, CancellationToken cancellationToken)
+    private static readonly FaviconStore Store = new(CacheDirectory(), new HttpClient(new HttpClientHandler
     {
-        try
-        {
-            if (!TryGetHost(url, out string host))
-                return null;
+        AllowAutoRedirect = false,
+        AutomaticDecompression = DecompressionMethods.All,
+        UseCookies = false,
+    }));
 
-            string cachePath = GetCachePath(host);
-            byte[]? cached = await TryReadCacheAsync(cachePath, cancellationToken);
-            if (cached is not null)
+    private readonly BrokerClient _broker;
+    private readonly CancellationTokenSource _stop;
+    private readonly SemaphoreSlim _slots = new(3);
+    private readonly ILookup<string, EntryItem>? _urlsByTitle;
+    private readonly Dictionary<EntryItem, (Task<LoadedLogo> Load, long RetryAfter)> _loads = new();
+    private readonly Dictionary<string, Task<ImageSource?>> _pendingHosts = new(StringComparer.Ordinal);
+
+    // Keep only the normalized hostname (not the stored URL) alongside a
+    // completed load. Even a failed download from a different host is a conflict.
+    private readonly record struct LoadedLogo(string? Host, ImageSource? Image);
+
+    internal GroupLogoService(BrokerClient broker, List<EntryItem>? index, CancellationToken lifetime)
+    {
+        _broker = broker;
+        _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        // A search can hide both a sibling url field and a conflicting site.
+        // Never infer uniqueness from a filtered or truncated list.
+        _urlsByTitle = index?.Where(static entry => entry.FieldLabel == "url")
+            .ToLookup(static entry => entry.NamePath.Group, StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal void PopulateVisible(IReadOnlyList<SecretGroup> groups, int first, int last)
+    {
+        // Start all direct loads before considering peers, even when the row
+        // without a URL appears first. Only visible rows can start a load.
+        List<SecretGroup>? recipients = null;
+        for (int i = first; i <= last; i++)
+        {
+            SecretGroup group = groups[i];
+            if (group.HasGroupBrand || group.Logo is not null) continue;
+
+            EntryItem? entry = group.UrlEntry;
+            if (entry?.FieldPath != "url" && _urlsByTitle is not null)
             {
-                ImageSource? image = await TryCreateImageAsync(cached);
-                if (image is not null)
-                    return image;
-                TryDeleteCacheFile(cachePath); // stale or corrupt entry: refetch
+                foreach (EntryItem candidate in _urlsByTitle[group.Title])
+                {
+                    if (candidate.NamePath.GroupKey != group.GroupKey || candidate.FieldPath != "url") continue;
+                    entry = candidate;
+                    break;
+                }
             }
 
-            foreach (string iconPath in IconPaths)
+            if (entry is not null) _ = PopulateAsync(group, entry);
+            else if (_urlsByTitle?.Contains(group.Title) == true) (recipients ??= []).Add(group);
+        }
+
+        if (recipients is not null)
+            foreach (SecretGroup group in recipients) _ = ReuseAsync(group);
+    }
+
+    private async Task ReuseAsync(SecretGroup group)
+    {
+        CancellationToken token = _stop.Token;
+        string? host = null;
+        ImageSource? image = null;
+        foreach (EntryItem peer in _urlsByTitle![group.Title])
+        {
+            // Read only existing tasks. An unseen site, an unresolved URL or
+            // an own nested URL hidden by search makes borrowing unsafe.
+            if (peer.NamePath.GroupKey == group.GroupKey || !_loads.TryGetValue(peer, out var request)) return;
+            LoadedLogo result = await request.Load;
+            if (token.IsCancellationRequested || result.Host is null
+                || (host is not null && host != result.Host)) return;
+            host = result.Host;
+            image ??= result.Image;
+        }
+        group.Logo = image;
+    }
+
+    private async Task PopulateAsync(SecretGroup group, EntryItem entry)
+    {
+        CancellationToken token = _stop.Token;
+        // Keep successes and share in-flight work, but don't pin a transient
+        // failure for the entire unlock. Retry only when the row returns.
+        long now = Environment.TickCount64;
+        if (!_loads.TryGetValue(entry, out var request)
+            || (now >= request.RetryAfter && request.Load.IsCompletedSuccessfully && request.Load.Result.Image is null))
+        {
+            request = (LoadAsync(entry, token), now + 30_000);
+            _loads[entry] = request;
+        }
+        LoadedLogo result = await request.Load;
+        if (!token.IsCancellationRequested) group.Logo = result.Image;
+    }
+
+    private async Task<LoadedLogo> LoadAsync(EntryItem entry, CancellationToken token)
+    {
+        try
+        {
+            await _slots.WaitAsync(token);
+            try
             {
-                if (cancellationToken.IsCancellationRequested)
-                    return null;
+                string? host = await ReadHostAsync(entry, token);
+                if (host is null || token.IsCancellationRequested) return default;
+                if (_pendingHosts.TryGetValue(host, out var existing)) return new(host, await existing);
 
-                byte[]? bytes = await FetchAsync(new Uri("https://" + host + iconPath), cancellationToken);
-                if (bytes is null)
-                    continue;
-
-                ImageSource? fetched = await TryCreateImageAsync(bytes);
-                if (fetched is null)
-                    continue;
-
-                await TryWriteCacheAsync(cachePath, bytes, cancellationToken);
-                return fetched;
+                var download = Store.LoadAsync(host, DecodeAsync, token);
+                _pendingHosts.Add(host, download);
+                try { return new(host, await download); }
+                finally { _pendingHosts.Remove(host); }
             }
-
-            return null;
+            finally { _slots.Release(); }
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is OperationCanceledException or BrokerRequestException
+            or IOException or BrokerProtocolException or ObjectDisposedException or UriFormatException)
         {
-            return null;
+            return default;
         }
     }
 
-    /// <summary>
-    /// Accepts absolute http/https URLs and extracts only the host. Path,
-    /// query, fragment, userinfo and port are never propagated.
-    /// </summary>
-    private static bool TryGetHost(string url, out string host)
+    private async Task<string?> ReadHostAsync(EntryItem entry, CancellationToken token)
     {
-        host = string.Empty;
-        if (string.IsNullOrEmpty(url))
-            return false;
-        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
-            return false;
-        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
-            return false;
-        if (string.IsNullOrEmpty(uri.Host))
-            return false;
-        host = uri.Host;
-        return true;
+        byte[] raw = await _broker.GetUrlAsync(entry.RawName, token);
+        try { return FaviconStore.TryGetHost(NameCodec.ToDisplayString(raw), out string host) ? host : null; }
+        finally { Array.Clear(raw); }
     }
 
-    /// <summary>Cache file for a host: SHA-256 of the lowercase host name.</summary>
-    private static string GetCachePath(string host)
+    private static string? CacheDirectory()
     {
-        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(host.ToLowerInvariant()));
-        return Path.Combine(
-            ApplicationData.Current.LocalCacheFolder.Path,
-            CacheFolderName,
-            Convert.ToHexString(digest).ToLowerInvariant() + ".bin");
+        try { return Path.Combine(ApplicationData.Current.LocalCacheFolder.Path, "group-logos"); }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException or UnauthorizedAccessException)
+        {
+            // An unpackaged desktop launch has no package-local ApplicationData.
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return local.Length == 0 ? null : Path.Combine(local, "WSecret", "group-logos");
+        }
     }
 
-    private static async Task<byte[]?> TryReadCacheAsync(string cachePath, CancellationToken cancellationToken)
+    private static async Task<ImageSource?> DecodeAsync(byte[] bytes)
     {
         try
         {
-            if (!File.Exists(cachePath))
-                return null;
-            byte[] bytes = await File.ReadAllBytesAsync(cachePath, cancellationToken);
-            return bytes.Length is > 0 and <= MaxIconBytes ? bytes : null;
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>Best-effort cache write: a validated image is returned even if persistence fails.</summary>
-    private static async Task TryWriteCacheAsync(string cachePath, byte[] bytes, CancellationToken cancellationToken)
-    {
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
-            await File.WriteAllBytesAsync(cachePath, bytes, cancellationToken);
-        }
-        catch (Exception)
-        {
-        }
-    }
-
-    private static void TryDeleteCacheFile(string cachePath)
-    {
-        try
-        {
-            File.Delete(cachePath);
-        }
-        catch (Exception)
-        {
-        }
-    }
-
-    /// <summary>Fetches a single icon candidate; rejects non-success, redirects and oversized bodies.</summary>
-    private static async Task<byte[]?> FetchAsync(Uri uri, CancellationToken cancellationToken)
-    {
-        using HttpResponseMessage response =
-            await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-            return null;
-        if (response.Content.Headers.ContentLength is long declared && declared > MaxIconBytes)
-            return null;
-
-        await using Stream body = await response.Content.ReadAsStreamAsync(cancellationToken);
-        byte[] buffer = new byte[MaxIconBytes + 1];
-        int total = 0;
-        while (total < buffer.Length)
-        {
-            int read = await body.ReadAsync(buffer.AsMemory(total, buffer.Length - total), cancellationToken);
-            if (read == 0)
-                break;
-            total += read;
-        }
-        return total is > 0 and <= MaxIconBytes ? buffer.AsSpan(0, total).ToArray() : null;
-    }
-
-    /// <summary>Validates <paramref name="bytes"/> as an image by decoding into a <see cref="BitmapImage"/>.</summary>
-    private static async Task<ImageSource?> TryCreateImageAsync(byte[] bytes)
-    {
-        if (bytes.Length == 0)
-            return null;
-        try
-        {
-            using InMemoryRandomAccessStream stream = new();
-            DataWriter writer = new(stream.GetOutputStreamAt(0));
-            writer.WriteBytes(bytes);
-            await writer.StoreAsync();
-            writer.DetachStream(); // keep the stream open for decoding
-            stream.Seek(0);
-            BitmapImage image = new();
-            await image.SetSourceAsync(stream);
+            // Use Windows' image codecs for ICO as well as PNG. Reject tiny
+            // compressed files claiming a huge bitmap before allocating pixels.
+            using var stream = new MemoryStream(bytes, writable: false).AsRandomAccessStream();
+            var decoder = await BitmapDecoder.CreateAsync(stream);
+            if (decoder.PixelWidth is 0 or > 1024 || decoder.PixelHeight is 0 or > 1024) return null;
+            var transform = new BitmapTransform();
+            uint longest = Math.Max(decoder.PixelWidth, decoder.PixelHeight);
+            if (longest > 64)
+            {
+                transform.ScaledWidth = Math.Max(1, decoder.PixelWidth * 64 / longest);
+                transform.ScaledHeight = Math.Max(1, decoder.PixelHeight * 64 / longest);
+            }
+            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8,
+                BitmapAlphaMode.Premultiplied, transform, ExifOrientationMode.IgnoreExifOrientation,
+                ColorManagementMode.DoNotColorManage);
+            var image = new SoftwareBitmapSource();
+            await image.SetBitmapAsync(bitmap);
             return image;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is COMException or ArgumentException or IOException
+            or InvalidOperationException or NotSupportedException)
         {
             return null;
         }
     }
 
-    private static HttpClient CreateHttpClient()
+    public void Dispose()
     {
-        HttpClientHandler handler = new()
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-        };
-        return new HttpClient(handler)
-        {
-            Timeout = TimeSpan.FromSeconds(5),
-        };
+        _stop.Cancel();
+        _stop.Dispose();
     }
 }

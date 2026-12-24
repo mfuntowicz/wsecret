@@ -55,7 +55,7 @@ accidental exposure after every row.
 | B9 | Excessive KDF cost rejected before derivation/allocation | `8 ResourceLimit`, actionable message | UNEXECUTED | |
 | B10 | Revoked/locked session cannot copy, code, or write | `0x101 WrongState`/`0x102` | UNEXECUTED | |
 | B11 | Broker crash / channel loss → immediate lock; no resurrection by late completions | session dead; clipboard owned content cleared | UNEXECUTED | |
-| B12 | Residual OS/input-control limitations recorded | limitations documented, not hidden | UNEXECUTED | |
+| B12 | Residual OS/input-control limitations and non-claims recorded | limitations documented, not hidden; no automation-blocking or per-copy-verification claim | UNEXECUTED | |
 
 ## C. End to end on Windows
 
@@ -63,18 +63,23 @@ accidental exposure after every row.
 |---|---|---|---|---|
 | C1 | Locked startup (incl. launch-at-sign-in) | locked palette; no stale results flash | UNEXECUTED | |
 | C2 | Passphrase unlock + retype confirmation | "No records unlocked with this passphrase" when that is all evidence supports | UNEXECUTED | |
-| C3 | Enrolled Hello unlock (UV required) | capability released; store untouched on failure | UNEXECUTED | |
-| C4 | Hello cancellation / unavailability | fail-disabled; passphrase fallback; no metadata leak | UNEXECUTED | |
+| C3 | Enrolled Hello unlock (UV required) on accepted summon | old session revoked first; fresh PRF capability released; no item auto-selected; store untouched on failure | UNEXECUTED | |
+| C4 | Hello cancellation / unavailability / not enrolled / timeout / broker loss | fail-disabled; never restores unlocked state; manual passphrase recovery; no metadata leak | UNEXECUTED | |
 | C5 | Multiple indistinguishable results | distinct breadcrumbs; no first-match copy | UNEXECUTED | |
-| C6 | Enter-to-copy password (unambiguous target) | feedback, palette hides, focus restored | UNEXECUTED | |
+| C6 | Enter-to-copy password (unambiguous target) | feedback, palette auto-hides and locks, focus restored; just-copied item kept until normal expiry | UNEXECUTED | |
 | C7 | OTP rollover + invalid seed | 30→1 s countdown; "Code unavailable" for bad seed | UNEXECUTED | |
 | C8 | Another app replaces clipboard content mid-TTL | cleanup never erases the foreign item | UNEXECUTED | |
 | C9 | Manual / workstation / idle lock during search, copy, unlock | ordered invalidation; late results dropped | UNEXECUTED | |
-| C10 | Hide/show without lost keystrokes | query and selection preserved | UNEXECUTED | |
+| C10 | Hide (Esc/Close/auto-hide) then summon | locks and clears results; fresh Hello unlock (or passphrase) required; query selected for replacement | UNEXECUTED | |
 | C11 | Broker loss mid-session | app locks visibly; no secrets in UI | UNEXECUTED | |
 | C12 | Store replacement while unlocked | `15 Conflict`; stale results invalidated | UNEXECUTED | |
 | C13 | Safe writes (create/update/renew/rename) incl. CAS conflict | commit semantics honored; other partitions preserved | UNEXECUTED | |
 | C14 | Keyboard-only navigation, Narrator, high contrast, 100–200% scaling | usable; labels match actions | UNEXECUTED | |
+| C15 | Registered shortcut change/summon while on-screen; overlapping hotkeys during prompt | old session revoked even on-screen; overlapping hotkeys ignored during prompt | UNEXECUTED | |
+| C16 | No enrolled Hello on shortcut | standard locked screen with manual passphrase; no automatic fallback | UNEXECUTED | |
+| C17 | Auto-hide after palette copy vs normal lock | auto-hide keeps just-copied item until normal expiry; normal lock follows Clear broker clipboard on lock preference | UNEXECUTED | |
+| C18 | Second launch or tray reopen of hidden app | activates on lock screen | UNEXECUTED | |
+| C19 | Settings surface | no new settings added; existing Clear broker clipboard on lock preference unchanged | UNEXECUTED | |
 
 ## D. Delivery
 

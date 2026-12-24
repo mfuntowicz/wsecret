@@ -201,6 +201,16 @@ public sealed class EntryItem
     /// </summary>
     public string FieldKindLabel { get; }
 
+    /// <summary>Segoe Fluent Icons: contact, lock, link, clock, or key.</summary>
+    public string FieldGlyph => NamePath.Kind switch
+    {
+        FieldKind.Username => "\uE77B",
+        FieldKind.Password => "\uE72E",
+        FieldKind.Url => "\uE71B",
+        _ when IsCode => "\uE823",
+        _ => "\uE8D7",
+    };
+
     public bool IsUsername { get; }
     public bool IsPassword { get; }
     public bool IsUrl { get; }
@@ -471,6 +481,7 @@ public interface IShellActions
     Task ApplyEditorAsync();
     Task EnrollHelloAsync();
     Task ForgetHelloAsync();
+    Task RefreshStatusAsync();
     Task RetryBrokerAsync();
     void OnSearchTextChanged(string text);
     void OnSelectionChanged(EntryItem? entry);
@@ -520,9 +531,12 @@ public sealed class ShellViewModel : ObservableObject
     private string? _hotkeyErrorText;
     private bool _launchAtSignIn;
     private bool _clearClipboardOnLock = true;
+    private bool _fetchFavicons = true;
     private bool _errorOpen;
     private string _errorTitle = string.Empty;
     private string _errorText = string.Empty;
+    private string _helloProgressText = string.Empty;
+    private string _helloResultText = string.Empty;
 
     public ShellViewModel(IShellActions actions)
     {
@@ -538,7 +552,8 @@ public sealed class ShellViewModel : ObservableObject
             // Not gated on BrokerConnected: the contract keeps Hello unlock
             // available while enrolled + locked even after channel loss, so the
             // controller can auto-start the broker from UnlockAsync(true).
-            _ => HelloAvailable && Hello == HelloState.Enrolled && IsLocked);
+            // The controller re-checks fresh lifecycle/eligibility after reconnect.
+            _ => HelloAvailable && Hello == HelloState.Enrolled && IsLocked && !HelloBusy);
         LockCommand = new AsyncRelayCommand(_ => _actions.LockAsync(), _ => BrokerConnected && IsUnlocked);
         RefreshCommand = new AsyncRelayCommand(_ => _actions.RefreshAsync(), _ => BrokerConnected && IsUnlocked);
         CopyCommand = new AsyncRelayCommand(_ => _actions.CopySelectedAsync(), _ => SelectedEntry is not null && IsUnlocked);
@@ -549,10 +564,17 @@ public sealed class ShellViewModel : ObservableObject
         ApplyEditorCommand = new AsyncRelayCommand(_ => _actions.ApplyEditorAsync(), _ => IsUnlocked && EditorWritesEnabled);
         EnrollHelloCommand = new AsyncRelayCommand(
             _ => _actions.EnrollHelloAsync(),
-            _ => BrokerConnected && HelloAvailable && IsUnlocked);
+            _ => BrokerConnected && HelloAvailable && IsUnlocked && !HelloBusy);
         ForgetHelloCommand = new AsyncRelayCommand(
             _ => _actions.ForgetHelloAsync(),
-            _ => BrokerConnected && HelloAvailable);
+            // Applicable only when a binding exists (enrolled or damaged).
+            // HelloForget is legal in any lifecycle state, so it stays
+            // available while locked for recovery.
+            _ => BrokerConnected && !HelloBusy && !IsBusy
+                 && Hello is HelloState.Enrolled or HelloState.BindingError);
+        RefreshStatusCommand = new AsyncRelayCommand(
+            _ => _actions.RefreshStatusAsync(),
+            _ => BrokerConnected && !HelloBusy);
         RetryBrokerCommand = new AsyncRelayCommand(_ => _actions.RetryBrokerAsync());
     }
 
@@ -570,6 +592,7 @@ public sealed class ShellViewModel : ObservableObject
     public ICommand ApplyEditorCommand { get; }
     public ICommand EnrollHelloCommand { get; }
     public ICommand ForgetHelloCommand { get; }
+    public ICommand RefreshStatusCommand { get; }
     public ICommand RetryBrokerCommand { get; }
 
     // ---- lifecycle / connection -----------------------------------------
@@ -619,6 +642,9 @@ public sealed class ShellViewModel : ObservableObject
             if (SetProperty(ref _brokerConnected, value))
             {
                 OnPropertyChanged(nameof(EditorWritesEnabled));
+                OnPropertyChanged(nameof(HelloStateText));
+                OnPropertyChanged(nameof(HelloLockedGuidanceText));
+                OnPropertyChanged(nameof(HasHelloLockedGuidance));
                 RaiseCommandStates();
             }
         }
@@ -632,6 +658,9 @@ public sealed class ShellViewModel : ObservableObject
             if (SetProperty(ref _caps, value))
             {
                 OnPropertyChanged(nameof(HelloAvailable));
+                OnPropertyChanged(nameof(HelloStateText));
+                OnPropertyChanged(nameof(HelloLockedGuidanceText));
+                OnPropertyChanged(nameof(HasHelloLockedGuidance));
                 RaiseCommandStates();
             }
         }
@@ -646,21 +675,67 @@ public sealed class ShellViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(HelloStateText));
                 OnPropertyChanged(nameof(HelloAvailable));
+                OnPropertyChanged(nameof(HelloLockedGuidanceText));
+                OnPropertyChanged(nameof(HasHelloLockedGuidance));
                 RaiseCommandStates();
             }
         }
     }
 
-    public bool HelloAvailable => (Caps & BrokerCaps.Hello) != 0;
+    public bool HelloAvailable =>
+        (Caps & BrokerCaps.Hello) != 0 && Hello != HelloState.UnsupportedFailDisabled;
 
-    public string HelloStateText => !HelloAvailable
-        ? "Windows Hello is unavailable (fail-disabled) on this device."
+    public string HelloStateText => !BrokerConnected
+        ? "Unlock with your passphrase to reconnect to the broker."
         : Hello switch
         {
-            HelloState.AvailableNotEnrolled => "Windows Hello is available but not enrolled for this store.",
+            HelloState.BindingError => "The Windows Hello binding is damaged or unreadable. Use your passphrase and enroll again.",
+            _ when !HelloAvailable => "Windows Hello is unavailable on this device.",
             HelloState.Enrolled => "Windows Hello is enrolled for this store.",
-            _ => "Windows Hello is unavailable (fail-disabled).",
+            _ => "Windows Hello is not enrolled for this store.",
         };
+
+    public string HelloLockedGuidanceText => !BrokerConnected ? string.Empty : Hello switch
+    {
+        HelloState.AvailableNotEnrolled when HelloAvailable =>
+            "To use Windows Hello, unlock with your passphrase and choose Enroll Hello in Settings.",
+        HelloState.Enrolled when HelloAvailable => string.Empty,
+        _ => HelloStateText,
+    };
+
+    public bool HasHelloLockedGuidance => HelloLockedGuidanceText.Length > 0;
+
+    /// <summary>Progress text shown in the settings flyout while a Hello action runs.</summary>
+    public string HelloProgressText
+    {
+        get => _helloProgressText;
+        set
+        {
+            if (SetProperty(ref _helloProgressText, value))
+            {
+                OnPropertyChanged(nameof(HelloBusy));
+                RaiseCommandStates();
+            }
+        }
+    }
+
+    /// <summary>Result or error text shown in the settings flyout (not obscured by it).</summary>
+    public string HelloResultText
+    {
+        get => _helloResultText;
+        set
+        {
+            if (SetProperty(ref _helloResultText, value))
+            {
+                OnPropertyChanged(nameof(HasHelloResultText));
+            }
+        }
+    }
+
+    public bool HasHelloResultText => _helloResultText.Length > 0;
+
+    /// <summary>True while a Hello enrollment, forget or status refresh is running.</summary>
+    public bool HelloBusy => HelloProgressText.Length != 0;
 
     /// <summary>Applies authoritative state from the broker.</summary>
     internal void ApplyBrokerState(BrokerLifecycle lifecycle, HelloState hello, BrokerCaps? caps = null)
@@ -702,8 +777,22 @@ public sealed class ShellViewModel : ObservableObject
 
     public bool ErrorIsWarning { get; private set; }
 
-    public void ShowError(string title, string text, bool warning = false)
+    /// <summary>
+    /// True when the open error came from a broker operation (not a local UI
+    /// failure). Channel loss preserves such a specific error instead of
+    /// overwriting it with the generic disconnected banner.
+    /// </summary>
+    internal bool ErrorIsBroker { get; private set; }
+
+    public void ShowError(string title, string text, bool warning = false) =>
+        ShowErrorCore(title, text, warning, broker: false);
+
+    public void ShowBrokerError(string title, string text, bool warning = false) =>
+        ShowErrorCore(title, text, warning, broker: true);
+
+    private void ShowErrorCore(string title, string text, bool warning, bool broker)
     {
+        ErrorIsBroker = broker;
         ErrorIsWarning = warning;
         OnPropertyChanged(nameof(ErrorIsWarning));
         ErrorTitle = title;
@@ -711,7 +800,11 @@ public sealed class ShellViewModel : ObservableObject
         ErrorOpen = true;
     }
 
-    public void ClearError() => ErrorOpen = false;
+    public void ClearError()
+    {
+        ErrorOpen = false;
+        ErrorIsBroker = false;
+    }
 
     // ---- search / results ------------------------------------------------
 
@@ -951,6 +1044,13 @@ public sealed class ShellViewModel : ObservableObject
         set => SetProperty(ref _clearClipboardOnLock, value);
     }
 
+    /// <summary>Whether the UI may read URL values and retrieve website favicons.</summary>
+    public bool FetchFavicons
+    {
+        get => _fetchFavicons;
+        set => SetProperty(ref _fetchFavicons, value);
+    }
+
     // ---- helpers ---------------------------------------------------------
 
     /// <summary>
@@ -994,6 +1094,8 @@ public sealed class ShellViewModel : ObservableObject
         NeedsPassphraseConfirmation = false;
         EntryCountText = FormatCountText(0, 0);
         EditorResultText = string.Empty;
+        HelloProgressText = string.Empty;
+        HelloResultText = string.Empty;
     }
 
     private void RaiseCommandStates()
@@ -1002,7 +1104,8 @@ public sealed class ShellViewModel : ObservableObject
         {
             UnlockCommand, UnlockWithHelloCommand, LockCommand, RefreshCommand,
             CopyCommand, CopyCodeCommand, EditCommand, RenewCommand, TombstoneCommand,
-            ApplyEditorCommand, EnrollHelloCommand, ForgetHelloCommand, RetryBrokerCommand,
+            ApplyEditorCommand, EnrollHelloCommand, ForgetHelloCommand, RefreshStatusCommand,
+            RetryBrokerCommand,
         })
         {
             (command as RelayCommand)?.RaiseCanExecuteChanged();

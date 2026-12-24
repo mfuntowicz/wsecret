@@ -12,8 +12,9 @@ Hello unlock, and the broker protocol surface. Security analysis lives in
 recovery, MSIX installation, and packaged passphrase/lock acceptance are recorded in
 [Evidence](#10-evidence). ARM64 execution, packaged UI Hello on an unlocked desktop,
 warm-summon/keystroke/secure-copy timing, and actual sign-in activation remain unverified;
-the in-window mode-2 unlock, grouped projection, and `GetUrl`/logo path postdate that
-evidence and are not yet covered by it.
+the mandatory fresh Hello unlock on every summon, hide-locks behavior, in-window mode-2
+unlock, grouped projection, and `GetUrl`/logo path postdate that evidence and are not yet
+covered by it.
 
 ## 1. Components and package identity
 
@@ -26,7 +27,7 @@ evidence and are not yet covered by it.
 
 Package identity (`src/WSecret/Package.appxmanifest`):
 
-- Identity `Name=com.wsecret.QuickAccess`, `Publisher=CN=WSecret`, `Version=0.2.1.2`.
+- Identity `Name=com.wsecret.QuickAccess`, `Publisher=CN=WSecret`, `Version=0.2.1.13`.
 - Application `Id=WSecret`, `EntryPoint=Windows.FullTrustApplication`; display name
   **WSecret**; `PublisherDisplayName` **Morgan Funtowicz** (author metadata); minimum OS
   Windows 11 build **26100**.
@@ -43,16 +44,41 @@ owns them and every session (threat-model §2, §7).
 
 ## 2. Invocation and surface
 
-- Global hotkey via `RegisterHotKey`, default **Ctrl+Alt+W**, modifier set + virtual key
-  configurable. Registration failure is shown in-app (InfoBar naming the combination and
-  the Win32 error) — never silently dropped. No global keyboard hook.
+- **Ctrl+Alt+W** (default) brings WSecret to the foreground while it is running,
+  including from the tray. The title bar and tray tooltip show the active shortcut.
+  Change it in **Settings → Global shortcut**. Any registered global shortcut revokes
+  the old session, even while the palette is on-screen; overlapping hotkeys are ignored
+  while a prompt is open. A combination such as **Ctrl+W** takes precedence over other
+  apps' shortcuts, including Close Tab. If Windows refuses a new shortcut, the previous
+  one stays active and the app shows the error. Registration uses `RegisterHotKey`, not a
+  global keyboard hook.
+- Every accepted summon requires a fresh Windows Hello PRF unlock for the enrolled
+  partition — never reuse of the old session or selection. After success, no item is
+  selected until the user searches or selects. Cancel, unavailable, not enrolled,
+  timeout, or broker loss never restores unlocked state; manual passphrase recovery
+  remains available. With no enrolled Hello, the shortcut leaves the standard locked
+  screen with manual passphrase entry and no automatic fallback.
 - Tray: Show/Hide, Lock now, Launch at sign-in toggle, Exit. Opening a second instance
-  activates the existing window.
-- The unlocked palette opens centered at 580 × 400 DIPs. Search has keyboard focus; the
-  results list shows **groups** (one row per vault/group pair, §4.1) with the group logo,
-  title, and breadcrumb. The group logo is fetched from the group's stored `url` value
-  (`GetUrl`, §9) and cached locally; a generated fallback glyph shows when there is no
-  `url` value or no logo. The first match is selected.
+  or reopening from the tray activates the hidden app on the lock screen.
+- The palette opens centered at 580 × 560 DIPs, capped to the available work area.
+  When unlocked, search has keyboard focus; the
+  results list shows **groups** (one row per vault/group pair, §4.1) with the logo, name
+  and field count on the left and the parent vault on the right. Hover for the full path.
+  A Font Awesome match on the group name always wins, without reading the URL
+  for an icon. Matching ignores case and allows separator variants (`HuggingFace`
+  matches `hugging-face`). Otherwise the app tries the group's own website favicon.
+  A group without a URL can reuse a favicon loaded during this unlock for the same
+  group name (ignoring case) in another folder. Every matching URL must have a
+  known, identical hostname, even when search hides some of the matches. This
+  never triggers extra URL reads or requests. If no icon is available, the app
+  tries a Font Awesome match on the parent folder, then the folder icon.
+  With **Retrieve website favicons** enabled (the default), visible groups without
+  a matching brand use their lowercase `url` field (`GetUrl`, §9). A bare domain
+  such as `example.com` works as well as an HTTP or HTTPS address. The app checks
+  its local icon cache first, then requests icon files over HTTPS. If needed, it
+  checks the site's home page for icon links. It can follow redirects between the
+  bare host and `www` or to a known official alias, but never sends the stored path,
+  query, credentials or port. It does not send group names to a favicon lookup service.
 - The lock screen is a plain entry surface: an in-window masked `PasswordBox` (**Enter**
   unlocks), a Windows Hello button beside it, and — only when the broker answers
   `11 ConfirmationRequired` — a second confirm `PasswordBox` (**Enter** resubmits). It has
@@ -67,9 +93,13 @@ owns them and every session (threat-model §2, §7).
   actions — copy field, copy code, open the `url`. Back or **Esc**
   returns to the same search and selection. The unlocked palette's overflow menu opens
   Codes and Editor or locks the vault.
-  **Esc** from the search field or list hides the palette; summoning it again selects
-  the query for replacement. A successful palette copy briefly confirms the clipboard
-  expiry, then hides unless the user has already moved on. Errors keep the window open.
+  **Esc** from the search field or list, Close, and a successful palette copy
+  (auto-hide) hide the palette to the tray and lock it, clearing results; auto-hide
+  preserves the just-copied clipboard item until its normal expiry, while a normal lock
+  follows the existing **Clear broker clipboard on lock** preference. Summoning again
+  requires a fresh Hello unlock (or passphrase) and selects the query for replacement.
+  Errors keep the window open. This does not claim to block automation in an already
+  unlocked visible UI or to verify each copy; no new settings are added.
 - Only metadata and group logos are rendered. Settings contains the store location and
   matching count; neither occupies space in the default search view. There is no value
   reveal or dump.
@@ -79,11 +109,19 @@ owns them and every session (threat-model §2, §7).
 `Locked → Unlocking → Unlocked → Locking → Locked` (contract details and ordering rules:
 threat-model §10).
 
-- Lock triggers: explicit Lock, workstation lock, suspend, sign-out, channel loss, and
-  five-minute inactivity — reset **only** by actual user interaction.
+- Lock triggers: explicit Lock, any registered global shortcut summon (revokes the old
+  session first, even if on-screen), hide to tray (Esc, Close, or successful palette copy
+  auto-hide), workstation lock, suspend, sign-out, channel loss, and five-minute
+  inactivity — reset **only** by actual user interaction.
 - On lock the session generation advances first; item IDs, the index, results, UIA nodes,
   and owned clipboard content are invalidated/cleared; a late search batch, clipboard
-  cleanup, or Hello completion can never resurrect the session.
+  cleanup, or Hello completion can never resurrect the session. Auto-hide preserves the
+  just-copied clipboard item until normal expiry; a normal lock follows the existing
+  **Clear broker clipboard on lock** preference. Every accepted summon starts from
+  Locked and requires a fresh Hello PRF unlock for the enrolled partition; overlapping
+  hotkeys are ignored during a prompt, and cancel, unavailable, not enrolled, timeout,
+  or broker loss never restore unlocked state. Manual passphrase recovery remains
+  available. The broker protocol is unchanged.
 - Channel loss enters a disconnected locked state: the vault locks immediately and only
   the lock screen is shown; the next unlock (passphrase or Hello) establishes a fresh
   broker session — there is no separate Retry broker action. Hello unlock is enabled only
@@ -137,7 +175,7 @@ classifies as `Secret`.
 
 | Stored name | Projection |
 |---|---|
-| `token` | group **Default** (breadcrumb **Default**), field `token` (`Secret`) |
+| `token` | group **Default** (duplicate vault name hidden), field `token` (`Secret`) |
 | `GitHub/password` | group **GitHub** (breadcrumb **Default**), field `password` (password) |
 | `Work/GitHub/password` | group **GitHub** (breadcrumb **Work**), field `password` (password) |
 | `Work/Engineering/Platform/GitHub/deploy/prod/token` | group **Engineering** (breadcrumb **Work**), field `token` (`Secret`); the field path `Work/Engineering/Platform/GitHub/deploy/prod/token` stays exact |
@@ -208,7 +246,8 @@ Full contract and limits: [threat-model.md](threat-model.md) §9.
   clipboard hold; failure to install them fails the copy (no plaintext fallback).
 - TTL 30 s for passwords/values (clamp 1..=30 s); for codes the earlier of the TTL and the
   remaining code window. Cleanup is sequence-number ownership-checked; lock and channel
-  loss clear owned content.
+  loss clear owned content per the existing **Clear broker clipboard on lock** preference,
+  while auto-hide preserves the just-copied item until normal expiry.
 
 ## 7. Writes
 
@@ -243,9 +282,18 @@ required user verification** — a capability release, not a signature and not
 consent+DPAPI. Enrollment is opt-in after a successful passphrase unlock; the wrapped
 passphrase-equivalent capability envelope lives in the `<store path>.hello` sidecar
 (version-1 `WSHB` layout; RP ID `wsecret.local`), bound to this user, device, store, and
-partition — the raw partition key is never persisted or exported. Any failure or absence
-keeps Hello **unavailable** (fail-disabled) with passphrase fallback; full contract,
-recovery, and limits: [threat-model.md](threat-model.md) §8.
+partition — the raw partition key is never persisted or exported.
+
+Every accepted summon requires a fresh Windows Hello PRF unlock for the enrolled
+partition; the old session is locked first and no item is auto-selected after success.
+Cancel, unavailable, not enrolled, timeout, or broker loss never restores unlocked
+state. Unlock with the passphrase, then choose **Settings → Windows Hello → Enroll Hello**.
+Windows may ask twice: once to create the passkey and once to verify that it can
+supply the unlock key. Wait for WSecret to confirm enrollment before locking.
+A passkey in Windows Settings alone does not mean the store is enrolled. If setup
+fails, WSecret identifies the failed step. Passphrase unlock remains available.
+**Forget Hello** removes the local binding, not the Windows passkey. For recovery
+and limits see [threat-model.md](threat-model.md) §8.
 
 ## 9. Broker protocol
 
@@ -341,9 +389,13 @@ The channel and its identity contract: [threat-model.md](threat-model.md) §5. S
   | 17 / 18 / 19 / 20 | Io / Crypto / NoMemory / MemoryProtection | 23 | Panic (contained) |
   | 24 | CommitUncertain (aux `CommitState=3` = Unknown) | 25 | InvalidTotp (name says totp, value yields no code) |
 
-  `aux` carries `CommitState` (1 not committed / 2 committed / 3 unknown) on writes and is
-  0 otherwise (except `VersionMismatch`, where it is the broker's max wire version). The
-  authoritative implementation table is `crates/wsecret-broker/src/protocol.rs`.
+  `aux` carries `CommitState` (1 not committed / 2 committed / 3 unknown) on writes,
+  the maximum wire version on `VersionMismatch`, or a native error on `NoConsole`.
+  For Hello errors, `0x4801`–`0x480B` identify the failing step: creation, assertion,
+  PRF output, user verification, binding write, readback, read, unseal, removal,
+  thread protection, or store replacement, respectively. No key material or
+  credential ID is returned. Hello state `3` indicates an unreadable or damaged
+  binding, distinct from `1` (no matching enrollment).
 - **Structural vs semantic errors:** *structural* protocol violations (bad magic, bad
   flags, wrong frame version, oversized frame, short or trailing payload) get exactly one
   `1 InvalidArgument` response and then the broker **terminates** the connection.
@@ -390,7 +442,7 @@ keep cold launch, unlock/KDF, and warm summon separate):
 
 | Measurement | Target |
 |---|---|
-| Warm hotkey → search field accepting the first keystroke | p95 ≤ 100 ms over ≥ 100 summons (first character present, not just painted) |
+| Warm hotkey → search field accepting the first keystroke after successful Hello unlock/index | p95 ≤ 100 ms over ≥ 100 summons (first character present, not just painted; Hello authentication recorded separately) |
 | Keystroke → correct results painted | p95 ≤ 50 ms for 10 000 synthetic names after indexing |
 | Hidden/locked steady state | no periodic UI/search/OTP polling; idle CPU, UI and broker private bytes, and wakeups measured separately; core watchdog accounted for while unlocked |
 | Security costs | bounded-open rejection, cold unlock/index time, secure copy latency, lock invalidation time — protective settings enabled |
@@ -409,8 +461,9 @@ p99 225.161 ms (min 179.311 ms, max 226.494 ms) with ops_limit 100000 unchanged.
 Full commands, environment, raw sample paths, package hashes, and blocked scenarios are in
 `../evidence/quick-access-20261120.md`. ARM64 execution, packaged UI Hello on an unlocked
 desktop, warm-summon/keystroke/secure-copy timings, actual sign-in activation, and elevated
-SeDebugPrivilege controls remain unexecuted. The in-window mode-2 unlock, grouped
-projection, and `GetUrl`/logo path postdate that evidence as well. Packaged lock
+SeDebugPrivilege controls remain unexecuted. The mandatory fresh Hello unlock on every
+summon, hide-locks behavior, in-window mode-2 unlock, grouped projection, and
+`GetUrl`/logo path postdate that evidence as well. Packaged lock
 invalidation has five
 UIA-observed samples (p50 2320 ms, p95 2341 ms), explicitly including automation overhead.
 Cross-host data compatibility (Linux/macOS-origin stores) reuses the CLI fixtures under

@@ -328,15 +328,6 @@ impl Broker {
                         exit_code = EXIT_HANDSHAKE;
                         break;
                     }
-                    ReaderEvent::CancelAck { request_id } => {
-                        let _ = self.writer.respond_error(
-                            request_id,
-                            self.generation,
-                            Opcode::Cancel as u16,
-                            WireStatus::Ok,
-                            0,
-                        );
-                    }
                     ReaderEvent::Request(header, body) => {
                         if self.handle_request(
                             header.opcode,
@@ -405,9 +396,10 @@ impl Broker {
             return false;
         }
 
-        // 5. Admit the whole request once. Per-record key operations reuse
-        // this admission instead of enumerating process threads per record.
-        let _batch = if opcode.is_session_scoped() {
+        // 5. Enrollment is still generation-checked, but its modal WebAuthn
+        // phase is not key use. It admits the seal only after hardening any
+        // workers created by Windows. Other requests batch the entire scan.
+        let _batch = if opcode.is_session_scoped() && opcode != Opcode::HelloEnroll {
             match security::begin_operation_batch() {
                 Ok(batch) => Some(batch),
                 Err(_) => {
@@ -423,7 +415,11 @@ impl Broker {
         let mut outcome = self.dispatch(request_id, request, deadline);
         drop(_batch);
         if security::process_is_poisoned() {
-            outcome = Err((WireStatus::MemoryProtection, 0, false));
+            outcome = Err(if opcode == Opcode::HelloEnroll {
+                hello::Failure::Protection.op_error()
+            } else {
+                (WireStatus::MemoryProtection, 0, false)
+            });
         }
         let (payload, teardown) = match outcome {
             Ok(payload) => (payload, false),
@@ -432,7 +428,6 @@ impl Broker {
         let _ = self
             .writer
             .respond(request_id, self.generation, opcode_wire, &payload);
-        self.signals.clear_cancel(request_id);
         if opcode == Opcode::Shutdown {
             return true;
         }
@@ -450,10 +445,11 @@ impl Broker {
         match request {
             Request::Hello => Ok(self.state_body(true)),
             Request::Ping => Ok(self.state_body(false)),
-            // Already applied by the reader; the response is owed here.
-            Request::Cancel { .. } | Request::Shutdown => {
+            Request::Cancel { target } => {
+                self.signals.clear_cancel(target);
                 Ok(BodyWriter::new(WireStatus::Ok, 0).into_bytes())
             }
+            Request::Shutdown => Ok(BodyWriter::new(WireStatus::Ok, 0).into_bytes()),
             Request::Unlock {
                 mode,
                 passphrase,
@@ -486,9 +482,9 @@ impl Broker {
                 new_name,
                 mode,
             } => self.op_update(expect_slot, &name, &new_name, mode, request_id, deadline),
-            Request::HelloEnroll => self.op_hello_enroll(deadline),
+            Request::HelloEnroll => self.op_hello_enroll(request_id, deadline),
             Request::HelloForget => {
-                let _ = hello::forget(&self.store_path);
+                hello::forget(&self.store_path).map_err(hello::Failure::op_error)?;
                 Ok(hello_state_body(
                     WireStatus::Ok,
                     self.hello_state_now(),
@@ -532,7 +528,7 @@ impl Broker {
             Some(u) => hello::state(&self.store_path, &u.store_master),
             None => match Store::open_read(&self.store_path) {
                 Ok((_store, header)) => hello::state(&self.store_path, &header.master),
-                Err(_) => HelloState::Available,
+                Err(_) => hello::availability(),
             },
         }
     }
@@ -600,21 +596,22 @@ impl Broker {
         // Establish the private prompt channel while locked, including for
         // Hello unlocks whose first typed input may be a later Set/Update.
         self.ensure_console()?;
-        // Modes 0/1 own a fresh buffer; mode 2 borrows the caller's wire
-        // buffer (wiped by its owner on EVERY path) so the in-window
-        // passphrase is never copied. Every path below erases `pass`.
-        let mut owned: Vec<u8>;
+        // The native prompt owns a wiped buffer, Hello a locked allocation,
+        // and mode 2 borrows the caller's zeroizing wire buffer.
+        let mut owned: WipeVec;
+        let mut recovered: SecretBytes;
         let pass: &mut [u8] = match mode {
             0 => {
-                owned = self.prompt(PROMPT_PASSPHRASE, deadline, request_id, true)?;
-                &mut owned
+                owned = WipeVec(self.prompt(PROMPT_PASSPHRASE, deadline, request_id, true)?);
+                owned.as_mut_slice()
             }
             1 => {
                 security::register_discovered_threads()
                     .map_err(|_| (WireStatus::MemoryProtection, 0, false))?;
-                owned = hello::unlock(&self.store_path, &store_master, deadline)
-                    .map_err(|s| (s, 0, false))?;
-                &mut owned
+                let ceremony = hello::Ceremony::new(&self.signals, request_id, deadline);
+                recovered = hello::unlock(&self.store_path, &store_master, &ceremony)
+                    .map_err(hello::Failure::op_error)?;
+                recovered.as_mut_slice()
             }
             // Mode 2: the caller supplied the passphrase in-window (the
             // accepted UI-side weakening); no native prompt runs.
@@ -692,6 +689,14 @@ impl Broker {
             if !same {
                 return Err((WireStatus::PassphraseMismatch, 0, false));
             }
+        }
+        // A cancellation can arrive after Windows returned, during the KDF
+        // or store scan. Never publish that session.
+        if self.signals.canceled(request_id) {
+            return Err((WireStatus::Cancelled, 0, false));
+        }
+        if Instant::now() >= deadline {
+            return Err((WireStatus::Timeout, 0, false));
         }
         self.unlocked = Some(Unlocked {
             store,
@@ -1226,22 +1231,17 @@ impl Broker {
     }
 
     /// `HelloEnroll`: bind the epoch capability under WebAuthn PRF + UV.
-    fn op_hello_enroll(&mut self, deadline: Instant) -> Result<Vec<u8>, OpError> {
-        let (path, master, mut material) = {
-            let unlocked = self
-                .unlocked
-                .as_ref()
-                .ok_or((WireStatus::WrongState, 0, false))?;
-            (
-                self.store_path.clone(),
-                unlocked.store_master,
-                unlocked.hello_material.as_slice().to_vec(),
-            )
-        };
-        let result = hello::enroll(&path, &master, &material, deadline);
-        memzero(&mut material);
-        let state = result.map_err(|s| (s, 0, false))?;
-        Ok(hello_state_body(WireStatus::Ok, state))
+    fn op_hello_enroll(&self, request_id: u32, deadline: Instant) -> Result<Vec<u8>, OpError> {
+        let unlocked = self.unlocked.as_ref().ok_or((WireStatus::WrongState, 0, false))?;
+        let ceremony = hello::Ceremony::new(&self.signals, request_id, deadline);
+        hello::enroll(
+            &self.store_path,
+            &unlocked.store_master,
+            &unlocked.hello_material,
+            &ceremony,
+        )
+        .map_err(hello::Failure::op_error)?;
+        Ok(hello_state_body(WireStatus::Ok, HelloState::Enrolled))
     }
 
     // ---- helpers ---------------------------------------------------------

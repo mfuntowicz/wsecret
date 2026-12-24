@@ -12,23 +12,21 @@
 
             <!--
               Palette contract:
-              - Light/Dark: Mica-friendly translucent cards, a neutral/amber
-                state palette kept for status chrome (e.g. hotkey errors), and a
-                subtle accent line; interactive text and icons always fall back to
-                the native theme foreground.
-              - HighContrast: every custom brush maps to a system color so the
-                shell is fully usable with contrast themes; the Mica backdrop
-                automatically falls back to the solid theme background.
+              - Light/Dark: matte gray surfaces and selection markers independent
+                of the desktop wallpaper. Status colors retain their meaning.
+              - HighContrast: use system colors and native selection indicators.
             -->
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="PaletteSurfaceBrush" Color="#CA152036" />
-                    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#D526334B" />
-                    <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#CE30405C" />
-                    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#B31F1F1F" />
+                    <SolidColorBrush x:Key="PaletteSurfaceBrush" Color="#202020" />
+                    <Color x:Key="InputSurfaceColor">#2C2C2C</Color>
+                    <Color x:Key="SelectedRowColor">#383838</Color>
+                    <Color x:Key="SelectionMarkerColor">#D4D4D4</Color>
+                    <Color x:Key="AccentLineColor">#D4D4D4</Color>
+                    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#292929" />
                     <SolidColorBrush x:Key="CardBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="FaviconBackgroundBrush" Color="#FFF6F7F9" />
                     <SolidColorBrush x:Key="SubtleTextBrush" Color="#B3FFFFFF" />
-                    <SolidColorBrush x:Key="AccentLineBrush" Color="#FF4CC2FF" />
                     <SolidColorBrush x:Key="StateLockedBrush" Color="#FF767676" />
                     <SolidColorBrush x:Key="StateLockedTextBrush" Color="#FFFFFFFF" />
                     <SolidColorBrush x:Key="StateUnlockedBrush" Color="#FF10893E" />
@@ -41,13 +39,15 @@
                     <SolidColorBrush x:Key="BrandMarkBrush" Color="#FFFC6D26" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="PaletteSurfaceBrush" Color="#C8F2F6FC" />
-                    <StaticResource x:Key="TextControlBackgroundFocused" ResourceKey="ControlFillColorInputActiveBrush" />
-                    <StaticResource x:Key="ListViewItemBackgroundSelected" ResourceKey="SubtleFillColorSecondaryBrush" />
+                    <SolidColorBrush x:Key="PaletteSurfaceBrush" Color="#F3F3F3" />
+                    <Color x:Key="InputSurfaceColor">#FFFFFF</Color>
+                    <Color x:Key="SelectedRowColor">#E3E3E3</Color>
+                    <Color x:Key="SelectionMarkerColor">#555555</Color>
+                    <Color x:Key="AccentLineColor">#555555</Color>
                     <SolidColorBrush x:Key="CardBackgroundBrush" Color="#CCFFFFFF" />
                     <SolidColorBrush x:Key="CardBorderBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="FaviconBackgroundBrush" Color="#FFFFFFFF" />
                     <SolidColorBrush x:Key="SubtleTextBrush" Color="#99000000" />
-                    <SolidColorBrush x:Key="AccentLineBrush" Color="#FF0067C0" />
                     <SolidColorBrush x:Key="StateLockedBrush" Color="#FF6B6B6B" />
                     <SolidColorBrush x:Key="StateLockedTextBrush" Color="#FFFFFFFF" />
                     <SolidColorBrush x:Key="StateUnlockedBrush" Color="#FF0F7B0F" />
@@ -58,13 +58,15 @@
                     <SolidColorBrush x:Key="BrandMarkBrush" Color="#FFE24329" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="PaletteSurfaceBrush" Color="#CA152036" />
-                    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#D526334B" />
-                    <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#CE30405C" />
-                    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#B31F1F1F" />
+                    <SolidColorBrush x:Key="PaletteSurfaceBrush" Color="#202020" />
+                    <Color x:Key="InputSurfaceColor">#2C2C2C</Color>
+                    <Color x:Key="SelectedRowColor">#383838</Color>
+                    <Color x:Key="SelectionMarkerColor">#D4D4D4</Color>
+                    <Color x:Key="AccentLineColor">#D4D4D4</Color>
+                    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#292929" />
                     <SolidColorBrush x:Key="CardBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="FaviconBackgroundBrush" Color="#FFF6F7F9" />
                     <SolidColorBrush x:Key="SubtleTextBrush" Color="#B3FFFFFF" />
-                    <SolidColorBrush x:Key="AccentLineBrush" Color="#FF4CC2FF" />
                     <SolidColorBrush x:Key="StateLockedBrush" Color="#FF767676" />
                     <SolidColorBrush x:Key="StateLockedTextBrush" Color="#FFFFFFFF" />
                     <SolidColorBrush x:Key="StateUnlockedBrush" Color="#FF10893E" />
@@ -76,12 +78,14 @@
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="HighContrast">
                     <SolidColorBrush x:Key="PaletteSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
-                    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="{ThemeResource SystemColorWindowColor}" />
-                    <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <StaticResource x:Key="InputSurfaceColor" ResourceKey="SystemColorWindowColor" />
+                    <StaticResource x:Key="SelectedRowColor" ResourceKey="SystemColorHighlightColor" />
+                    <StaticResource x:Key="SelectionMarkerColor" ResourceKey="SystemColorHighlightTextColor" />
+                    <StaticResource x:Key="AccentLineColor" ResourceKey="SystemColorHighlightColor" />
                     <SolidColorBrush x:Key="CardBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="CardBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="FaviconBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="SubtleTextBrush" Color="{ThemeResource SystemColorGrayTextColor}" />
-                    <SolidColorBrush x:Key="AccentLineBrush" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="StateLockedBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
                     <SolidColorBrush x:Key="StateLockedTextBrush" Color="{ThemeResource SystemColorButtonTextColor}" />
                     <SolidColorBrush x:Key="StateUnlockedBrush" Color="{ThemeResource SystemColorHighlightColor}" />
@@ -92,6 +96,10 @@
                     <SolidColorBrush x:Key="BrandMarkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
+
+            <!-- Font Awesome Free 7.3.1 Brands; the font and its license are
+                 packaged under Assets/FontAwesome. -->
+            <FontFamily x:Key="BrandIconFontFamily">ms-appx:///Assets/FontAwesome/Font Awesome 7 Brands-Regular-400.otf#Font Awesome 7 Brands</FontFamily>
 
             <!-- Shared card chrome used by every workspace panel. -->
             <Style x:Key="CardBorderStyle" TargetType="Border">

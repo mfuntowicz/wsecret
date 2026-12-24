@@ -22,16 +22,19 @@
 
 ## Measurements
 
-Separate cold launch, unlock/KDF, and warm summon. Protective settings stay enabled.
+Separate cold launch, unlock/KDF, warm summon, and Hello authentication. Protective
+settings stay enabled. Warm-summon timing starts only after a successful fresh Hello
+unlock and index build; authentication is recorded separately in `hello-auth`.
 
 | ID | Measurement | Samples | p50 | p95 | p99 | min | max | Budget | Verdict |
 |---|---|---|---|---|---|---|---|---|---|
-| warm-summon | Warm hotkey → first keystroke accepted (typed char present) | UNEXECUTED | | | | | | p95 ≤ 100 ms (≥100 samples) | UNEXECUTED |
+| warm-summon | Warm hotkey → first keystroke accepted after successful Hello unlock/index (typed char present) | UNEXECUTED | | | | | | p95 ≤ 100 ms (≥100 samples) | UNEXECUTED |
+| hello-auth | Accepted summon → fresh Hello PRF unlock (enrolled partition) | UNEXECUTED | | | | | | record | UNEXECUTED |
 | keystroke-results | Keystroke → correct results painted (10 000 names, post-index) | UNEXECUTED | | | | | | p95 ≤ 50 ms | UNEXECUTED |
 | cold-launch | Cold launch → first paint (locked) | UNEXECUTED | | | | | | record | UNEXECUTED |
 | unlock-index | Passphrase unlock + names-only index (ops_limit 100 000) | UNEXECUTED | | | | | | record | UNEXECUTED |
 | secure-copy | Copy gesture → clipboard published (incl. exclusions) | UNEXECUTED | | | | | | record | UNEXECUTED |
-| lock-invalidate | Lock → full invalidation (IDs/index/clipboard) | UNEXECUTED | | | | | | record | UNEXECUTED |
+| lock-invalidate | Lock → full invalidation (IDs/index/clipboard per preference) | UNEXECUTED | | | | | | record | UNEXECUTED |
 
 ## Steady state (idle-steady, 60 s window)
 

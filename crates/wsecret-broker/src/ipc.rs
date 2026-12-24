@@ -25,9 +25,9 @@
 //!   drives the broker's lock/wipe/clear teardown.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -79,12 +79,6 @@ impl ChannelEnds {
 pub enum ReaderEvent {
     /// A structurally valid request frame (payload bounded and copied).
     Request(FrameHeader, Vec<u8>),
-    /// A `Cancel` for `target` arrived and is already applied to the
-    /// registry; the main loop owes it exactly one response.
-    CancelAck {
-        /// The cancel frame's own `request_id`.
-        request_id: u32,
-    },
     /// A frame arrived with an unsupported wire version; the main loop must
     /// answer [`WireStatus::VersionMismatch`] (`aux` = received version) and
     /// tear down.
@@ -94,25 +88,23 @@ pub enum ReaderEvent {
     },
 }
 
+const QUEUE_DEPTH: usize = 4;
+
 /// Shared reader-side signals (disconnect + cancellation registry).
 pub struct ReaderSignals {
     /// Set when the command channel hit EOF or a read error.
     disconnected: AtomicBool,
-    /// The in-flight `request_id` being cancelled (0 = none).
-    cancel_target: AtomicU32,
-    /// Set when a disconnect cancelled everything.
-    cancel_all: AtomicBool,
-    /// Notifies [`ChannelReader::recv`] waiters.
-    wake: (Mutex<()>, Condvar),
+    // Each entry lives only until its Cancel frame is dispatched in FIFO
+    // order. At most one frame in dispatch, QUEUE_DEPTH queued and one
+    // being read can hold a slot. Zero is not a valid request ID.
+    canceled: Mutex<[u32; QUEUE_DEPTH + 2]>,
 }
 
 impl ReaderSignals {
     fn new() -> ReaderSignals {
         ReaderSignals {
             disconnected: AtomicBool::new(false),
-            cancel_target: AtomicU32::new(0),
-            cancel_all: AtomicBool::new(false),
-            wake: (Mutex::new(()), Condvar::new()),
+            canceled: Mutex::new([0; QUEUE_DEPTH + 2]),
         }
     }
 
@@ -124,29 +116,25 @@ impl ReaderSignals {
     /// Whether `request_id` was cancelled (a `Cancel` frame or disconnect).
     /// Long-running operations poll this at checkpoints.
     pub fn canceled(&self, request_id: u32) -> bool {
-        self.cancel_all.load(Ordering::Acquire)
-            || self.cancel_target.load(Ordering::Acquire) == request_id
+        self.disconnected() || self.canceled.lock().unwrap().contains(&request_id)
     }
 
-    /// Clears the registry entry of a finished request.
-    pub fn clear_cancel(&self, request_id: u32) {
-        let _ = self.cancel_target.compare_exchange(
-            request_id,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    /// Retire the signal after all requests preceding this Cancel have drained.
+    pub fn clear_cancel(&self, target: u32) {
+        let mut ids = self.canceled.lock().unwrap();
+        if let Some(slot) = ids.iter_mut().find(|id| **id == target) {
+            *slot = 0;
+        }
     }
 
     fn request_cancel(&self, target: u32) {
-        self.cancel_target.store(target, Ordering::Release);
-        self.wake.1.notify_all();
+        let mut ids = self.canceled.lock().unwrap();
+        let slot = ids.iter_mut().find(|id| **id == 0).expect("one slot per pending frame");
+        *slot = target;
     }
 
     fn request_disconnect(&self) {
         self.disconnected.store(true, Ordering::Release);
-        self.cancel_all.store(true, Ordering::Release);
-        self.wake.1.notify_all();
     }
 }
 
@@ -260,7 +248,7 @@ pub fn spawn_reader(
     handshake: bool,
 ) -> io::Result<(ChannelReader, ChannelWriter, Arc<ReaderSignals>)> {
     let signals = Arc::new(ReaderSignals::new());
-    let (tx, rx) = sync_channel::<ReaderEvent>(4);
+    let (tx, rx) = sync_channel::<ReaderEvent>(QUEUE_DEPTH);
     // `ChannelEnds` owns its handles (closes on drop); splitting transfers
     // ownership to the reader thread and the writer WITHOUT closing, so the
     // values are read out through `ManuallyDrop`.
@@ -348,25 +336,14 @@ fn reader_loop(
             break 'outer;
         }
 
-        // 3. Cancel frames bypass the queue so in-flight work stops now.
-        if header.opcode == protocol::Opcode::Cancel as u16 {
-            let target = if body.len() == 4 {
-                u32::from_le_bytes([body[0], body[1], body[2], body[3]])
-            } else {
-                0
-            };
-            if target != 0 {
+        // Signal a valid Cancel immediately. Dispatch its frame normally
+        // for validation, handshake enforcement, and the acknowledgement.
+        if !first_frame && header.opcode == protocol::Opcode::Cancel as u16 {
+            if let Ok(protocol::Request::Cancel { target }) =
+                protocol::parse_request(protocol::Opcode::Cancel, &body)
+            {
                 signals.request_cancel(target);
             }
-            if tx
-                .send(ReaderEvent::CancelAck {
-                    request_id: header.request_id,
-                })
-                .is_err()
-            {
-                break 'outer;
-            }
-            continue 'outer;
         }
 
         if tx.send(ReaderEvent::Request(header, body)).is_err() {
@@ -561,6 +538,25 @@ mod tests {
         unsafe { CloseHandle(rd) };
         writer.join().expect("writer");
         assert!(!ok, "a stalled partial frame must time out");
+    }
+
+    #[test]
+    fn other_cancellations_do_not_reenable_an_inflight_prompt() {
+        let signals = ReaderSignals::new();
+        signals.request_cancel(11);
+        signals.request_cancel(12);
+        signals.request_cancel(11);
+        assert!(signals.canceled(11));
+        assert!(signals.canceled(12));
+        assert!(!signals.canceled(13));
+        signals.clear_cancel(11);
+        signals.clear_cancel(12);
+        assert!(signals.canceled(11));
+        assert!(!signals.canceled(12));
+        signals.clear_cancel(11);
+        assert!(!signals.canceled(11));
+        signals.request_disconnect();
+        assert!(signals.canceled(13));
     }
 
     #[test]

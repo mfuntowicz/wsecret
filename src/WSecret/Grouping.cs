@@ -86,60 +86,48 @@ internal static class GroupBuilder
         return result;
     }
 
+    // Use the same raw group and vault for identity and icons. Everything
+    // below those two components is a field, even when it looks like a brand.
+    internal static void SplitName(ReadOnlySpan<byte> name, out ReadOnlySpan<byte> vault,
+        out ReadOnlySpan<byte> group, out ReadOnlySpan<byte> fields)
+    {
+        vault = group = "Default"u8;
+        fields = name;
+        int first = name.IndexOf((byte)'/');
+        if (first < 0) return;
+
+        group = name[..first];
+        fields = name[(first + 1)..];
+        int second = fields.IndexOf((byte)'/');
+        if (second < 0) return;
+
+        vault = group;
+        group = fields[..second];
+        fields = fields[(second + 1)..];
+    }
+
     /// <summary>Normalizes one raw name per the shared path contract.</summary>
     internal static NamePathParts Normalize(byte[] rawName)
     {
-        ReadOnlySpan<byte> name = rawName;
-        var segments = new List<Range>();
-        foreach (Range range in name.Split((byte)'/'))
+        SplitName(rawName, out var vault, out var group, out var fields);
+        int last = fields.LastIndexOf((byte)'/');
+        ReadOnlySpan<byte> leaf = fields[(last + 1)..];
+        string label = EntryPresentation.EscapeSegment(leaf);
+        string fieldPath = label;
+        if (last >= 0)
         {
-            segments.Add(range);
-        }
-
-        if (segments.Count == 0)
-        {
-            segments.Add(new Range(0, 0));
-        }
-
-        int last = segments.Count - 1;
-
-        // Synthesized "Default" roots carry the same raw bytes as a literal
-        // "Default" segment, so normalization stays exact-raw comparable.
-        ReadOnlySpan<byte> vault = "Default"u8;
-        ReadOnlySpan<byte> group = "Default"u8;
-        ReadOnlySpan<byte> leaf = name[segments[last]];
-        if (segments.Count >= 3)
-        {
-            vault = name[segments[0]];
-            group = name[segments[1]];
-        }
-        else if (segments.Count == 2)
-        {
-            group = name[segments[0]];
-        }
-
-        // In-group field path: the normalized "rest" below <vault>/<group>.
-        string fieldPath;
-        if (segments.Count >= 3)
-        {
-            var rest = new List<string>(segments.Count - 2);
-            for (int i = 2; i <= last; i++)
-            {
-                rest.Add(EntryPresentation.EscapeSegment(name[segments[i]]));
-            }
-
+            var rest = new List<string>();
+            foreach (Range range in fields[..last].Split((byte)'/'))
+                rest.Add(EntryPresentation.EscapeSegment(fields[range]));
+            rest.Add(label);
             fieldPath = string.Join("/", rest);
-        }
-        else
-        {
-            fieldPath = EntryPresentation.EscapeSegment(leaf);
         }
 
         return new NamePathParts(
             EntryPresentation.EscapeSegment(vault),
             EntryPresentation.EscapeSegment(group),
             fieldPath,
-            EntryPresentation.EscapeSegment(leaf),
+            label,
             Classify(leaf),
             Convert.ToHexString(vault) + "/" + Convert.ToHexString(group));
     }
@@ -311,7 +299,10 @@ public sealed class SecretGroup : ObservableObject
                 CodeEntry = entry;
             }
 
-            if (UrlEntry is null && entry.IsUrl)
+            // GetUrl permits only an exact lowercase leaf. Prefer A/B/url
+            // to a nested field such as A/B/other/url.
+            if (entry.IsUrl && entry.FieldLabel == "url"
+                && (UrlEntry is null || (entry.FieldPath == "url" && UrlEntry.FieldPath != "url")))
             {
                 UrlEntry = entry;
             }
@@ -320,6 +311,11 @@ public sealed class SecretGroup : ObservableObject
         }
 
         _brandMarked = brandMarked;
+        // Every member has the same raw group key, including filtered results.
+        GroupBuilder.SplitName(entries[0].RawName, out var parent, out var name, out _);
+        string? groupGlyph = BrandIcons.FindGlyph(name);
+        HasGroupBrand = groupGlyph is not null;
+        BrandIconGlyph = groupGlyph ?? BrandIcons.FindGlyph(parent);
     }
 
     /// <summary>Escaped group segment — the row headline.</summary>
@@ -343,20 +339,44 @@ public sealed class SecretGroup : ObservableObject
     /// <summary>First code field (totp/totp32 kind or code-name heuristic) in sort order.</summary>
     internal EntryItem? CodeEntry { get; }
 
-    /// <summary>First url field in sort order, for the group open action.</summary>
+    /// <summary>Direct url field, or the first eligible nested url.</summary>
     internal EntryItem? UrlEntry { get; }
 
     /// <summary>Exact raw (vault, group) identity key; stable across refreshes.</summary>
     internal string GroupKey { get; }
 
+    /// <summary>A group match is final; a parent match may yield to a favicon.</summary>
+    internal bool HasGroupBrand { get; }
+
+    public string? BrandIconGlyph { get; }
+
+    public bool HasLogo => Logo is not null;
+
+    /// <summary>Whether a packaged brand glyph should replace the fallback.</summary>
+    public bool HasBrandIcon => !HasLogo && BrandIconGlyph is not null;
+
+    /// <summary>Whether the original generated fallback icon should be shown.</summary>
+    public bool ShowFallbackIcon => !HasLogo && BrandIconGlyph is null;
+
     /// <summary>
     /// Fetched favicon (GroupLogoService). Null until loaded and on failure —
-    /// the UI falls back to <see cref="CreateFallbackIcon"/>.
+    /// the UI shows a matched brand glyph, or <see cref="CreateFallbackIcon"/>
+    /// when no brand matches.
     /// </summary>
     public ImageSource? Logo
     {
         get => _logo;
-        internal set => SetProperty(ref _logo, value);
+        internal set
+        {
+            if (SetProperty(ref _logo, value))
+            {
+                // Favicons often have transparent areas. Do not layer a
+                // folder or brand glyph behind them.
+                OnPropertyChanged(nameof(HasLogo));
+                OnPropertyChanged(nameof(HasBrandIcon));
+                OnPropertyChanged(nameof(ShowFallbackIcon));
+            }
+        }
     }
 
     // A WinUI Geometry has one visual owner (see EntryItem.CreateIcon): convert
