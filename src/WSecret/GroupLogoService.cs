@@ -169,8 +169,11 @@ internal sealed class GroupLogoService : IDisposable
             using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8,
                 BitmapAlphaMode.Premultiplied, transform, ExifOrientationMode.IgnoreExifOrientation,
                 ColorManagementMode.DoNotColorManage);
-            var image = new SoftwareBitmapSource();
-            await image.SetBitmapAsync(bitmap);
+            // SoftwareBitmapSource can reread its input on a later surface
+            // rebuild. Give XAML its own pixels before disposing the decoder output.
+            var image = new WriteableBitmap(bitmap.PixelWidth, bitmap.PixelHeight);
+            bitmap.CopyToBuffer(image.PixelBuffer);
+            image.Invalidate();
             return image;
         }
         catch (Exception ex) when (ex is COMException or ArgumentException or IOException

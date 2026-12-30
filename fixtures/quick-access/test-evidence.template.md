@@ -80,6 +80,7 @@ accidental exposure after every row.
 | C17 | Auto-hide after palette copy vs normal lock | auto-hide keeps just-copied item until normal expiry; normal lock follows Clear broker clipboard on lock preference | UNEXECUTED | |
 | C18 | Second launch or tray reopen of hidden app | activates on lock screen | UNEXECUTED | |
 | C19 | Settings surface | no new settings added; existing Clear broker clipboard on lock preference unchanged | UNEXECUTED | |
+| C20 | Show cached PNG and ICO favicons, filter rows out and back, then minimize, sleep and restore | icons redraw, including shared icons; no crash or blank images | UNEXECUTED | |
 
 ## D. Delivery
 

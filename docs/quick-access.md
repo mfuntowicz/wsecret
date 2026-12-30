@@ -27,7 +27,7 @@ covered by it.
 
 Package identity (`src/WSecret/Package.appxmanifest`):
 
-- Identity `Name=com.wsecret.QuickAccess`, `Publisher=CN=WSecret`, `Version=0.2.1.13`.
+- Identity `Name=com.wsecret.QuickAccess`, `Publisher=CN=WSecret`, `Version=0.2.1.14`.
 - Application `Id=WSecret`, `EntryPoint=Windows.FullTrustApplication`; display name
   **WSecret**; `PublisherDisplayName` **Morgan Funtowicz** (author metadata); minimum OS
   Windows 11 build **26100**.
